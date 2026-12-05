@@ -1,0 +1,21 @@
+when:
+  - event: ["push", "pull_request"]
+    branch: ["main"]
+
+engine: "nixery"
+
+dependencies:
+  # go.mod requires Go 1.27+; unstable tracks the latest Go release.
+  nixpkgs/nixpkgs-unstable:
+    - go
+    - gcc
+
+steps:
+  - name: "Vet thimble"
+    command: "go vet ./..."
+  - name: "Test thimble"
+    command: "go test -race ./..."
+  - name: "Check generated lexicons"
+    command: |
+      go generate ./internal/lex
+      git diff --exit-code -- internal/lex
