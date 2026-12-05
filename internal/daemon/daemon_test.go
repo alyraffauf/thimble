@@ -1,0 +1,430 @@
+package daemon_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/alyraffauf/thimble/internal/acpclient"
+	"github.com/alyraffauf/thimble/internal/config"
+	"github.com/alyraffauf/thimble/internal/daemon"
+	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/lex/tangled"
+	"github.com/alyraffauf/thimble/internal/mcpserver"
+	"github.com/alyraffauf/thimble/internal/reviewformat"
+	"github.com/alyraffauf/thimble/internal/scope"
+	"github.com/alyraffauf/thimble/internal/store"
+	"github.com/alyraffauf/thimble/internal/tangledclient"
+	"github.com/alyraffauf/thimble/internal/workspace"
+	"github.com/bluesky-social/jetstream"
+)
+
+const (
+	testRepoDID   = "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+	testOwnerDID  = "did:plc:owner1111111111111111111"
+	testAuthorDID = "did:plc:author111111111111111111"
+	testBotDID    = "did:plc:bot111111111111111111111"
+	testBaseOID   = "0123456789abcdef0123456789abcdef01234567"
+	testHead1OID  = "fedcba9876543210fedcba9876543210fedcba98"
+	testHead2OID  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)
+
+type fakeTangledAPI struct {
+	accounts      map[string][2]string
+	tickets       map[string]*tangled.TrackDefs_TicketViewDetailed
+	patches       map[string][]tangledclient.PatchInfo
+	comments      map[string][]tangledclient.CommentInfo
+	editors       map[string]string
+	collaborators map[string]map[string]struct{}
+	repos         map[string]tangledclient.RepoMeta
+}
+
+func (f *fakeTangledAPI) ResolveAccount(_ context.Context, raw string) (string, string, error) {
+	key := strings.TrimPrefix(strings.TrimSpace(raw), "@")
+	if v, ok := f.accounts[key]; ok {
+		return v[0], v[1], nil
+	}
+	return "", "", fmt.Errorf("unknown account %q", raw)
+}
+func (f *fakeTangledAPI) GetRepoByName(_ context.Context, ownerDID, name string) (tangledclient.RepoMeta, error) {
+	if r, ok := f.repos[ownerDID+"/"+strings.ToLower(name)]; ok {
+		return r, nil
+	}
+	return tangledclient.RepoMeta{}, fmt.Errorf("repo not found")
+}
+func (f *fakeTangledAPI) GetRepoManifest(_ context.Context, repoDID string) (tangledclient.RepoMeta, error) {
+	for _, r := range f.repos {
+		if r.RepoDID == repoDID {
+			return r, nil
+		}
+	}
+	return tangledclient.RepoMeta{}, fmt.Errorf("manifest not found")
+}
+func (f *fakeTangledAPI) GetTicketView(_ context.Context, ticketURI string) (*tangled.TrackDefs_TicketViewDetailed, error) {
+	if v, ok := f.tickets[ticketURI]; ok {
+		return v, nil
+	}
+	return nil, fmt.Errorf("ticket %q not found", ticketURI)
+}
+func (f *fakeTangledAPI) GetPatch(_ context.Context, patchURI string) (*tangled.ReviewPatch, error) {
+	for _, list := range f.patches {
+		for _, p := range list {
+			if p.URI == patchURI {
+				return p.Patch, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("patch %q not found", patchURI)
+}
+func (f *fakeTangledAPI) ListPatches(_ context.Context, ticketURI string, _ int64) ([]tangledclient.PatchInfo, error) {
+	return f.patches[ticketURI], nil
+}
+func (f *fakeTangledAPI) ListComments(_ context.Context, ticketURI string, _ int64) ([]tangledclient.CommentInfo, error) {
+	return f.comments[ticketURI], nil
+}
+func (f *fakeTangledAPI) GetRecordEditor(_ context.Context, recordURI string, _ bool) (string, error) {
+	if ed, ok := f.editors[recordURI]; ok {
+		return ed, nil
+	}
+	return "", fmt.Errorf("editor not found for %q", recordURI)
+}
+func (f *fakeTangledAPI) ListCollaborators(_ context.Context, repoDID string) (map[string]struct{}, error) {
+	return f.collaborators[repoDID], nil
+}
+
+type fakeWorkspace struct{ dir string }
+
+func (w *fakeWorkspace) Prepare(_ context.Context, req workspace.Request) (workspace.Prepared, error) {
+	return workspace.Prepared{Dir: w.dir, BaseOID: req.BaseOID, HeadOID: req.HeadOID, DiffStat: "main.go | 2 +-"}, nil
+}
+
+type recordedReview struct {
+	resumeID    string
+	prompt      string
+	reviewMeta  reviewformat.Meta
+	allowedRkey string
+}
+
+type fakeRunner struct {
+	mu      sync.Mutex
+	reviews []recordedReview
+}
+
+func (r *fakeRunner) RunReview(_ context.Context, req acpclient.ReviewRequest) (acpclient.ReviewResult, error) {
+	resumed := req.ResumeSessionID != ""
+	sid := req.ResumeSessionID
+	if sid == "" {
+		sid = "acp-session-1"
+	}
+	p := req.BuildPrompt(resumed)
+
+	r.mu.Lock()
+	r.reviews = append(r.reviews, recordedReview{
+		resumeID:    req.ResumeSessionID,
+		prompt:      p,
+		reviewMeta:  req.ReviewMeta,
+		allowedRkey: req.AllowedRkey,
+	})
+	n := len(r.reviews)
+	r.mu.Unlock()
+
+	return acpclient.ReviewResult{
+		SessionID: sid,
+		Resumed:   resumed,
+		PostedComments: []mcpserver.CommentReceipt{{
+			URI: fmt.Sprintf("at://%s/org.tangled.feed.comment/%d", testRepoDID, n),
+			CID: fmt.Sprintf("bafycomment%d", n),
+		}},
+	}, nil
+}
+
+func newFixtureAPI(ticketRkey, authorDID, authorHandle string) (*fakeTangledAPI, string) {
+	ticketURI := fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionTicket, ticketRkey)
+	targetBranch, openState := "main", "open"
+	return &fakeTangledAPI{
+		accounts: map[string][2]string{
+			"alice.example.com":   {testOwnerDID, "alice.example.com"},
+			testOwnerDID:          {testOwnerDID, "alice.example.com"},
+			"bob.example.com":     {testAuthorDID, "bob.example.com"},
+			testAuthorDID:         {testAuthorDID, "bob.example.com"},
+			"thimble.example.com": {testBotDID, "thimble.example.com"},
+			testBotDID:            {testBotDID, "thimble.example.com"},
+		},
+		tickets: map[string]*tangled.TrackDefs_TicketViewDetailed{
+			ticketURI: {
+				Uri: ticketURI,
+				Cid: "bafyticket1",
+				Repo: &tangled.RepoDefs_RepoViewBasic{
+					Did:   testRepoDID,
+					Slug:  "widget",
+					Owner: &tangled.ActorDefs_ProfileViewBasic{Did: testOwnerDID, Handle: "alice.example.com"},
+				},
+				Author:       &tangled.ActorDefs_ProfileViewBasic{Did: authorDID, Handle: authorHandle},
+				Title:        &tangled.TrackDefs_TicketViewDetailed_Title{MarkupMarkdown_Inline: &tangled.MarkupMarkdown_Inline{Text: "Fix race"}},
+				State:        &openState,
+				TargetBranch: &targetBranch,
+				CreatedAt:    "2026-12-04T20:00:00Z",
+			},
+		},
+		patches: map[string][]tangledclient.PatchInfo{
+			ticketURI: {{
+				URI: "at://" + testRepoDID + "/" + lex.CollectionPatch + "/bafypatch1",
+				CID: "bafypatch1",
+				Patch: &tangled.ReviewPatch{
+					Ticket: ticketRkey,
+					Base:   &tangled.GitOid{Oid: testBaseOID},
+					Head:   &tangled.GitOid{Oid: testHead1OID},
+				},
+			}},
+		},
+		editors:       map[string]string{},
+		collaborators: map[string]map[string]struct{}{},
+	}, ticketURI
+}
+
+func commitEvent(collection, rkey, cid string, record map[string]any) *jetstream.Event {
+	return &jetstream.Event{
+		DID:  testRepoDID,
+		Kind: jetstream.KindCommit,
+		Commit: &jetstream.Commit{
+			Operation:  jetstream.OpCreate,
+			Collection: collection,
+			Rkey:       rkey,
+			CID:        cid,
+			Record:     record,
+		},
+	}
+}
+
+func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ticketRkey := "3lf4abcd12345"
+	commentRkey := "3lf4comm12345"
+	api, ticketURI := newFixtureAPI(ticketRkey, testAuthorDID, "bob.example.com")
+	api.editors[fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionComment, commentRkey)] = testOwnerDID
+
+	cfg := config.DefaultConfig()
+	cfg.Scope.Authors = []string{"bob.example.com"}
+	cfg.Mentions.Enabled = true
+	cfg.Mentions.Accounts = []string{"thimble.example.com"}
+	cfg.Mentions.Scope = config.MentionScopeConfigured
+	cfg.Mentions.AllowedCallers = config.CallersCollaborators
+	cfg.ACP.Command = "fake-acp"
+
+	runner := &fakeRunner{}
+	d, err := daemon.New(ctx, daemon.Dependencies{
+		Config: cfg, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: runner,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	ticketEv := commitEvent(lex.CollectionTicket, ticketRkey, "bafyticket1", map[string]any{
+		"$type":        lex.CollectionTicket,
+		"title":        map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": "Fix race"},
+		"state":        "open",
+		"targetBranch": "main",
+		"createdAt":    "2026-12-04T20:00:00Z",
+	})
+	d.HandleEvent(ctx, ticketEv)
+	d.Wait()
+	// Duplicate ticket event must be deduplicated.
+	d.HandleEvent(ctx, ticketEv)
+	d.Wait()
+
+	// Follow-up @mention comment resumes the saved ACP session.
+	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, commentRkey, "bafycomm1", map[string]any{
+		"$type": lex.CollectionComment,
+		"subject": map[string]any{
+			"$type": "com.atproto.repo.strongRef",
+			"uri":   ticketURI,
+			"cid":   "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+		},
+		"body": map[string]any{
+			"$type": "org.tangled.markup.markdown",
+			"text":  "@thimble.example.com please double-check the lock ordering",
+		},
+		"createdAt": "2026-12-04T20:05:00Z",
+	}))
+	d.Wait()
+
+	if len(runner.reviews) != 2 {
+		t.Fatalf("ran %d reviews, want 2", len(runner.reviews))
+	}
+	if runner.reviews[0].resumeID != "" || runner.reviews[0].reviewMeta.Trigger != scope.TriggerNewPR {
+		t.Fatalf("unexpected first review: %+v", runner.reviews[0])
+	}
+	if runner.reviews[1].resumeID != "acp-session-1" ||
+		runner.reviews[1].reviewMeta.Trigger != scope.TriggerMention ||
+		runner.reviews[1].reviewMeta.TriggerActor != "alice.example.com" ||
+		!strings.Contains(runner.reviews[1].prompt, "double-check the lock ordering") {
+		t.Fatalf("unexpected second review: %+v", runner.reviews[1])
+	}
+}
+
+func TestDaemonSkipsDuplicateRound1PatchTrigger(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ticketRkey := "3lf4dedup1234"
+	api, _ := newFixtureAPI(ticketRkey, testOwnerDID, "alice.example.com")
+
+	cfg := config.DefaultConfig()
+	cfg.Scope.Owners = []string{"alice.example.com"}
+	cfg.Triggers.OnNewPR = true
+	cfg.Triggers.OnNewPatch = true
+	cfg.ACP.Command = "fake-acp"
+
+	runner := &fakeRunner{}
+	d, err := daemon.New(ctx, daemon.Dependencies{
+		Config: cfg, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: runner,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	d.HandleEvent(ctx, commitEvent(lex.CollectionTicket, ticketRkey, "bafyticket1", map[string]any{
+		"$type":        lex.CollectionTicket,
+		"title":        map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": "Add feature"},
+		"state":        "open",
+		"targetBranch": "main",
+		"createdAt":    "2026-12-04T20:00:00Z",
+	}))
+	d.Wait()
+
+	// Companion round-1 patch with identical head1 must be skipped.
+	d.HandleEvent(ctx, commitEvent(lex.CollectionPatch, "bafypatch1", "bafypatch1", map[string]any{
+		"$type": lex.CollectionPatch, "ticket": ticketRkey,
+		"base": map[string]any{"oid": testBaseOID}, "head": map[string]any{"oid": testHead1OID},
+		"createdAt": "2026-12-04T20:00:01Z",
+	}))
+	d.Wait()
+	if len(runner.reviews) != 1 {
+		t.Fatalf("after round-1 duplicate patch: ran %d reviews, want 1", len(runner.reviews))
+	}
+
+	// Round-2 patch with new head2 triggers a resumed review.
+	d.HandleEvent(ctx, commitEvent(lex.CollectionPatch, "bafypatch2", "bafypatch2", map[string]any{
+		"$type": lex.CollectionPatch, "ticket": ticketRkey,
+		"base": map[string]any{"oid": testBaseOID}, "head": map[string]any{"oid": testHead2OID},
+		"createdAt": "2026-12-04T20:05:00Z",
+	}))
+	d.Wait()
+	if len(runner.reviews) != 2 || runner.reviews[1].resumeID != "acp-session-1" {
+		t.Fatalf("after round-2 patch: reviews = %+v", runner.reviews)
+	}
+}
+
+func TestSubscribeJetstreamCursorModes(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	api, _ := newFixtureAPI("rkey1", testOwnerDID, "alice.example.com")
+
+	cfgFailover := config.DefaultConfig()
+	cfgFailover.Scope.Owners = []string{"alice.example.com"}
+	d1, err := daemon.New(ctx, daemon.Dependencies{Config: cfgFailover, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: &fakeRunner{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, key1, err := d1.SubscribeJetstream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.Close()
+	if key1 != "jetstream-v2-time" {
+		t.Fatalf("failover streamKey = %q, want jetstream-v2-time", key1)
+	}
+
+	cfgSingle := config.DefaultConfig()
+	cfgSingle.Jetstream.FailoverHosts = nil
+	cfgSingle.Scope.Owners = []string{"alice.example.com"}
+	d2, err := daemon.New(ctx, daemon.Dependencies{Config: cfgSingle, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: &fakeRunner{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, key2, err := d2.SubscribeJetstream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.Close()
+	if want := "jetstream-v2-seq:" + cfgSingle.Jetstream.Host; key2 != want {
+		t.Fatalf("single-host streamKey = %q, want %q", key2, want)
+	}
+}
+
+type retryingFakeTangledAPI struct {
+	*fakeTangledAPI
+	called int
+	onCall func()
+}
+
+func (r *retryingFakeTangledAPI) RetryPendingAttestations(context.Context) (int, int, []string, error) {
+	r.called++
+	if r.onCall != nil {
+		r.onCall()
+	}
+	return 1, 0, nil, nil
+}
+
+func TestDaemonRunRetriesPendingAttestationsOnStartup(t *testing.T) {
+	// Compile-time check that tangledclient.Client satisfies Daemon.Run's retry interface.
+	var _ interface {
+		RetryPendingAttestations(context.Context) (int, int, []string, error)
+	} = (*tangledclient.Client)(nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseAPI, _ := newFixtureAPI("rkey1", testOwnerDID, "alice.example.com")
+	api := &retryingFakeTangledAPI{
+		fakeTangledAPI: baseAPI,
+		onCall:         cancel,
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Scope.Owners = []string{"alice.example.com"}
+	cfg.Jetstream.Host = "127.0.0.1:1"
+	cfg.Jetstream.FailoverHosts = nil
+
+	d, err := daemon.New(ctx, daemon.Dependencies{
+		Config:    cfg,
+		Store:     st,
+		Tangled:   api,
+		Workspace: &fakeWorkspace{dir: t.TempDir()},
+		Runner:    &fakeRunner{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("d.Run() error = %v", err)
+	}
+	if api.called != 1 {
+		t.Fatalf("RetryPendingAttestations called %d times, want 1", api.called)
+	}
+}
