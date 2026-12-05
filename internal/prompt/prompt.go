@@ -3,9 +3,19 @@ package prompt
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
+)
+
+const (
+	maxPromptBodyBytes         = 12 * 1024
+	maxTriggerCommentBytes     = 8 * 1024
+	maxPriorComments           = 15
+	maxPriorCommentBytes       = 2 * 1024
+	maxPriorCommentsTotalBytes = 16 * 1024
+	maxDiffStatBytes           = 16 * 1024
 )
 
 // ReviewInput holds all PR metadata, diff context, and trigger details needed
@@ -21,6 +31,8 @@ type ReviewInput struct {
 	Body              string
 	Author            string
 	TargetBranch      string
+	SourceRepo        string // fork repo DID if different from RepoDID
+	SourceBranch      string
 	WorkspaceDir      string
 	BaseOID           string
 	HeadOID           string
@@ -83,6 +95,12 @@ func Build(in ReviewInput) string {
 	if in.TargetBranch != "" {
 		fmt.Fprintf(&b, "- Target branch: %s\n", in.TargetBranch)
 	}
+	if strings.TrimSpace(in.SourceBranch) != "" {
+		fmt.Fprintf(&b, "- Source branch: %s\n", strings.TrimSpace(in.SourceBranch))
+	}
+	if strings.TrimSpace(in.SourceRepo) != "" {
+		fmt.Fprintf(&b, "- Source repository (fork): %s\n", strings.TrimSpace(in.SourceRepo))
+	}
 	if in.BaseOID != "" {
 		fmt.Fprintf(&b, "- Base commit: %s\n", in.BaseOID)
 	}
@@ -102,7 +120,7 @@ func Build(in ReviewInput) string {
 		fmt.Fprintf(&b, "Trigger: @mention by %s.\n", fallback(in.TriggerActor, "unknown"))
 		if strings.TrimSpace(in.TriggerComment) != "" {
 			b.WriteString("Triggering comment:\n```markdown\n")
-			b.WriteString(strings.TrimSpace(in.TriggerComment))
+			b.WriteString(truncateUTF8(strings.TrimSpace(in.TriggerComment), maxTriggerCommentBytes))
 			b.WriteString("\n```\n\n")
 		}
 		b.WriteString("Address the request or question directly, referencing exact `file:line` locations (or Tangled inline diff links when a Diff URL is shown above) and concrete code suggestions where applicable, and post your reply with `comment_on_pull_request`.\n\n")
@@ -116,25 +134,44 @@ func Build(in ReviewInput) string {
 
 	if !in.ResumedSession && strings.TrimSpace(in.Body) != "" {
 		b.WriteString("PR description:\n```markdown\n")
-		b.WriteString(strings.TrimSpace(in.Body))
+		b.WriteString(truncateUTF8(strings.TrimSpace(in.Body), maxPromptBodyBytes))
 		b.WriteString("\n```\n\n")
 	}
 
 	if !in.ResumedSession && len(in.PriorComments) > 0 {
-		b.WriteString("Recent PR discussion (oldest first):\n")
 		start := 0
-		if len(in.PriorComments) > 15 {
-			start = len(in.PriorComments) - 15
+		if len(in.PriorComments) > maxPriorComments {
+			start = len(in.PriorComments) - maxPriorComments
 		}
-		for _, c := range in.PriorComments[start:] {
-			fmt.Fprintf(&b, "- [%s] %s:\n  %s\n", c.CreatedAt, fallback(c.EditorDID, "unknown"), indentLines(strings.TrimSpace(c.Body)))
+		recent := in.PriorComments[start:]
+		// Keep the most recent comments that fit within the total byte budget.
+		selected := make([]string, 0, len(recent))
+		totalBytes := 0
+		for i := len(recent) - 1; i >= 0; i-- {
+			c := recent[i]
+			trimmed := truncateUTF8(strings.TrimSpace(c.Body), maxPriorCommentBytes)
+			entry := fmt.Sprintf("- [%s] %s:\n  %s\n", c.CreatedAt, fallback(c.EditorDID, "unknown"), indentLines(trimmed))
+			if len(selected) > 0 && totalBytes+len(entry) > maxPriorCommentsTotalBytes {
+				break
+			}
+			selected = append(selected, entry)
+			totalBytes += len(entry)
 		}
-		b.WriteString("\n")
+		if len(selected) > 0 {
+			b.WriteString("Recent PR discussion (oldest first):\n")
+			if len(selected) < len(in.PriorComments) {
+				fmt.Fprintf(&b, "(showing latest %d of %d comments; call view_pull_request if you need earlier context)\n", len(selected), len(in.PriorComments))
+			}
+			for i := len(selected) - 1; i >= 0; i-- {
+				b.WriteString(selected[i])
+			}
+			b.WriteString("\n")
+		}
 	}
 
 	if in.DiffStat != "" {
 		b.WriteString("Diff stat:\n```\n")
-		b.WriteString(in.DiffStat)
+		b.WriteString(truncateUTF8(in.DiffStat, maxDiffStatBytes))
 		b.WriteString("\n```\n\n")
 	}
 
@@ -151,6 +188,17 @@ func Build(in ReviewInput) string {
 	}
 
 	return b.String()
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n... (truncated)"
 }
 
 func fallback(val, def string) string {

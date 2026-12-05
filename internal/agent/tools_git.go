@@ -41,7 +41,7 @@ func (tb *localToolbox) gitTools() []Tool {
 					"type": "object",
 					"properties": map[string]any{
 						"rev":   map[string]any{"type": "string", "description": "Optional revision or range (e.g. 'HEAD', 'base..head')"},
-						"limit": map[string]any{"type": "integer", "description": "Maximum commits to return (default 20, max 100)"},
+						"limit": map[string]any{"type": "integer", "description": "Maximum commits to return (default 20, max 50)"},
 						"path":  map[string]any{"type": "string", "description": "Optional repository-relative path filter"},
 					},
 				},

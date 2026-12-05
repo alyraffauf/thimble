@@ -89,9 +89,10 @@ func (tb *tangledToolbox) tools() []Tool {
 		{
 			Def: ToolDef{
 				Name:        "list_pipelines",
-				Description: "List CI pipelines for a repository.",
+				Description: "List CI pipelines for a repository (newest first).",
 				InputSchema: objectSchema(map[string]any{
-					"repo": strProp("Target repository as owner/repo or repo DID"),
+					"repo":  strProp("Target repository as owner/repo or repo DID"),
+					"limit": map[string]any{"type": "integer", "description": "Maximum pipelines to return (default 10, max 30)"},
 				}, "repo"),
 			},
 			Handler: tb.listPipelines,
@@ -120,14 +121,14 @@ func (tb *tangledToolbox) tools() []Tool {
 		{
 			Def: ToolDef{
 				Name:        "pipeline_logs",
-				Description: "Read CI pipeline logs within time and output limits.",
+				Description: "Read CI pipeline logs within time and output limits. When output exceeds the tool limit, the tail (most recent lines) is preserved.",
 				InputSchema: objectSchema(map[string]any{
 					"repo":            strProp("Target repository as owner/repo or repo DID"),
 					"pipeline_id":     strProp("Pipeline ID; omit for the latest pipeline"),
 					"workflows":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional workflow names to include"},
-					"max_events":      map[string]any{"type": "integer", "description": "Maximum log events (default 500, max 10000)"},
-					"max_bytes":       map[string]any{"type": "integer", "description": "Maximum response bytes (default 262144, max 1048576)"},
-					"timeout_seconds": map[string]any{"type": "number", "description": "Collection timeout in seconds (default 10, max 60)"},
+					"max_events":      map[string]any{"type": "integer", "description": "Maximum log events (default 200, max 2000)"},
+					"max_bytes":       map[string]any{"type": "integer", "description": "Maximum response bytes (default 24576, max 131072)"},
+					"timeout_seconds": map[string]any{"type": "number", "description": "Collection timeout in seconds (default 10, max 30)"},
 				}, "repo"),
 			},
 			Handler: tb.pipelineLogs,
@@ -178,7 +179,10 @@ func (tb *tangledToolbox) viewPullRequest(ctx context.Context, raw json.RawMessa
 		return "", err
 	}
 	res, err := tb.svc.ViewPullRequest(ctx, in.Repo, in.Rkey)
-	return marshalToolResult(res, err)
+	if err != nil {
+		return "", err
+	}
+	return marshalToolResult(trimTicketDetailForTool(res), nil)
 }
 
 func (tb *tangledToolbox) diffPullRequest(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -198,17 +202,20 @@ func (tb *tangledToolbox) diffPullRequest(ctx context.Context, raw json.RawMessa
 	// Pin the diff for the active PR review target so mid-review pushes cannot
 	// mix findings from a newer patch round with the reviewed head's metadata.
 	if tb.sessionCtx.PinnedDiff != "" && tb.sessionCtx.AllowsTarget(in.Repo, in.Rkey) == nil {
-		return marshalToolResult(&tangledclient.PullDiffView{
+		return marshalToolResult(trimPullDiffForTool(&tangledclient.PullDiffView{
 			URI:   tb.sessionCtx.TicketURI,
 			CID:   tb.sessionCtx.TicketCID,
 			Rkey:  in.Rkey,
 			Base:  tb.sessionCtx.BaseOID,
 			Head:  tb.sessionCtx.HeadOID,
 			Patch: tb.sessionCtx.PinnedDiff,
-		}, nil)
+		}), nil)
 	}
 	res, err := tb.svc.DiffPullRequest(ctx, in.Repo, in.Rkey)
-	return marshalToolResult(res, err)
+	if err != nil {
+		return "", err
+	}
+	return marshalToolResult(trimPullDiffForTool(res), nil)
 }
 
 func (tb *tangledToolbox) listIssues(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -230,7 +237,7 @@ func (tb *tangledToolbox) listIssues(ctx context.Context, raw json.RawMessage) (
 		Author: in.Author,
 		State:  in.State,
 		Labels: in.Labels,
-		Limit:  clampInt(in.Limit, 50, 100),
+		Limit:  clampInt(in.Limit, 25, 50),
 		Order:  in.Order,
 	})
 	return marshalToolResult(res, err)
@@ -251,12 +258,16 @@ func (tb *tangledToolbox) viewIssue(ctx context.Context, raw json.RawMessage) (s
 		return "", err
 	}
 	res, err := tb.svc.ViewIssue(ctx, in.Repo, in.Rkey)
-	return marshalToolResult(res, err)
+	if err != nil {
+		return "", err
+	}
+	return marshalToolResult(trimTicketDetailForTool(res), nil)
 }
 
 func (tb *tangledToolbox) listPipelines(ctx context.Context, raw json.RawMessage) (string, error) {
 	var in struct {
-		Repo string `json:"repo"`
+		Repo  string `json:"repo"`
+		Limit int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return "", fmt.Errorf("invalid list_pipelines arguments: %w", err)
@@ -265,7 +276,19 @@ func (tb *tangledToolbox) listPipelines(ctx context.Context, raw json.RawMessage
 		return "", err
 	}
 	res, err := tb.svc.ListPipelines(ctx, in.Repo)
-	return marshalToolResult(res, err)
+	if err != nil {
+		return "", err
+	}
+	limit := clampInt(in.Limit, 10, 30)
+	if res != nil && len(res.Pipelines) > limit {
+		return marshalToolResult(map[string]any{
+			"repo":      res.Repo,
+			"pipelines": res.Pipelines[:limit],
+			"total":     len(res.Pipelines),
+			"truncated": true,
+		}, nil)
+	}
+	return marshalToolResult(res, nil)
 }
 
 func (tb *tangledToolbox) viewPipeline(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -317,18 +340,21 @@ func (tb *tangledToolbox) pipelineLogs(ctx context.Context, raw json.RawMessage)
 	}
 	timeout := 10 * time.Second
 	if in.TimeoutSeconds > 0 {
-		if in.TimeoutSeconds > 60 {
-			in.TimeoutSeconds = 60
+		if in.TimeoutSeconds > 30 {
+			in.TimeoutSeconds = 30
 		}
 		timeout = time.Duration(in.TimeoutSeconds * float64(time.Second))
 	}
 	res, err := tb.svc.CollectPipelineLogs(ctx, in.Repo, in.PipelineID, spindle.LogCollectionOptions{
 		Workflows: in.Workflows,
-		MaxEvents: clampInt(in.MaxEvents, 500, 10000),
-		MaxBytes:  clampInt(in.MaxBytes, 262144, 1048576),
+		MaxEvents: clampInt(in.MaxEvents, 200, 2000),
+		MaxBytes:  clampInt(in.MaxBytes, 24*1024, 128*1024),
 		Timeout:   timeout,
 	})
-	return marshalToolResult(res, err)
+	if err != nil {
+		return "", err
+	}
+	return marshalToolResult(trimPipelineLogsForTool(res, maxToolOutputBytes), nil)
 }
 
 func (tb *tangledToolbox) commentOnPullRequest(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -380,6 +406,82 @@ func (tb *tangledToolbox) commentOnPullRequest(ctx context.Context, raw json.Raw
 	})
 
 	return marshalToolResult(created, nil)
+}
+
+func trimTicketDetailForTool(in *tangledclient.TicketDetailView) *tangledclient.TicketDetailView {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Body = truncateText(out.Body, 12*1024)
+	if len(in.Comments) > 0 {
+		const (
+			maxComments        = 30
+			maxCommentBodySize = 2 * 1024
+		)
+		start := 0
+		if len(in.Comments) > maxComments {
+			start = len(in.Comments) - maxComments
+		}
+		trimmed := make([]tangledclient.CommentInfo, 0, len(in.Comments)-start)
+		for _, c := range in.Comments[start:] {
+			c.Body = truncateText(c.Body, maxCommentBodySize)
+			trimmed = append(trimmed, c)
+		}
+		out.Comments = trimmed
+	}
+	return &out
+}
+
+func trimPullDiffForTool(in *tangledclient.PullDiffView) *tangledclient.PullDiffView {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	// Reserve headroom for JSON wrapper fields and escaping so the result stays valid JSON.
+	out.Patch = truncateText(out.Patch, maxToolOutputBytes-4096)
+	return &out
+}
+
+// trimPipelineLogsForTool keeps the tail of CI log events when serialized JSON
+// would exceed maxBytes, since build and test failures appear at the end.
+func trimPipelineLogsForTool(in *spindle.LogCollectionResult, maxBytes int) *spindle.LogCollectionResult {
+	if in == nil || maxBytes <= 0 {
+		return in
+	}
+	out := *in
+	if len(in.Events) > 0 {
+		out.Events = make([]spindle.PipelineLogEvent, len(in.Events))
+		copy(out.Events, in.Events)
+		for i := range out.Events {
+			if out.Events[i].Data != nil && len(out.Events[i].Data.Content) > 1024 {
+				d := *out.Events[i].Data
+				d.Content = truncateText(d.Content, 1024)
+				out.Events[i].Data = &d
+			}
+		}
+	}
+
+	raw, err := json.Marshal(&out)
+	if err != nil || len(raw) <= maxBytes {
+		return &out
+	}
+
+	total := len(out.Events)
+	dropped := 0
+	for len(out.Events) > 1 {
+		// Drop from the front in chunks to converge quickly while keeping the tail.
+		step := max(len(out.Events)/4, 1)
+		out.Events = out.Events[step:]
+		dropped += step
+		out.EventCount = len(out.Events)
+		out.Truncated = true
+		out.Description = fmt.Sprintf("omitted %d earliest of %d log events to fit tool output limit (tail preserved)", dropped, total)
+		if raw, err := json.Marshal(&out); err == nil && len(raw) <= maxBytes {
+			return &out
+		}
+	}
+	return &out
 }
 
 func objectSchema(props map[string]any, required ...string) map[string]any {

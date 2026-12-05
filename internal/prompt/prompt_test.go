@@ -64,3 +64,45 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildCapsOversizedFieldsAndIncludesForkMetadata(t *testing.T) {
+	comments := make([]tangledclient.CommentInfo, 0, 20)
+	for i := 0; i < 20; i++ {
+		comments = append(comments, tangledclient.CommentInfo{
+			EditorDID: "did:plc:user",
+			CreatedAt: "2026-12-05T10:00:00Z",
+			Body:      strings.Repeat("a", 3000),
+		})
+	}
+	comments[len(comments)-1].Body = "LATEST_COMMENT_SENTINEL"
+
+	out := prompt.Build(prompt.ReviewInput{
+		Trigger:       scope.TriggerNewPR,
+		RepoTarget:    "alice.example.com/thimble",
+		RepoDID:       "did:plc:repo1",
+		TicketRkey:    "4",
+		DiffBaseURL:   "https://tangled.org/alice.example.com/thimble/pulls/4/1",
+		TargetBranch:  "main",
+		SourceBranch:  "fix-race",
+		SourceRepo:    "did:plc:fork123",
+		Body:          strings.Repeat("B", 30000),
+		DiffStat:      strings.Repeat("S", 30000),
+		PriorComments: comments,
+	})
+
+	for _, want := range []string{
+		"- Source branch: fix-race",
+		"- Source repository (fork): did:plc:fork123",
+		"https://tangled.org/alice.example.com/thimble/pulls/4/1",
+		"LATEST_COMMENT_SENTINEL",
+		"... (truncated)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("prompt missing %q", want)
+		}
+	}
+	// Total prompt should remain bounded well below the raw ~120 KiB input.
+	if len(out) > 60*1024 {
+		t.Fatalf("prompt was not bounded: len=%d", len(out))
+	}
+}

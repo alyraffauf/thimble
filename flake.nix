@@ -60,7 +60,7 @@
         nativeBuildInputs = [pkgs.makeWrapper];
         postInstall = ''
           wrapProgram $out/bin/thimble \
-            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.git]}
+            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.git pkgs.ripgrep]}
         '';
         meta = with pkgs.lib; {
           description = "Automated AI pull request reviewer daemon for Tangled";
@@ -76,6 +76,7 @@
         packages = with pkgs; [
           go
           git
+          ripgrep
           just
           sqlite
           treefmtEval.${pkgs.stdenv.hostPlatform.system}.config.build.wrapper

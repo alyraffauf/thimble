@@ -236,7 +236,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	}
 	for _, want := range []string{
 		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble), please verify findings",
+		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
 		"> Model: `claude-sonnet-4-5-20250929`",
 		"> Commit: `" + env.head1OID[:7] + "`",
 		"Bug at `calc.go:8`",
@@ -313,7 +313,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	}
 	for _, want := range []string{
 		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble), please verify findings",
+		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
 		"Verified `b == 0` guard",
 		"> Commit: `" + head2OID[:7] + "`",
 	} {
@@ -378,7 +378,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	c3 := posted[2]
 	for _, want := range []string{
 		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble), please verify findings",
+		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
 		"`Divide` at `calc.go:4`",
 	} {
 		if !strings.Contains(c3.Body, want) {
@@ -571,7 +571,7 @@ func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 	}
 	for _, want := range []string{
 		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble), please verify findings",
+		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
 		"> Model: `qwen2.5-coder:32b`",
 		"> Commit: `" + env.head1OID[:7] + "`",
 		"Unchecked divide by zero in Ratio",

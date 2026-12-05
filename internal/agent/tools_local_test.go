@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alyraffauf/thimble/internal/spindle"
 )
 
 func initTestGitRepo(t *testing.T) (string, string, string) {
@@ -202,5 +204,95 @@ func TestLocalGitToolsAndFlagInjectionProtection(t *testing.T) {
 	}
 	if _, err := handlers["git_show"](ctx, json.RawMessage(`{"rev":"HEAD","path":"../secret.txt"}`)); err == nil {
 		t.Fatal("git_show should reject escaping path")
+	}
+}
+
+func TestSearchFilesRespectsLimitAndFallbackWithoutRG(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseOID, headOID := initTestGitRepo(t)
+
+	// Add a .gitignore and an ignored file plus multiple matching lines.
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored.txt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "ignored.txt"), []byte("NEEDLE_IGNORED\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "hits.txt"), []byte("NEEDLE 1\nNEEDLE 2\nNEEDLE 3\nNEEDLE 4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tools, err := newLocalTools(repoDir, baseOID, headOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handlers := toolMapByName(t, tools)
+
+	// Limit truncation works (with rg if installed, or Go fallback).
+	out, err := handlers["search_files"](ctx, json.RawMessage(`{"pattern":"NEEDLE","max_matches":2}`))
+	if err != nil {
+		t.Fatalf("search_files() error = %v", err)
+	}
+	if !strings.Contains(out, "hits.txt:1: NEEDLE 1") || !strings.Contains(out, "truncated at 2 matches") {
+		t.Fatalf("unexpected truncated search_files output:\n%s", out)
+	}
+
+	// If rg is installed, verify .gitignore is respected.
+	if _, err := exec.LookPath("rg"); err == nil {
+		ignOut, err := handlers["search_files"](ctx, json.RawMessage(`{"pattern":"NEEDLE_IGNORED"}`))
+		if err != nil {
+			t.Fatalf("search_files(ignored) error = %v", err)
+		}
+		if ignOut != "(no matches)" {
+			t.Fatalf("expected rg to skip gitignored file, got:\n%s", ignOut)
+		}
+	}
+
+	// Exercise pure-Go fallback when rg is not on PATH.
+	t.Setenv("PATH", "")
+	fallbackOut, err := handlers["search_files"](ctx, json.RawMessage(`{"pattern":"NEEDLE 3"}`))
+	if err != nil {
+		t.Fatalf("search_files(fallback) error = %v", err)
+	}
+	if !strings.Contains(fallbackOut, "hits.txt:3: NEEDLE 3") {
+		t.Fatalf("unexpected fallback search_files output:\n%s", fallbackOut)
+	}
+}
+
+func TestTrimPipelineLogsPreservesTailAndValidJSON(t *testing.T) {
+	events := make([]spindle.PipelineLogEvent, 0, 200)
+	for i := 0; i < 199; i++ {
+		events = append(events, spindle.PipelineLogEvent{
+			Type: "data",
+			Data: &spindle.PipelineLogData{
+				Workflow: "ci",
+				Content:  strings.Repeat("x", 180),
+			},
+		})
+	}
+	events = append(events, spindle.PipelineLogEvent{
+		Type: "data",
+		Data: &spindle.PipelineLogData{
+			Workflow: "ci",
+			Content:  "FAIL: TestFinalFailure sentinel",
+		},
+	})
+
+	trimmed := trimPipelineLogsForTool(&spindle.LogCollectionResult{
+		Events:     events,
+		EventCount: len(events),
+		StopReason: "eof",
+		PipelineID: "p1",
+	}, 4096)
+
+	raw, err := json.Marshal(trimmed)
+	if err != nil {
+		t.Fatalf("json.Marshal(trimmed): %v", err)
+	}
+	if len(raw) > 4096 {
+		t.Fatalf("trimmed pipeline logs exceeded budget: %d > 4096", len(raw))
+	}
+	if !trimmed.Truncated || !strings.Contains(string(raw), "TestFinalFailure sentinel") {
+		t.Fatalf("expected truncated logs preserving failure tail, got:\n%s", string(raw))
 	}
 }

@@ -203,6 +203,12 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 		)
 	}
 
+	sourceRepo := ""
+	if patchInfo.Patch != nil && patchInfo.Patch.Source != nil &&
+		patchInfo.Patch.Source.Repo != "" && patchInfo.Patch.Source.Repo != view.Repo.Did {
+		sourceRepo = patchInfo.Patch.Source.Repo
+	}
+
 	res, err := d.runner.RunReview(ctx, agent.ReviewRequest{
 		WorkspaceDir:    prepared.Dir,
 		TicketURI:       view.Uri,
@@ -231,6 +237,8 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 				Body:            body,
 				Author:          author,
 				TargetBranch:    targetBranch,
+				SourceRepo:      sourceRepo,
+				SourceBranch:    sourceBranch,
 				WorkspaceDir:    prepared.Dir,
 				BaseOID:         prepared.BaseOID,
 				HeadOID:         prepared.HeadOID,

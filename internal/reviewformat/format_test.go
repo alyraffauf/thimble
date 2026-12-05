@@ -18,7 +18,7 @@ func TestFormatRendersNoteHeaderWithoutFooter(t *testing.T) {
 
 	want := strings.Join([]string{
 		"> [!NOTE]",
-		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble), please verify findings**  ",
+		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble)**  ",
 		"> Model: `gpt-6.2-sol` (`high` effort)  ",
 		"> Commit: `8709255`",
 		"",

@@ -290,7 +290,7 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	}
 	for _, want := range []string{
 		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble), please verify findings",
+		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
 		"> Model: `gpt-6.2-sol` (`low` effort)",
 		"> Commit: `" + env.head1OID[:7] + "`",
 		"Found divide-by-zero bug",

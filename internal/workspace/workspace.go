@@ -12,7 +12,7 @@ import (
 	"sync"
 )
 
-const defaultMaxDiffBytes = 128 * 1024
+const defaultMaxDiffBytes = 64 * 1024
 
 // Request identifies the repository and commits to check out for a PR review.
 type Request struct {

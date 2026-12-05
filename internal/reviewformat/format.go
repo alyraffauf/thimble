@@ -34,7 +34,7 @@ func Format(body string, meta Meta) string {
 
 func buildHeader(meta Meta) string {
 	bodyLines := []string{
-		fmt.Sprintf("> 🤖 **Automated review by [thimble](%s), please verify findings**", projectURL),
+		fmt.Sprintf("> 🤖 **Automated review by [thimble](%s)**", projectURL),
 		"> Model: " + formatModel(meta),
 	}
 	if shortHead := shortSHA(meta.HeadOID); shortHead != "" {

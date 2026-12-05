@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -17,15 +18,16 @@ import (
 )
 
 const (
-	maxToolOutputBytes = 64 * 1024
-	maxReadFileLines   = 400
+	maxToolOutputBytes = 32 * 1024
+	maxReadFileLines   = 300
 	maxSearchFileBytes = 1024 * 1024
-	defaultListEntries = 200
-	maxListEntries     = 500
+	maxSearchLineBytes = 400
+	defaultListEntries = 150
+	maxListEntries     = 400
 	defaultSearchHits  = 50
-	maxSearchHits      = 200
+	maxSearchHits      = 150
 	defaultLogCommits  = 20
-	maxLogCommits      = 100
+	maxLogCommits      = 50
 )
 
 type localToolbox struct {
@@ -59,7 +61,7 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 					"properties": map[string]any{
 						"path":       map[string]any{"type": "string", "description": "Repository-relative file path"},
 						"start_line": map[string]any{"type": "integer", "description": "1-based start line (default 1)"},
-						"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line (default start_line + 399)"},
+						"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line (default start_line + 299)"},
 					},
 					"required": []string{"path"},
 				},
@@ -74,7 +76,7 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 					"type": "object",
 					"properties": map[string]any{
 						"path":        map[string]any{"type": "string", "description": "Optional repository-relative subdirectory"},
-						"max_entries": map[string]any{"type": "integer", "description": "Maximum entries to return (default 200, max 500)"},
+						"max_entries": map[string]any{"type": "integer", "description": "Maximum entries to return (default 150, max 400)"},
 					},
 				},
 			},
@@ -83,14 +85,14 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 		{
 			Def: ToolDef{
 				Name:        "search_files",
-				Description: "Search text files in the PR worktree using a Go regular expression (RE2). Returns path:line: text matches.",
+				Description: "Search text files in the PR worktree by regular expression (uses ripgrep when available, respecting .gitignore). Returns path:line: text matches.",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"pattern":     map[string]any{"type": "string", "description": "RE2 regular expression pattern"},
+						"pattern":     map[string]any{"type": "string", "description": "Regular expression pattern"},
 						"path":        map[string]any{"type": "string", "description": "Optional repository-relative subdirectory or file"},
 						"glob":        map[string]any{"type": "string", "description": "Optional filename glob filter (e.g. '*.go')"},
-						"max_matches": map[string]any{"type": "integer", "description": "Maximum matches to return (default 50, max 200)"},
+						"max_matches": map[string]any{"type": "integer", "description": "Maximum matches to return (default 50, max 150)"},
 					},
 					"required": []string{"pattern"},
 				},
@@ -324,16 +326,117 @@ func (tb *localToolbox) searchFiles(ctx context.Context, raw json.RawMessage) (s
 	if strings.TrimSpace(in.Pattern) == "" {
 		return "", errors.New("pattern is required")
 	}
-	re, err := regexp.Compile(in.Pattern)
-	if err != nil {
-		return "", fmt.Errorf("invalid regex %q: %w", in.Pattern, err)
+	if strings.ContainsRune(in.Glob, '\x00') {
+		return "", errors.New("invalid glob pattern")
 	}
 
-	target, _, err := tb.resolvePath(in.Path)
+	target, relTarget, err := tb.resolvePath(in.Path)
 	if err != nil {
 		return "", err
 	}
 	limit := clampInt(in.MaxMatches, defaultSearchHits, maxSearchHits)
+
+	if rgPath, err := exec.LookPath("rg"); err == nil {
+		return tb.searchFilesRG(ctx, rgPath, in.Pattern, relTarget, in.Glob, limit)
+	}
+	return tb.searchFilesGo(ctx, in.Pattern, target, in.Glob, limit)
+}
+
+func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relTarget, glob string, limit int) (string, error) {
+	rgCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	searchArg := "."
+	if relTarget != "" && relTarget != "." {
+		searchArg = "./" + filepath.ToSlash(relTarget)
+	}
+
+	args := []string{
+		"--no-config",
+		"--no-follow",
+		"--color=never",
+		"--line-number",
+		"--with-filename",
+		"--no-heading",
+		"--null",
+		"--max-filesize=1M",
+		fmt.Sprintf("--max-columns=%d", maxSearchLineBytes),
+		"--max-columns-preview",
+		"--glob=!.git/**",
+	}
+	if glob != "" {
+		args = append(args, "--glob="+glob)
+	}
+	args = append(args, "--", pattern, searchArg)
+
+	cmd := exec.CommandContext(rgCtx, rgPath, args...)
+	cmd.Dir = tb.root
+	cmd.Env = append(os.Environ(), "RIPGREP_CONFIG_PATH=")
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("rg stdout pipe: %w", err)
+	}
+	stderr := &limitedBuffer{limit: maxGitStderrBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("start rg: %w", err)
+	}
+
+	var matches []string
+	truncated := false
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 16*1024), 512*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		pathPart, rest, ok := strings.Cut(line, "\x00")
+		if !ok {
+			continue
+		}
+		lineNo, text, ok := strings.Cut(rest, ":")
+		if !ok {
+			continue
+		}
+		pathPart = strings.TrimPrefix(filepath.ToSlash(pathPart), "./")
+		matches = append(matches, fmt.Sprintf("%s:%s: %s", pathPart, lineNo, truncateText(text, maxSearchLineBytes)))
+		if len(matches) >= limit {
+			truncated = true
+			cancel()
+			break
+		}
+	}
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+
+	if truncated {
+		return formatSearchMatches(matches, limit, true), nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if scanErr != nil {
+		return "", fmt.Errorf("read rg output: %w", scanErr)
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+			return "(no matches)", nil
+		}
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return "", fmt.Errorf("search_files (rg): %s", errMsg)
+		}
+		return "", fmt.Errorf("search_files (rg): %w", waitErr)
+	}
+	return formatSearchMatches(matches, limit, false), nil
+}
+
+func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob string, limit int) (string, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return "", fmt.Errorf("invalid regex %q: %w", pattern, err)
+	}
 
 	var matches []string
 	truncated := false
@@ -354,10 +457,10 @@ func (tb *localToolbox) searchFiles(ctx context.Context, raw json.RawMessage) (s
 		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if in.Glob != "" {
-			ok, merr := filepath.Match(in.Glob, d.Name())
+		if glob != "" {
+			ok, merr := filepath.Match(glob, d.Name())
 			if merr != nil {
-				return fmt.Errorf("invalid glob %q: %w", in.Glob, merr)
+				return fmt.Errorf("invalid glob %q: %w", glob, merr)
 			}
 			if !ok {
 				return nil
@@ -384,7 +487,7 @@ func (tb *localToolbox) searchFiles(ctx context.Context, raw json.RawMessage) (s
 			lineNo++
 			line := scanner.Text()
 			if re.MatchString(line) {
-				matches = append(matches, fmt.Sprintf("%s:%d: %s", relSlash, lineNo, truncateText(line, 400)))
+				matches = append(matches, fmt.Sprintf("%s:%d: %s", relSlash, lineNo, truncateText(line, maxSearchLineBytes)))
 				if len(matches) >= limit {
 					truncated = true
 					return fs.SkipAll
@@ -396,14 +499,18 @@ func (tb *localToolbox) searchFiles(ctx context.Context, raw json.RawMessage) (s
 	if err != nil {
 		return "", fmt.Errorf("search files: %w", err)
 	}
+	return formatSearchMatches(matches, limit, truncated), nil
+}
+
+func formatSearchMatches(matches []string, limit int, truncated bool) string {
 	if len(matches) == 0 {
-		return "(no matches)", nil
+		return "(no matches)"
 	}
 	out := strings.Join(matches, "\n")
 	if truncated {
 		out += fmt.Sprintf("\n... (truncated at %d matches)", limit)
 	}
-	return truncateText(out, maxToolOutputBytes), nil
+	return truncateText(out, maxToolOutputBytes)
 }
 
 func clampInt(val, def, maxVal int) int {
