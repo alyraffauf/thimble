@@ -60,6 +60,9 @@ func TestFormatInvariants(t *testing.T) {
 			if strings.ContainsRune(line, '\r') || !strings.HasPrefix(line, "> ") {
 				t.Fatalf("header line %d broke blockquote framing: %q", i, line)
 			}
+			if i >= 1 && i < len(headerLines)-1 && !strings.HasSuffix(line, "  ") {
+				t.Fatalf("header line %d missing Markdown hard line break: %q", i, line)
+			}
 		}
 
 		wantBody := strings.TrimSpace(body)

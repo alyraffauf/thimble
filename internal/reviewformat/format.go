@@ -33,15 +33,16 @@ func Format(body string, meta Meta) string {
 }
 
 func buildHeader(meta Meta) string {
-	lines := []string{
-		"> [!NOTE]",
+	bodyLines := []string{
 		fmt.Sprintf("> 🤖 **Automated review by [thimble](%s), please verify findings**", projectURL),
 		"> Model: " + formatModel(meta),
 	}
 	if shortHead := shortSHA(meta.HeadOID); shortHead != "" {
-		lines = append(lines, "> Commit: "+inlineCode(shortHead))
+		bodyLines = append(bodyLines, "> Commit: "+inlineCode(shortHead))
 	}
-	return strings.Join(lines, "\n")
+	// CommonMark collapses single newlines inside a blockquote into spaces;
+	// two trailing spaces produce explicit hard line breaks between lines.
+	return "> [!NOTE]\n" + strings.Join(bodyLines, "  \n")
 }
 
 func formatModel(meta Meta) string {
