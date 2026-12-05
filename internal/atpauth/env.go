@@ -44,9 +44,3 @@ func ResolveEnvAppPassword() (string, error) {
 	}
 	return strings.TrimSpace(os.Getenv(EnvAppPasswordVar)), nil
 }
-
-// EnvSecretVars returns the environment variable names that carry credentials
-// and must be scrubbed from untrusted subprocesses (such as ACP LLM harnesses).
-func EnvSecretVars() []string {
-	return []string{EnvAppPasswordVar, EnvAppPasswordFileVar}
-}

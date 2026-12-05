@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/alyraffauf/thimble/internal/acpclient"
+	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
@@ -44,9 +44,9 @@ type WorkspacePreparer interface {
 	Prepare(ctx context.Context, req workspace.Request) (workspace.Prepared, error)
 }
 
-// ReviewRunner runs an ACP review session against a prepared workspace.
+// ReviewRunner runs a PR review session against a prepared workspace.
 type ReviewRunner interface {
-	RunReview(ctx context.Context, req acpclient.ReviewRequest) (acpclient.ReviewResult, error)
+	RunReview(ctx context.Context, req agent.ReviewRequest) (agent.ReviewResult, error)
 }
 
 // ReviewJob describes a single deduplicated PR review work item.
@@ -56,10 +56,16 @@ type ReviewJob struct {
 	TicketURI      string
 	RepoDID        string
 	TicketRkey     string
-	PatchCID       string
 	Patch          *tangled.ReviewPatch
 	TriggerComment string
 	TriggerActor   string
+}
+
+type cursorBatch struct {
+	cursor    uint64
+	witnessed int64
+	pending   int
+	aborted   bool
 }
 
 // Dependencies wires external boundaries into the Daemon.
@@ -75,7 +81,7 @@ type Dependencies struct {
 
 // Daemon watches Jetstream v2 for Tangled events, validates records against
 // upstream lexicons, matches scope and @mention rules, and dispatches bounded
-// per-PR ACP review jobs.
+// per-PR review jobs.
 type Daemon struct {
 	cfg       config.Config
 	store     *store.Store
@@ -91,6 +97,11 @@ type Daemon struct {
 	prLockMu sync.Mutex
 	prLocks  map[string]*sync.Mutex
 	wg       sync.WaitGroup
+
+	cursorMu        sync.Mutex
+	cursorStreamKey string
+	activeBatch     *cursorBatch
+	cursorQueue     []*cursorBatch
 }
 
 // New constructs a Daemon and resolves configured handles and repositories into
@@ -106,7 +117,7 @@ func New(ctx context.Context, deps Dependencies) (*Daemon, error) {
 		return nil, errors.New("daemon requires workspace manager")
 	}
 	if deps.Runner == nil {
-		return nil, errors.New("daemon requires acp runner")
+		return nil, errors.New("daemon requires review runner")
 	}
 	val := deps.Validator
 	if val == nil {
@@ -231,6 +242,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 		"collections", d.cfg.Jetstream.Collections,
 	)
 
+	d.cursorMu.Lock()
+	d.cursorStreamKey = streamKey
+	d.activeBatch = nil
+	d.cursorQueue = nil
+	d.cursorMu.Unlock()
+
 	for batch, err := range client.Events(ctx) {
 		if err != nil {
 			if ctx.Err() != nil {
@@ -244,25 +261,95 @@ func (d *Daemon) Run(ctx context.Context) error {
 			continue
 		}
 
+		events := batch.Events()
 		var lastWitnessed int64
-		for i := range batch.Events() {
-			ev := &batch.Events()[i]
-			if ev.WitnessedAtUS > lastWitnessed {
-				lastWitnessed = ev.WitnessedAtUS
+		for i := range events {
+			if events[i].WitnessedAtUS > lastWitnessed {
+				lastWitnessed = events[i].WitnessedAtUS
 			}
-			d.HandleEvent(ctx, ev)
 		}
 
-		if lastCursor := batch.LastCursor(); lastCursor > 0 {
-			if err := d.store.SaveCursor(context.Background(), streamKey, lastCursor, lastWitnessed); err != nil {
-				d.logger.Warn("failed to save jetstream cursor", "stream_key", streamKey, "cursor", lastCursor, "err", err)
-			}
+		entry := d.beginBatch(batch.LastCursor(), lastWitnessed)
+		for i := range events {
+			d.HandleEvent(ctx, &events[i])
 		}
+		d.endBatchDispatch(entry)
 	}
 
 	d.logger.Info("shutting down daemon; waiting for in-flight reviews")
 	d.wg.Wait()
 	return nil
+}
+
+func (d *Daemon) beginBatch(cursor uint64, witnessed int64) *cursorBatch {
+	if cursor == 0 {
+		return nil
+	}
+	entry := &cursorBatch{
+		cursor:    cursor,
+		witnessed: witnessed,
+		pending:   1, // held until synchronous batch dispatch finishes
+	}
+	d.cursorMu.Lock()
+	d.cursorQueue = append(d.cursorQueue, entry)
+	d.activeBatch = entry
+	d.cursorMu.Unlock()
+	return entry
+}
+
+func (d *Daemon) attachBatchJob() *cursorBatch {
+	d.cursorMu.Lock()
+	defer d.cursorMu.Unlock()
+	if d.activeBatch == nil {
+		return nil
+	}
+	d.activeBatch.pending++
+	return d.activeBatch
+}
+
+func (d *Daemon) endBatchDispatch(entry *cursorBatch) {
+	if entry == nil {
+		return
+	}
+	d.cursorMu.Lock()
+	if d.activeBatch == entry {
+		d.activeBatch = nil
+	}
+	d.cursorMu.Unlock()
+	d.finishBatchUnit(entry, false)
+}
+
+func (d *Daemon) finishBatchUnit(entry *cursorBatch, aborted bool) {
+	if entry == nil {
+		return
+	}
+	d.cursorMu.Lock()
+	if aborted {
+		entry.aborted = true
+	}
+	entry.pending--
+
+	var (
+		commitCursor    uint64
+		commitWitnessed int64
+		streamKey       = d.cursorStreamKey
+	)
+	for len(d.cursorQueue) > 0 {
+		head := d.cursorQueue[0]
+		if head.pending > 0 || head.aborted {
+			break
+		}
+		commitCursor = head.cursor
+		commitWitnessed = head.witnessed
+		d.cursorQueue = d.cursorQueue[1:]
+	}
+	d.cursorMu.Unlock()
+
+	if commitCursor > 0 && streamKey != "" {
+		if err := d.store.SaveCursor(context.Background(), streamKey, commitCursor, commitWitnessed); err != nil {
+			d.logger.Warn("failed to save jetstream cursor", "stream_key", streamKey, "cursor", commitCursor, "err", err)
+		}
+	}
 }
 
 // Wait blocks until all dispatched background review jobs have completed.

@@ -3,13 +3,11 @@ package config
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/alyraffauf/thimble/internal/lex"
-	toml "github.com/pelletier/go-toml/v2"
 	"github.com/spf13/viper"
 )
 
@@ -51,14 +49,14 @@ func RegisterDefaults(v *viper.Viper) {
 	v.SetDefault("mentions.allowed_callers", def.Mentions.AllowedCallers)
 	v.SetDefault("mentions.allowlist", []string{})
 
-	v.SetDefault("acp.command", "")
-	v.SetDefault("acp.args", []string{})
-	v.SetDefault("acp.env", map[string]string{})
-	v.SetDefault("acp.mode", "")
-	v.SetDefault("acp.model", "")
-	v.SetDefault("acp.permission_policy", def.ACP.PermissionPolicy)
-	v.SetDefault("acp.resume_sessions", def.ACP.ResumeSessions)
-	v.SetDefault("acp.system_prompt", "")
+	v.SetDefault("agent.provider", def.Agent.Provider)
+	v.SetDefault("agent.model", "")
+	v.SetDefault("agent.base_url", "")
+	v.SetDefault("agent.reasoning_effort", "")
+	v.SetDefault("agent.max_turns", def.Agent.MaxTurns)
+	v.SetDefault("agent.max_tokens", def.Agent.MaxTokens)
+	v.SetDefault("agent.resume_sessions", def.Agent.ResumeSessions)
+	v.SetDefault("agent.system_prompt", "")
 }
 
 // Load reads configuration from the given file (or default search locations),
@@ -93,51 +91,8 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
-	if used := v.ConfigFileUsed(); used != "" && strings.EqualFold(filepath.Ext(used), ".toml") {
-		if err := restoreTOMLEnvCase(used, &cfg); err != nil {
-			return nil, err
-		}
-	}
 	cfg.normalize()
 	return &cfg, nil
-}
-
-// restoreTOMLEnvCase preserves exact environment variable key casing from
-// [acp.env], working around Viper lowercasing all map keys during unmarshal.
-func restoreTOMLEnvCase(path string, cfg *Config) error {
-	rawBytes, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read config %q for env keys: %w", path, err)
-	}
-	var envOnly struct {
-		ACP struct {
-			Env map[string]string `toml:"env"`
-		} `toml:"acp"`
-	}
-	if err := toml.Unmarshal(rawBytes, &envOnly); err != nil {
-		return fmt.Errorf("parse toml env keys in %q: %w", path, err)
-	}
-	if len(envOnly.ACP.Env) > 0 {
-		cfg.ACP.Env = mergeCasePreservedEnv(cfg.ACP.Env, envOnly.ACP.Env)
-	}
-	return nil
-}
-
-func mergeCasePreservedEnv(viperMap, rawMap map[string]string) map[string]string {
-	out := make(map[string]string, len(rawMap))
-	lowerToOrig := make(map[string]string, len(rawMap))
-	for key, val := range rawMap {
-		out[key] = val
-		lowerToOrig[strings.ToLower(key)] = key
-	}
-	for key, val := range viperMap {
-		if orig, ok := lowerToOrig[strings.ToLower(key)]; ok {
-			out[orig] = val
-		} else {
-			out[key] = val
-		}
-	}
-	return out
 }
 
 func (c *Config) normalize() {
@@ -158,9 +113,16 @@ func (c *Config) normalize() {
 	if c.Tangled.Timeout == 0 {
 		c.Tangled.Timeout = 30 * time.Second
 	}
-	if c.ACP.PermissionPolicy == "" {
-		c.ACP.PermissionPolicy = PermissionReadOnly
+	c.Agent.Provider = strings.ToLower(strings.TrimSpace(c.Agent.Provider))
+	if c.Agent.Provider == "" {
+		c.Agent.Provider = ProviderAnthropic
 	}
+	c.Agent.Model = strings.TrimSpace(c.Agent.Model)
+	if c.Agent.Model == "" {
+		c.Agent.Model = DefaultModel(c.Agent.Provider)
+	}
+	c.Agent.BaseURL = strings.TrimRight(strings.TrimSpace(c.Agent.BaseURL), "/")
+	c.Agent.ReasoningEffort = strings.ToLower(strings.TrimSpace(c.Agent.ReasoningEffort))
 }
 
 // Validate checks invariants required to run thimble reviews or the daemon.
@@ -212,11 +174,26 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("mentions.allowlist must not be empty when mentions.allowed_callers is allowlist"))
 	}
 
-	if strings.TrimSpace(c.ACP.Command) == "" {
-		errs = append(errs, errors.New("acp.command must not be empty"))
+	provider := strings.ToLower(strings.TrimSpace(c.Agent.Provider))
+	switch provider {
+	case ProviderAnthropic, ProviderOpenAI, ProviderOpenRouter, ProviderCodex:
+		if strings.TrimSpace(c.Agent.Model) == "" {
+			errs = append(errs, errors.New("agent.model must not be empty"))
+		}
+		if c.Agent.MaxTurns < 1 {
+			errs = append(errs, fmt.Errorf("agent.max_turns must be >= 1, got %d", c.Agent.MaxTurns))
+		}
+		if c.Agent.MaxTokens < 256 {
+			errs = append(errs, fmt.Errorf("agent.max_tokens must be >= 256, got %d", c.Agent.MaxTokens))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("agent.provider must be one of anthropic, openai, openrouter, codex; got %q", c.Agent.Provider))
 	}
-	if c.ACP.PermissionPolicy != PermissionReadOnly {
-		errs = append(errs, fmt.Errorf("acp.permission_policy must be %q, got %q", PermissionReadOnly, c.ACP.PermissionPolicy))
+
+	switch strings.ToLower(strings.TrimSpace(c.Agent.ReasoningEffort)) {
+	case "", "none", "minimal", "low", "medium", "high", "xhigh":
+	default:
+		errs = append(errs, fmt.Errorf("agent.reasoning_effort must be one of none, minimal, low, medium, high, xhigh; got %q", c.Agent.ReasoningEffort))
 	}
 
 	if len(errs) > 0 {

@@ -20,7 +20,7 @@ const (
 
 // acquireAuthLock acquires an exclusive cross-process flock on lockPath,
 // serializing rotating ATProto OAuth refresh-token exchanges across concurrent
-// thimble daemon and thimble mcp processes.
+// thimble processes.
 func acquireAuthLock(ctx context.Context, lockPath string) (func(), error) {
 	if lockPath == "" {
 		return func() {}, nil

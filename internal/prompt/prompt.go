@@ -9,13 +9,14 @@ import (
 )
 
 // ReviewInput holds all PR metadata, diff context, and trigger details needed
-// to build a review prompt for an ACP agent.
+// to build a review prompt for the review agent.
 type ReviewInput struct {
 	Trigger           scope.TriggerKind
 	RepoTarget        string // "owner/slug" (or repo DID if handle unavailable)
 	RepoDID           string
 	TicketRkey        string
 	TicketURI         string
+	DiffBaseURL       string // e.g. "https://tangled.org/owner/repo/pulls/1/0"
 	Title             string
 	Body              string
 	Author            string
@@ -34,24 +35,29 @@ type ReviewInput struct {
 	ExtraSystemPrompt string
 }
 
-// Build constructs the prompt sent to an ACP agent for a PR review or follow-up.
+// Build constructs the prompt sent to the review agent for a PR review or follow-up.
 func Build(in ReviewInput) string {
 	var b strings.Builder
 
 	if in.ResumedSession {
 		b.WriteString("Continuing review on this Tangled pull request.\n")
-		b.WriteString("Use the `thimble` MCP tool `comment_on_pull_request` to post your reply on `" + in.RepoTarget + "` (PR `" + in.TicketRkey + "`). ")
-		b.WriteString("Pass ONLY the Markdown review/reply body; `comment_on_pull_request` automatically adds thimble's bot disclosure header and model/harness footer.\n\n")
+		b.WriteString("Use the `comment_on_pull_request` tool to post your reply on `" + in.RepoTarget + "` (PR `" + in.TicketRkey + "`). ")
+		b.WriteString("Pass ONLY the Markdown review/reply body; `comment_on_pull_request` automatically adds thimble's bot header.\n\n")
 	} else {
 		b.WriteString("You are an automated code reviewer for a Tangled pull request.\n")
-		b.WriteString("Inspect the checked-out repository in your working directory and post a concise, actionable Markdown review using the `thimble` MCP tool `comment_on_pull_request`.\n\n")
+		b.WriteString("Inspect the checked-out repository in your workspace and post a concise, actionable Markdown review using the `comment_on_pull_request` tool.\n\n")
 		b.WriteString("Review rules:\n")
 		b.WriteString("- Focus on real bugs, edge cases, security issues, concurrency hazards, error handling, and broken assumptions. Skip formatting or style nitpicks.\n")
-		b.WriteString("- Reference specific code blocks with `path/to/file:line` (or `path/to/file:start-end`), explain why the issue matters, and provide a concrete suggested fix in a fenced code or diff block.\n")
+		if strings.TrimSpace(in.DiffBaseURL) != "" {
+			fmt.Fprintf(&b, "- Reference diff lines using Tangled inline comment links: [`path/to/file:24`](<%s#file-path/to/file:R24>) (use `:R<line>` for lines on the new/head side, `:L<line>` for deleted lines on the old/base side). Explain why each issue matters and provide a concrete suggested fix in a fenced code or diff block.\n", strings.TrimSpace(in.DiffBaseURL))
+			b.WriteString("- You may post a single summary review comment with inline links, or optionally post separate focused inline comments for individual findings using `comment_on_pull_request`.\n")
+		} else {
+			b.WriteString("- Reference specific code blocks with `path/to/file:line` (or `path/to/file:start-end`), explain why the issue matters, and provide a concrete suggested fix in a fenced code or diff block.\n")
+		}
 		b.WriteString("- Read surrounding files in the workspace before commenting so every finding is verified against the actual code.\n")
-		b.WriteString("- You may use the read-only `thimble` MCP tools (`view_pull_request`, `diff_pull_request`, `list_issues`, `view_issue`, `view_repo`, `list_pipelines`, `view_pipeline`, `pipeline_status`, `pipeline_logs`) to inspect Tangled metadata or CI results if helpful.\n")
+		b.WriteString("- You may use the read-only Tangled tools (`view_pull_request`, `diff_pull_request`, `list_issues`, `view_issue`, `view_repo`, `list_pipelines`, `view_pipeline`, `pipeline_status`, `pipeline_logs`) to inspect Tangled metadata or CI results if helpful.\n")
 		b.WriteString("- Post your final review by calling `comment_on_pull_request` with `repo=\"" + in.RepoTarget + "\"` and `rkey=\"" + in.TicketRkey + "\"`.\n")
-		b.WriteString("- Pass ONLY the Markdown review body to `comment_on_pull_request`. Do NOT add your own bot banner, disclaimer, or model signature; `comment_on_pull_request` wraps your comment with thimble's bot disclosure header and model/harness/commit footer automatically.\n")
+		b.WriteString("- Pass ONLY the Markdown review body to `comment_on_pull_request`. Do NOT add your own bot banner, disclaimer, or model signature; `comment_on_pull_request` wraps your comment with thimble's bot header automatically.\n")
 		b.WriteString("- If you find no substantive issues, post a brief review comment confirming what you checked.\n\n")
 	}
 
@@ -65,6 +71,9 @@ func Build(in ReviewInput) string {
 	fmt.Fprintf(&b, "- Repository: %s (DID: %s)\n", in.RepoTarget, in.RepoDID)
 	fmt.Fprintf(&b, "- PR rkey: %s\n", in.TicketRkey)
 	fmt.Fprintf(&b, "- Ticket URI: %s\n", in.TicketURI)
+	if strings.TrimSpace(in.DiffBaseURL) != "" {
+		fmt.Fprintf(&b, "- Tangled diff URL: %s\n", strings.TrimSpace(in.DiffBaseURL))
+	}
 	if in.Title != "" {
 		fmt.Fprintf(&b, "- Title: %s\n", in.Title)
 	}
@@ -96,7 +105,7 @@ func Build(in ReviewInput) string {
 			b.WriteString(strings.TrimSpace(in.TriggerComment))
 			b.WriteString("\n```\n\n")
 		}
-		b.WriteString("Address the request or question directly, referencing exact `file:line` locations and concrete code suggestions where applicable, and post your reply with `comment_on_pull_request`.\n\n")
+		b.WriteString("Address the request or question directly, referencing exact `file:line` locations (or Tangled inline diff links when a Diff URL is shown above) and concrete code suggestions where applicable, and post your reply with `comment_on_pull_request`.\n\n")
 
 	case scope.TriggerNewPatch:
 		b.WriteString("Trigger: A new patch round was submitted for this PR. Focus on what changed in this round, check whether prior review issues were resolved, and post your updated review with `comment_on_pull_request`.\n\n")

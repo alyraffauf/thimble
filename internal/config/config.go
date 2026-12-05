@@ -19,7 +19,10 @@ const (
 	CallersAllowlist     = "allowlist"
 	CallersCollaborators = "collaborators"
 
-	PermissionReadOnly = "read-only"
+	ProviderAnthropic  = "anthropic"
+	ProviderOpenAI     = "openai"
+	ProviderOpenRouter = "openrouter"
+	ProviderCodex      = "codex"
 )
 
 // ErrInvalidConfig marks a configuration validation failure.
@@ -33,7 +36,7 @@ type Config struct {
 	Scope     ScopeConfig     `mapstructure:"scope" toml:"scope"`
 	Triggers  TriggersConfig  `mapstructure:"triggers" toml:"triggers"`
 	Mentions  MentionsConfig  `mapstructure:"mentions" toml:"mentions"`
-	ACP       ACPConfig       `mapstructure:"acp" toml:"acp"`
+	Agent     AgentConfig     `mapstructure:"agent" toml:"agent"`
 }
 
 // DaemonConfig controls local storage, worker concurrency, and logging.
@@ -87,16 +90,33 @@ type MentionsConfig struct {
 	Allowlist      []string `mapstructure:"allowlist" toml:"allowlist"`
 }
 
-// ACPConfig controls the Agent Client Protocol harness subprocess and session options.
-type ACPConfig struct {
-	Command          string            `mapstructure:"command" toml:"command"`
-	Args             []string          `mapstructure:"args" toml:"args"`
-	Env              map[string]string `mapstructure:"env" toml:"env"`
-	Mode             string            `mapstructure:"mode" toml:"mode"`
-	Model            string            `mapstructure:"model" toml:"model"`
-	PermissionPolicy string            `mapstructure:"permission_policy" toml:"permission_policy"`
-	ResumeSessions   bool              `mapstructure:"resume_sessions" toml:"resume_sessions"`
-	SystemPrompt     string            `mapstructure:"system_prompt" toml:"system_prompt"`
+// AgentConfig controls the built-in LLM review agent backend. Provider API
+// keys are read from environment variables (ANTHROPIC_API_KEY, OPENAI_API_KEY,
+// OPENROUTER_API_KEY); provider = "codex" uses ChatGPT OAuth credentials stored
+// via `thimble auth codex login` (or ~/.codex/auth.json).
+type AgentConfig struct {
+	Provider        string `mapstructure:"provider" toml:"provider"`
+	Model           string `mapstructure:"model" toml:"model"`
+	BaseURL         string `mapstructure:"base_url" toml:"base_url"`
+	ReasoningEffort string `mapstructure:"reasoning_effort" toml:"reasoning_effort"`
+	MaxTurns        int    `mapstructure:"max_turns" toml:"max_turns"`
+	MaxTokens       int    `mapstructure:"max_tokens" toml:"max_tokens"`
+	ResumeSessions  bool   `mapstructure:"resume_sessions" toml:"resume_sessions"`
+	SystemPrompt    string `mapstructure:"system_prompt" toml:"system_prompt"`
+}
+
+// DefaultModel returns the default model slug for the given agent provider.
+func DefaultModel(provider string) string {
+	switch provider {
+	case ProviderCodex:
+		return "gpt-6.2-sol"
+	case ProviderOpenAI:
+		return "gpt-5.4"
+	case ProviderOpenRouter:
+		return "anthropic/claude-sonnet-4-5"
+	default:
+		return "claude-sonnet-4-5"
+	}
 }
 
 // DefaultConfig returns a Config populated with sensible defaults.
@@ -132,9 +152,12 @@ func DefaultConfig() Config {
 			Scope:          MentionScopeConfigured,
 			AllowedCallers: CallersCollaborators,
 		},
-		ACP: ACPConfig{
-			PermissionPolicy: PermissionReadOnly,
-			ResumeSessions:   true,
+		Agent: AgentConfig{
+			Provider:       ProviderAnthropic,
+			Model:          DefaultModel(ProviderAnthropic),
+			MaxTurns:       24,
+			MaxTokens:      8192,
+			ResumeSessions: true,
 		},
 	}
 }
@@ -173,13 +196,6 @@ func (c *Config) HasActiveScope() bool {
 func (c Config) Redacted() Config {
 	if c.Jetstream.APIKey != "" {
 		c.Jetstream.APIKey = "<redacted>"
-	}
-	if len(c.ACP.Env) > 0 {
-		masked := make(map[string]string, len(c.ACP.Env))
-		for key := range c.ACP.Env {
-			masked[key] = "<redacted>"
-		}
-		c.ACP.Env = masked
 	}
 	return c
 }

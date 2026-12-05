@@ -17,12 +17,12 @@ import (
 
 const finishWriteTimeout = 10 * time.Second
 
-// CommentOptions optionally pins the resolved repository DID and target patch
-// strongRef so review comments always attach to the exact PR round reviewed.
+// CommentOptions optionally pins the resolved repository DID and target ticket
+// strongRef so review comments always attach to the exact PR ticket reviewed.
 type CommentOptions struct {
 	ExpectedRepoDID string
-	PatchURI        string
-	PatchCID        string
+	TicketURI       string
+	TicketCID       string
 }
 
 // CreatedRecordResult describes a record created on a Tangled repository knot.
@@ -60,8 +60,7 @@ func (c *Client) RetryPendingAttestations(ctx context.Context) (retried int, rem
 }
 
 // CommentOnPullRequest posts an authenticated org.tangled.feed.comment record
-// targeting the reviewed patch round (or latest patch round) of pull request
-// rkey in repoRef.
+// targeting pull request ticket rkey in repoRef.
 func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body string, opts CommentOptions) (*CreatedRecordResult, error) {
 	if strings.TrimSpace(body) == "" {
 		return nil, errors.New("comment body must not be empty")
@@ -99,7 +98,7 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 		return nil, fmt.Errorf("knot %s does not advertise %s", meta.KnotHost, knot.CapabilitySocialWrites)
 	}
 
-	subjectURI, subjectCID, err := c.resolveCommentPatchTarget(ctx, meta.RepoDID, rkey, opts)
+	subjectURI, subjectCID, err := c.resolveCommentTicketTarget(ctx, meta.RepoDID, rkey, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -153,40 +152,36 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 	}, nil
 }
 
-func (c *Client) resolveCommentPatchTarget(ctx context.Context, repoDID, rkey string, opts CommentOptions) (string, string, error) {
-	patchURI := strings.TrimSpace(opts.PatchURI)
-	patchCID := strings.TrimSpace(opts.PatchCID)
-	if patchURI == "" || patchCID == "" {
-		ticketURI := ticketATURI(repoDID, rkey)
-		patches, err := c.ListPatches(ctx, ticketURI, 20)
+func (c *Client) resolveCommentTicketTarget(ctx context.Context, repoDID, rkey string, opts CommentOptions) (string, string, error) {
+	rkey = strings.TrimSpace(rkey)
+	ticketURI := strings.TrimSpace(opts.TicketURI)
+	ticketCID := strings.TrimSpace(opts.TicketCID)
+	if ticketURI == "" || ticketCID == "" {
+		view, err := c.GetTicketView(ctx, ticketATURI(repoDID, rkey))
 		if err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("resolve pull request ticket %s: %w", rkey, err)
 		}
-		if len(patches) == 0 {
-			return "", "", fmt.Errorf("pull request %s has no patch rounds", rkey)
-		}
-		latest := patches[0]
-		if latest.Patch != nil && latest.Patch.Ticket != "" && latest.Patch.Ticket != strings.TrimSpace(rkey) {
-			return "", "", fmt.Errorf("patch %q belongs to ticket %q, not %q", latest.URI, latest.Patch.Ticket, rkey)
-		}
-		patchURI = latest.URI
-		patchCID = latest.CID
+		ticketURI = strings.TrimSpace(view.Uri)
+		ticketCID = strings.TrimSpace(view.Cid)
 	}
 
-	parsedPatchURI, err := syntax.ParseATURI(patchURI)
+	parsedURI, err := syntax.ParseATURI(ticketURI)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid patch URI %q: %w", patchURI, err)
+		return "", "", fmt.Errorf("invalid ticket URI %q: %w", ticketURI, err)
 	}
-	if parsedPatchURI.Authority().String() != repoDID {
-		return "", "", fmt.Errorf("patch %q belongs to a different repository", patchURI)
+	if parsedURI.Authority().String() != repoDID {
+		return "", "", fmt.Errorf("ticket %q belongs to a different repository", ticketURI)
 	}
-	if parsedPatchURI.Collection().String() != lex.CollectionPatch || parsedPatchURI.RecordKey().String() == "" {
-		return "", "", fmt.Errorf("patch %q is not a valid %s record URI", patchURI, lex.CollectionPatch)
+	if parsedURI.Collection().String() != lex.CollectionTicket || parsedURI.RecordKey().String() == "" {
+		return "", "", fmt.Errorf("ticket %q is not a valid %s record URI", ticketURI, lex.CollectionTicket)
 	}
-	if _, err := syntax.ParseCID(patchCID); err != nil {
-		return "", "", fmt.Errorf("patch %q has invalid CID %q: %w", patchURI, patchCID, err)
+	if rkey != "" && parsedURI.RecordKey().String() != rkey {
+		return "", "", fmt.Errorf("ticket %q does not match pull request %q", ticketURI, rkey)
 	}
-	return patchURI, patchCID, nil
+	if _, err := syntax.ParseCID(ticketCID); err != nil {
+		return "", "", fmt.Errorf("ticket %q has invalid CID %q: %w", ticketURI, ticketCID, err)
+	}
+	return ticketURI, ticketCID, nil
 }
 
 func (c *Client) finishWrite(ctx context.Context, receipt knot.Receipt) []string {

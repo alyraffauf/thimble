@@ -51,7 +51,7 @@
         version = "0.1.0";
         src = self;
         subPackages = ["cmd/thimble"];
-        vendorHash = "sha256-IOPOEiKTDU2yS2VvP7Im6RSx1tgROf0q9Id64fzAb7U=";
+        vendorHash = "sha256-w7MnvxXdArt1K1XvBqCjUI2lzTe4BflOfgKVqHyFx/0=";
         ldflags = [
           "-s"
           "-w"

@@ -34,12 +34,9 @@ scope = "any"
 allowed_callers = "allowlist"
 allowlist = ["did:plc:alice1234567890abcdefg"]
 
-[acp]
-command = "opencode"
-args = ["acp"]
-
-[acp.env]
-OPENAI_API_KEY = "sk-test"
+[agent]
+provider = "codex"
+reasoning_effort = "HIGH"
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -58,8 +55,14 @@ OPENAI_API_KEY = "sk-test"
 	if cfg.Daemon.LogLevel != "debug" || cfg.Tangled.Timeout != 45*time.Second {
 		t.Fatalf("unexpected overrides: log=%q timeout=%s", cfg.Daemon.LogLevel, cfg.Tangled.Timeout)
 	}
-	if cfg.ACP.Env["OPENAI_API_KEY"] != "sk-test" {
-		t.Fatalf("ACP.Env = %v, want exact-case OPENAI_API_KEY", cfg.ACP.Env)
+	if cfg.Agent.Provider != config.ProviderCodex {
+		t.Fatalf("Agent.Provider = %q, want %q", cfg.Agent.Provider, config.ProviderCodex)
+	}
+	if cfg.Agent.Model != config.DefaultModel(config.ProviderCodex) {
+		t.Fatalf("Agent.Model = %q, want %q", cfg.Agent.Model, config.DefaultModel(config.ProviderCodex))
+	}
+	if cfg.Agent.ReasoningEffort != "high" {
+		t.Fatalf("Agent.ReasoningEffort = %q, want high", cfg.Agent.ReasoningEffort)
 	}
 }
 
@@ -75,14 +78,21 @@ func TestSampleTOMLIsValid(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate(SampleTOML) error = %v", err)
 	}
+	if cfg.Agent.Provider != config.ProviderAnthropic {
+		t.Fatalf("sample Agent.Provider = %q, want %q", cfg.Agent.Provider, config.ProviderAnthropic)
+	}
 }
 
 func TestValidateRejectsInvalidConfigsAndRedactsSecrets(t *testing.T) {
 	validBase := func() config.Config {
 		cfg := config.DefaultConfig()
-		cfg.ACP.Command = "opencode"
 		cfg.Scope.Owners = []string{"did:plc:alice1234567890abcdefg"}
 		return cfg
+	}
+
+	base := validBase()
+	if err := base.Validate(); err != nil {
+		t.Fatalf("DefaultConfig().Validate() error = %v", err)
 	}
 
 	invalidCases := []struct {
@@ -95,7 +105,12 @@ func TestValidateRejectsInvalidConfigsAndRedactsSecrets(t *testing.T) {
 			c.Mentions.AllowedCallers = config.CallersAllowlist
 			c.Mentions.Allowlist = nil
 		}},
-		{"unsupported permission policy", func(c *config.Config) { c.ACP.PermissionPolicy = "allow-all" }},
+		{"unsupported agent provider", func(c *config.Config) { c.Agent.Provider = "unknown" }},
+		{"removed acp provider", func(c *config.Config) { c.Agent.Provider = "acp" }},
+		{"empty model", func(c *config.Config) { c.Agent.Model = "" }},
+		{"invalid reasoning effort", func(c *config.Config) { c.Agent.ReasoningEffort = "turbo" }},
+		{"non-positive max turns", func(c *config.Config) { c.Agent.MaxTurns = 0 }},
+		{"too small max tokens", func(c *config.Config) { c.Agent.MaxTokens = 100 }},
 		{"non-positive concurrency", func(c *config.Config) { c.Daemon.Concurrency = 0 }},
 		{"non-positive review timeout", func(c *config.Config) { c.Daemon.ReviewTimeout = 0 }},
 		{"non-positive tangled timeout", func(c *config.Config) { c.Tangled.Timeout = -time.Second }},
@@ -113,9 +128,8 @@ func TestValidateRejectsInvalidConfigsAndRedactsSecrets(t *testing.T) {
 
 	withSecrets := validBase()
 	withSecrets.Jetstream.APIKey = "js-key"
-	withSecrets.ACP.Env = map[string]string{"OPENAI_API_KEY": "sk-secret"}
 	redacted := withSecrets.Redacted()
-	if redacted.Jetstream.APIKey != "<redacted>" || redacted.ACP.Env["OPENAI_API_KEY"] != "<redacted>" {
-		t.Fatalf("Redacted() failed to mask secrets: js=%q env=%v", redacted.Jetstream.APIKey, redacted.ACP.Env)
+	if redacted.Jetstream.APIKey != "<redacted>" {
+		t.Fatalf("Redacted() failed to mask secrets: js=%q", redacted.Jetstream.APIKey)
 	}
 }

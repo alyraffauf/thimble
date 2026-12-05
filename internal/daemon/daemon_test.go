@@ -8,12 +8,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/alyraffauf/thimble/internal/acpclient"
+	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/daemon"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
-	"github.com/alyraffauf/thimble/internal/mcpserver"
 	"github.com/alyraffauf/thimble/internal/reviewformat"
 	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/store"
@@ -113,11 +112,11 @@ type fakeRunner struct {
 	reviews []recordedReview
 }
 
-func (r *fakeRunner) RunReview(_ context.Context, req acpclient.ReviewRequest) (acpclient.ReviewResult, error) {
+func (r *fakeRunner) RunReview(_ context.Context, req agent.ReviewRequest) (agent.ReviewResult, error) {
 	resumed := req.ResumeSessionID != ""
 	sid := req.ResumeSessionID
 	if sid == "" {
-		sid = "acp-session-1"
+		sid = "session-1"
 	}
 	p := req.BuildPrompt(resumed)
 
@@ -131,10 +130,10 @@ func (r *fakeRunner) RunReview(_ context.Context, req acpclient.ReviewRequest) (
 	n := len(r.reviews)
 	r.mu.Unlock()
 
-	return acpclient.ReviewResult{
+	return agent.ReviewResult{
 		SessionID: sid,
 		Resumed:   resumed,
-		PostedComments: []mcpserver.CommentReceipt{{
+		PostedComments: []agent.CommentReceipt{{
 			URI: fmt.Sprintf("at://%s/org.tangled.feed.comment/%d", testRepoDID, n),
 			CID: fmt.Sprintf("bafycomment%d", n),
 		}},
@@ -218,7 +217,6 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	cfg.Mentions.Accounts = []string{"thimble.example.com"}
 	cfg.Mentions.Scope = config.MentionScopeConfigured
 	cfg.Mentions.AllowedCallers = config.CallersCollaborators
-	cfg.ACP.Command = "fake-acp"
 
 	runner := &fakeRunner{}
 	d, err := daemon.New(ctx, daemon.Dependencies{
@@ -241,7 +239,7 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	d.HandleEvent(ctx, ticketEv)
 	d.Wait()
 
-	// Follow-up @mention comment resumes the saved ACP session.
+	// Follow-up @mention comment resumes the saved review session.
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, commentRkey, "bafycomm1", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -263,7 +261,7 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	if runner.reviews[0].resumeID != "" || runner.reviews[0].reviewMeta.Trigger != scope.TriggerNewPR {
 		t.Fatalf("unexpected first review: %+v", runner.reviews[0])
 	}
-	if runner.reviews[1].resumeID != "acp-session-1" ||
+	if runner.reviews[1].resumeID != "session-1" ||
 		runner.reviews[1].reviewMeta.Trigger != scope.TriggerMention ||
 		runner.reviews[1].reviewMeta.TriggerActor != "alice.example.com" ||
 		!strings.Contains(runner.reviews[1].prompt, "double-check the lock ordering") {
@@ -286,7 +284,6 @@ func TestDaemonSkipsDuplicateRound1PatchTrigger(t *testing.T) {
 	cfg.Scope.Owners = []string{"alice.example.com"}
 	cfg.Triggers.OnNewPR = true
 	cfg.Triggers.OnNewPatch = true
-	cfg.ACP.Command = "fake-acp"
 
 	runner := &fakeRunner{}
 	d, err := daemon.New(ctx, daemon.Dependencies{
@@ -323,7 +320,7 @@ func TestDaemonSkipsDuplicateRound1PatchTrigger(t *testing.T) {
 		"createdAt": "2026-12-04T20:05:00Z",
 	}))
 	d.Wait()
-	if len(runner.reviews) != 2 || runner.reviews[1].resumeID != "acp-session-1" {
+	if len(runner.reviews) != 2 || runner.reviews[1].resumeID != "session-1" {
 		t.Fatalf("after round-2 patch: reviews = %+v", runner.reviews)
 	}
 }
@@ -426,5 +423,57 @@ func TestDaemonRunRetriesPendingAttestationsOnStartup(t *testing.T) {
 	}
 	if api.called != 1 {
 		t.Fatalf("RetryPendingAttestations called %d times, want 1", api.called)
+	}
+}
+
+func TestDaemonSkipsDuplicateNewPRAfterPatchFirstDelivery(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ticketRkey := "3lf4patchfirst"
+	api, _ := newFixtureAPI(ticketRkey, testOwnerDID, "alice.example.com")
+
+	cfg := config.DefaultConfig()
+	cfg.Scope.Owners = []string{"alice.example.com"}
+	cfg.Triggers.OnNewPR = true
+	cfg.Triggers.OnNewPatch = true
+
+	runner := &fakeRunner{}
+	d, err := daemon.New(ctx, daemon.Dependencies{
+		Config: cfg, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: runner,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	// Patch event arrives first for head1.
+	d.HandleEvent(ctx, commitEvent(lex.CollectionPatch, "bafypatch1", "bafypatch1", map[string]any{
+		"$type": lex.CollectionPatch, "ticket": ticketRkey,
+		"base": map[string]any{"oid": testBaseOID}, "head": map[string]any{"oid": testHead1OID},
+		"createdAt": "2026-12-04T20:00:00Z",
+	}))
+	d.Wait()
+	if len(runner.reviews) != 1 {
+		t.Fatalf("after patch-first event: ran %d reviews, want 1", len(runner.reviews))
+	}
+
+	// Subsequent NewPR ticket event with the same head1 must be skipped.
+	d.HandleEvent(ctx, commitEvent(lex.CollectionTicket, ticketRkey, "bafyticket1", map[string]any{
+		"$type":        lex.CollectionTicket,
+		"title":        map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": "Fix race"},
+		"state":        "open",
+		"targetBranch": "main",
+		"createdAt":    "2026-12-04T20:00:00Z",
+	}))
+	d.Wait()
+	if len(runner.reviews) != 1 {
+		t.Fatalf("after duplicate NewPR event for same head: ran %d reviews, want 1", len(runner.reviews))
+	}
+	if !strings.Contains(runner.reviews[0].prompt, "https://tangled.org/alice.example.com/widget/pulls/"+ticketRkey+"/0") {
+		t.Fatalf("expected Tangled diff base URL in prompt:\n%s", runner.reviews[0].prompt)
 	}
 }

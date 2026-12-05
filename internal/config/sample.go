@@ -48,18 +48,20 @@ scope = "configured"
 allowed_callers = "collaborators"
 allowlist = []
 
-[acp]
-# Any ACP-compatible harness executable and flags:
-#   Codex:       command = "codex-acp"
-#   Claude Code: command = "claude-agent-acp"
-#   OpenCode:    command = "opencode", args = ["acp"]
-#   Antigravity: command = "antigravity", args = ["acp"]
-command = "codex-acp"
-args = []
-permission_policy = "read-only"
+[agent]
+# Review agent backend: "anthropic" | "openai" | "openrouter" | "codex"
+# Credentials live outside config.toml:
+#   anthropic  -> ANTHROPIC_API_KEY
+#   openai     -> OPENAI_API_KEY (optional when base_url points to a local server)
+#   openrouter -> OPENROUTER_API_KEY
+#   codex      -> ChatGPT OAuth ("thimble auth codex login", THIMBLE_CODEX_AUTH_FILE, or ~/.codex/auth.json)
+provider = "anthropic"
+# model = ""                   # defaults per provider (claude-sonnet-4-5, gpt-5.4, anthropic/claude-sonnet-4-5, gpt-6.2-sol)
+# base_url = ""
+# reasoning_effort = "medium"  # none | minimal | low | medium | high | xhigh
+max_turns = 24
+max_tokens = 8192
 resume_sessions = true
-# mode = ""
-# model = ""
 # system_prompt = ""
 `
 }

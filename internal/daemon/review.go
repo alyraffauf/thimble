@@ -3,9 +3,10 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/acpclient"
+	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/prompt"
 	"github.com/alyraffauf/thimble/internal/reviewformat"
@@ -26,20 +27,26 @@ func (d *Daemon) enqueueJob(ctx context.Context, job ReviewJob) {
 		return
 	}
 
+	batchEntry := d.attachBatchJob()
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
+		aborted := false
+		defer func() {
+			d.finishBatchUnit(batchEntry, aborted)
+		}()
 
 		select {
 		case d.sem <- struct{}{}:
 			defer func() { <-d.sem }()
 		case <-ctx.Done():
+			aborted = true
 			_ = d.store.FailEvent(context.Background(), job.EventKey, ctx.Err())
 			return
 		}
 
 		// Serialize work per PR so concurrent events reuse the worktree and
-		// ACP session cleanly without racing.
+		// review session cleanly without racing.
 		prLock := d.lockForPR(job.TicketURI)
 		prLock.Lock()
 		defer prLock.Unlock()
@@ -54,6 +61,11 @@ func (d *Daemon) enqueueJob(ctx context.Context, job ReviewJob) {
 		)
 
 		if err := d.executeJob(runCtx, job); err != nil {
+			if ctx.Err() != nil {
+				// Shutdown interrupted this review; keep the Jetstream cursor
+				// before this batch so the event replays on restart.
+				aborted = true
+			}
 			d.logger.Error("PR review failed",
 				"ticket_uri", job.TicketURI,
 				"event_key", job.EventKey,
@@ -79,7 +91,7 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 		return fmt.Errorf("ticket %q missing repository metadata", job.TicketURI)
 	}
 
-	patchInfo, err := d.resolveLatestPatch(ctx, job)
+	patchInfo, patchRound, err := d.resolveLatestPatch(ctx, job)
 	if err != nil {
 		return fmt.Errorf("resolve patch for %q: %w", job.TicketURI, err)
 	}
@@ -115,8 +127,11 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 	if saved, serr := d.store.GetPRSession(ctx, job.TicketURI); serr == nil {
 		prevSession = saved
 	}
-	if job.Trigger == scope.TriggerNewPatch && headOID != "" && prevSession.LastPatchCID == headOID {
-		d.logger.Info("skipping duplicate patch trigger for already-reviewed head",
+	if (job.Trigger == scope.TriggerNewPatch || job.Trigger == scope.TriggerNewPR) &&
+		headOID != "" &&
+		prevSession.LastReviewedHeadOID == headOID {
+		d.logger.Info("skipping duplicate automatic trigger for already-reviewed head",
+			"trigger", job.Trigger,
 			"ticket_uri", job.TicketURI,
 			"head_oid", headOID,
 		)
@@ -137,13 +152,14 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 		return fmt.Errorf("prepare workspace: %w", err)
 	}
 
+	runnerKey := d.reviewRunnerKey()
 	resumeID := ""
-	prevHeadOID := prevSession.LastPatchCID
-	if d.cfg.ACP.ResumeSessions &&
-		prevSession.HarnessCommand == d.cfg.ACP.Command &&
+	prevHeadOID := prevSession.LastReviewedHeadOID
+	if d.cfg.Agent.ResumeSessions &&
+		prevSession.RunnerKey == runnerKey &&
 		prevSession.WorkspacePath == prepared.Dir &&
-		prevSession.ACPSessionID != "" {
-		resumeID = prevSession.ACPSessionID
+		prevSession.SessionID != "" {
+		resumeID = prevSession.SessionID
 	}
 
 	priorComments, _ := d.tangled.ListComments(ctx, job.TicketURI, 50)
@@ -176,8 +192,24 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 		allowedRepos = append(allowedRepos, view.Repo.Did)
 	}
 
-	res, err := d.runner.RunReview(ctx, acpclient.ReviewRequest{
+	diffBaseURL := ""
+	if strings.TrimSpace(d.cfg.Tangled.GitHost) != "" && repoTarget != "" && job.TicketRkey != "" {
+		diffBaseURL = fmt.Sprintf(
+			"%s/%s/pulls/%s/%d",
+			strings.TrimRight(strings.TrimSpace(d.cfg.Tangled.GitHost), "/"),
+			repoTarget,
+			job.TicketRkey,
+			patchRound,
+		)
+	}
+
+	res, err := d.runner.RunReview(ctx, agent.ReviewRequest{
 		WorkspaceDir:    prepared.Dir,
+		TicketURI:       view.Uri,
+		TicketCID:       view.Cid,
+		BaseOID:         prepared.BaseOID,
+		HeadOID:         prepared.HeadOID,
+		PinnedDiff:      prepared.DiffPatch,
 		ResumeSessionID: resumeID,
 		ReviewMeta: reviewformat.Meta{
 			Trigger:      job.Trigger,
@@ -187,40 +219,38 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 		AllowedRepoDID: view.Repo.Did,
 		AllowedRepos:   allowedRepos,
 		AllowedRkey:    job.TicketRkey,
-		PatchURI:       patchInfo.URI,
-		PatchCID:       patchInfo.CID,
 		BuildPrompt: func(resumed bool) string {
 			return prompt.Build(prompt.ReviewInput{
-				Trigger:           job.Trigger,
-				RepoTarget:        repoTarget,
-				RepoDID:           view.Repo.Did,
-				TicketRkey:        job.TicketRkey,
-				TicketURI:         job.TicketURI,
-				Title:             title,
-				Body:              body,
-				Author:            author,
-				TargetBranch:      targetBranch,
-				WorkspaceDir:      prepared.Dir,
-				BaseOID:           prepared.BaseOID,
-				HeadOID:           prepared.HeadOID,
-				PreviousHeadOID:   prevHeadOID,
-				DiffStat:          prepared.DiffStat,
-				DiffPatch:         prepared.DiffPatch,
-				DiffTruncated:     prepared.DiffTruncated,
-				TriggerComment:    job.TriggerComment,
-				TriggerActor:      triggerActor,
-				PriorComments:     priorComments,
-				ResumedSession:    resumed,
-				ExtraSystemPrompt: d.cfg.ACP.SystemPrompt,
+				Trigger:         job.Trigger,
+				RepoTarget:      repoTarget,
+				RepoDID:         view.Repo.Did,
+				TicketRkey:      job.TicketRkey,
+				TicketURI:       job.TicketURI,
+				DiffBaseURL:     diffBaseURL,
+				Title:           title,
+				Body:            body,
+				Author:          author,
+				TargetBranch:    targetBranch,
+				WorkspaceDir:    prepared.Dir,
+				BaseOID:         prepared.BaseOID,
+				HeadOID:         prepared.HeadOID,
+				PreviousHeadOID: prevHeadOID,
+				DiffStat:        prepared.DiffStat,
+				DiffPatch:       prepared.DiffPatch,
+				DiffTruncated:   prepared.DiffTruncated,
+				TriggerComment:  job.TriggerComment,
+				TriggerActor:    triggerActor,
+				PriorComments:   priorComments,
+				ResumedSession:  resumed,
 			})
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("run acp review: %w", err)
+		return fmt.Errorf("run review: %w", err)
 	}
 
 	if len(res.PostedComments) == 0 {
-		d.logger.Warn("ACP review finished without calling comment_on_pull_request",
+		d.logger.Warn("review finished without calling comment_on_pull_request",
 			"ticket_uri", job.TicketURI,
 			"model", res.Metadata.ModelID,
 			"harness", res.Metadata.AgentName,
@@ -233,7 +263,7 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 				uris = append(uris, c.URI)
 			}
 		}
-		d.logger.Info("posted PR review comments via thimble mcp",
+		d.logger.Info("posted PR review comments",
 			"ticket_uri", job.TicketURI,
 			"comments_posted", len(res.PostedComments),
 			"comment_uris", uris,
@@ -243,30 +273,38 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) error {
 		)
 	}
 
-	lastPatch := prevSession.LastPatchCID
+	lastReviewedHead := prevSession.LastReviewedHeadOID
 	if len(res.PostedComments) > 0 && prepared.HeadOID != "" {
-		lastPatch = prepared.HeadOID
+		lastReviewedHead = prepared.HeadOID
 	}
 	if res.SessionID != "" {
 		if err := d.store.UpsertPRSession(context.Background(), store.PRSession{
-			TicketURI:      job.TicketURI,
-			RepoDID:        view.Repo.Did,
-			TicketRkey:     job.TicketRkey,
-			ACPSessionID:   res.SessionID,
-			WorkspacePath:  prepared.Dir,
-			HarnessCommand: d.cfg.ACP.Command,
-			LastPatchCID:   lastPatch,
+			TicketURI:           job.TicketURI,
+			RepoDID:             view.Repo.Did,
+			TicketRkey:          job.TicketRkey,
+			SessionID:           res.SessionID,
+			WorkspacePath:       prepared.Dir,
+			RunnerKey:           runnerKey,
+			LastReviewedHeadOID: lastReviewedHead,
 		}); err != nil {
-			d.logger.Warn("failed to persist ACP session", "ticket_uri", job.TicketURI, "err", err)
+			d.logger.Warn("failed to persist review session", "ticket_uri", job.TicketURI, "err", err)
 		}
 	}
 
 	return nil
 }
 
-func (d *Daemon) resolveLatestPatch(ctx context.Context, job ReviewJob) (tangledclient.PatchInfo, error) {
+func (d *Daemon) reviewRunnerKey() string {
+	return fmt.Sprintf("native:%s:%s", d.cfg.Agent.Provider, d.cfg.Agent.Model)
+}
+
+func (d *Daemon) resolveLatestPatch(ctx context.Context, job ReviewJob) (tangledclient.PatchInfo, int, error) {
 	if job.Patch != nil {
-		return tangledclient.PatchInfo{CID: job.PatchCID, Patch: job.Patch}, nil
+		round := 0
+		if patches, err := d.tangled.ListPatches(ctx, job.TicketURI, 50); err == nil && len(patches) > 0 {
+			round = patchRoundIndex(patches, job.Patch)
+		}
+		return tangledclient.PatchInfo{Patch: job.Patch}, round, nil
 	}
 
 	// Newly created PR tickets may have their initial patch record written a
@@ -277,23 +315,39 @@ func (d *Daemon) resolveLatestPatch(ctx context.Context, job ReviewJob) (tangled
 		attempts = 4
 	}
 	for i := 0; i < attempts; i++ {
-		patches, err := d.tangled.ListPatches(ctx, job.TicketURI, 5)
+		patches, err := d.tangled.ListPatches(ctx, job.TicketURI, 50)
 		if err == nil && len(patches) > 0 {
-			return patches[0], nil
+			return patches[0], len(patches) - 1, nil
 		}
 		lastErr = err
 		if i+1 < attempts {
 			select {
 			case <-ctx.Done():
-				return tangledclient.PatchInfo{}, ctx.Err()
+				return tangledclient.PatchInfo{}, 0, ctx.Err()
 			case <-time.After(time.Duration(i+1) * time.Second):
 			}
 		}
 	}
 	if lastErr != nil {
-		return tangledclient.PatchInfo{}, lastErr
+		return tangledclient.PatchInfo{}, 0, lastErr
 	}
-	return tangledclient.PatchInfo{}, fmt.Errorf("no patch rounds found for %q", job.TicketURI)
+	return tangledclient.PatchInfo{}, 0, fmt.Errorf("no patch rounds found for %q", job.TicketURI)
+}
+
+// patchRoundIndex returns the 0-based chronological round index for target
+// within a newest-first (desc) patches slice returned by ListPatches.
+func patchRoundIndex(patches []tangledclient.PatchInfo, target *tangled.ReviewPatch) int {
+	if len(patches) == 0 {
+		return 0
+	}
+	if target != nil && target.Head != nil && target.Head.Oid != "" {
+		for i, p := range patches {
+			if p.Patch != nil && p.Patch.Head != nil && p.Patch.Head.Oid == target.Head.Oid {
+				return len(patches) - 1 - i
+			}
+		}
+	}
+	return len(patches) - 1
 }
 
 func (d *Daemon) repoCloneURL(repoDID, ownerHandle, slug string) string {

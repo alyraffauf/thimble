@@ -28,6 +28,7 @@ func newAuthCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 		newAuthListCmd(loadCfg),
 		newAuthSwitchCmd(loadCfg),
 		newAuthAttestationsCmd(loadCfg),
+		newAuthCodexCmd(loadCfg),
 	)
 	return authCmd
 }

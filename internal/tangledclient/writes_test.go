@@ -24,8 +24,8 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		repoDID    = "did:plc:repo11111111111111111111"
 		botDID     = "did:plc:bot111111111111111111111"
 		ticketRkey = "3lf4pr1234567"
-		patchURI   = "at://" + repoDID + "/" + lex.CollectionPatch + "/3lf4patch1234"
-		patchCID   = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+		ticketURI  = "at://" + repoDID + "/" + lex.CollectionTicket + "/" + ticketRkey
+		ticketCID  = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
 		commentCID = "bafyreif2v3v2q7x5k3g7u2v7j7k7l7m7n7o7p7q7r7s7t7u7v7w7x7y7z2"
 	)
 
@@ -80,7 +80,7 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		declRepo, _ := declaredRepoDID.Load().(string)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"uri":   "at://" + ownerDID + "/org.tangled.repo.declaration/widget",
-			"cid":   patchCID,
+			"cid":   ticketCID,
 			"value": map[string]any{"$type": "org.tangled.repo.declaration", "repo": declRepo},
 		})
 	})
@@ -104,7 +104,7 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	bobbinMux.HandleFunc("/xrpc/org.tangled.temp.repo.getRepoByName", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"uri":  "at://" + repoDID + "/" + lex.CollectionRepoManifest + "/self",
-			"cid":  patchCID,
+			"cid":  ticketCID,
 			"knot": knotSrv.URL,
 			"value": map[string]any{
 				"$type": lex.CollectionRepoManifest,
@@ -115,19 +115,12 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 			},
 		})
 	})
-	bobbinMux.HandleFunc("/xrpc/org.tangled.temp.review.listPatches", func(w http.ResponseWriter, _ *http.Request) {
+	bobbinMux.HandleFunc("/xrpc/org.tangled.track.getTicketView", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"items": []map[string]any{{
-				"uri": patchURI,
-				"cid": patchCID,
-				"value": map[string]any{
-					"$type":     lex.CollectionPatch,
-					"ticket":    ticketRkey,
-					"base":      map[string]any{"oid": "0123456789abcdef0123456789abcdef01234567"},
-					"head":      map[string]any{"oid": "fedcba9876543210fedcba9876543210fedcba98"},
-					"createdAt": "2026-12-04T20:01:00Z",
-				},
-			}},
+			"uri":       ticketURI,
+			"cid":       ticketCID,
+			"state":     "open",
+			"createdAt": "2026-12-04T20:00:00Z",
 		})
 	})
 	bobbinMux.HandleFunc("/xrpc/org.tangled.bobbin.awaitRecord", func(w http.ResponseWriter, _ *http.Request) {
@@ -178,11 +171,11 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Happy path with pinned repo DID and patch strongRef.
+	// Happy path with pinned repo DID and ticket strongRef.
 	res, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "Looks good!", tangledclient.CommentOptions{
 		ExpectedRepoDID: repoDID,
-		PatchURI:        patchURI,
-		PatchCID:        patchCID,
+		TicketURI:       ticketURI,
+		TicketCID:       ticketCID,
 	})
 	if err != nil {
 		t.Fatalf("CommentOnPullRequest() error = %v", err)
@@ -197,7 +190,7 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		t.Fatalf("attested=%d awaited=%d, want 1 and 1", attestedCount.Load(), awaitedCount.Load())
 	}
 
-	// Verify exact outbound knot createRecord payload.
+	// Verify exact outbound knot createRecord payload targets the ticket strongRef.
 	payloadMu.Lock()
 	gotRepo, _ := lastCreateReq["repo"].(string)
 	gotColl, _ := lastCreateReq["collection"].(string)
@@ -207,8 +200,8 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	if gotRepo != repoDID || gotColl != lex.CollectionComment {
 		t.Fatalf("createRecord repo=%q collection=%q", gotRepo, gotColl)
 	}
-	if subjMap["uri"] != patchURI || subjMap["cid"] != patchCID {
-		t.Fatalf("createRecord subject=%v, want (%s, %s)", subjMap, patchURI, patchCID)
+	if subjMap["uri"] != ticketURI || subjMap["cid"] != ticketCID {
+		t.Fatalf("createRecord subject=%v, want (%s, %s)", subjMap, ticketURI, ticketCID)
 	}
 
 	// Security guard 1: ExpectedRepoDID mismatch rejects before touching knot.

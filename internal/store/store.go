@@ -37,17 +37,17 @@ type Cursor struct {
 	UpdatedAt     time.Time
 }
 
-// PRSession stores the last ACP session associated with a pull request so
+// PRSession stores the last review session associated with a pull request so
 // subsequent @mentions or patch rounds can resume it.
 type PRSession struct {
-	TicketURI      string
-	RepoDID        string
-	TicketRkey     string
-	ACPSessionID   string
-	WorkspacePath  string
-	HarnessCommand string
-	LastPatchCID   string
-	UpdatedAt      time.Time
+	TicketURI           string
+	RepoDID             string
+	TicketRkey          string
+	SessionID           string
+	WorkspacePath       string
+	RunnerKey           string
+	LastReviewedHeadOID string
+	UpdatedAt           time.Time
 }
 
 // RepoRecord caches Tangled repository metadata resolved from Jetstream or Bobbin.
@@ -59,6 +59,18 @@ type RepoRecord struct {
 	KnotHost   string
 	Visibility string
 	UpdatedAt  time.Time
+}
+
+// AgentConversation stores the serialized message history for a native review
+// agent session so follow-up @mentions and patch rounds resume cleanly across
+// daemon restarts.
+type AgentConversation struct {
+	SessionID    string
+	TicketURI    string
+	Provider     string
+	Model        string
+	MessagesJSON string
+	UpdatedAt    time.Time
 }
 
 // Store owns the local SQLite database and goose schema migrations.
@@ -272,10 +284,10 @@ func (s *Store) GetPRSession(ctx context.Context, ticketURI string) (PRSession, 
 		&sess.TicketURI,
 		&sess.RepoDID,
 		&sess.TicketRkey,
-		&sess.ACPSessionID,
+		&sess.SessionID,
 		&sess.WorkspacePath,
-		&sess.HarnessCommand,
-		&sess.LastPatchCID,
+		&sess.RunnerKey,
+		&sess.LastReviewedHeadOID,
 		&updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -288,7 +300,7 @@ func (s *Store) GetPRSession(ctx context.Context, ticketURI string) (PRSession, 
 	return sess, nil
 }
 
-// UpsertPRSession creates or updates the ACP session metadata for a PR.
+// UpsertPRSession creates or updates the review session metadata for a PR.
 func (s *Store) UpsertPRSession(ctx context.Context, sess PRSession) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO pr_sessions (ticket_uri, repo_did, ticket_rkey, acp_session_id, workspace_path, harness_command, last_patch_cid, updated_at)
@@ -299,14 +311,14 @@ func (s *Store) UpsertPRSession(ctx context.Context, sess PRSession) error {
 			harness_command = excluded.harness_command,
 			last_patch_cid = excluded.last_patch_cid,
 			updated_at = excluded.updated_at
-	`, sess.TicketURI, sess.RepoDID, sess.TicketRkey, sess.ACPSessionID, sess.WorkspacePath, sess.HarnessCommand, sess.LastPatchCID, s.timestamp())
+	`, sess.TicketURI, sess.RepoDID, sess.TicketRkey, sess.SessionID, sess.WorkspacePath, sess.RunnerKey, sess.LastReviewedHeadOID, s.timestamp())
 	if err != nil {
 		return fmt.Errorf("upsert pr session %q: %w", sess.TicketURI, err)
 	}
 	return nil
 }
 
-// DeletePRSession removes a stored ACP session for a PR (for example when resume fails).
+// DeletePRSession removes a stored review session for a PR.
 func (s *Store) DeletePRSession(ctx context.Context, ticketURI string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_sessions WHERE ticket_uri = ?`, ticketURI)
 	if err != nil {
@@ -384,4 +396,61 @@ func (s *Store) queryRepo(ctx context.Context, filter string, args ...any) (Repo
 	}
 	rec.UpdatedAt = parseTimestamp(updatedAt)
 	return rec, nil
+}
+
+// GetAgentConversation returns the saved native agent conversation for
+// sessionID, or ErrNotFound.
+func (s *Store) GetAgentConversation(ctx context.Context, sessionID string) (AgentConversation, error) {
+	var (
+		conv      AgentConversation
+		updatedAt string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT session_id, ticket_uri, provider, model, messages_json, updated_at
+		FROM agent_conversations
+		WHERE session_id = ?
+	`, sessionID).Scan(
+		&conv.SessionID,
+		&conv.TicketURI,
+		&conv.Provider,
+		&conv.Model,
+		&conv.MessagesJSON,
+		&updatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentConversation{}, ErrNotFound
+	}
+	if err != nil {
+		return AgentConversation{}, fmt.Errorf("get agent conversation %q: %w", sessionID, err)
+	}
+	conv.UpdatedAt = parseTimestamp(updatedAt)
+	return conv, nil
+}
+
+// UpsertAgentConversation creates or updates the persisted message history for
+// a native agent review session.
+func (s *Store) UpsertAgentConversation(ctx context.Context, conv AgentConversation) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO agent_conversations (session_id, ticket_uri, provider, model, messages_json, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			ticket_uri = excluded.ticket_uri,
+			provider = excluded.provider,
+			model = excluded.model,
+			messages_json = excluded.messages_json,
+			updated_at = excluded.updated_at
+	`, conv.SessionID, conv.TicketURI, conv.Provider, conv.Model, conv.MessagesJSON, s.timestamp())
+	if err != nil {
+		return fmt.Errorf("upsert agent conversation %q: %w", conv.SessionID, err)
+	}
+	return nil
+}
+
+// DeleteAgentConversation removes a persisted native agent conversation.
+func (s *Store) DeleteAgentConversation(ctx context.Context, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM agent_conversations WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return fmt.Errorf("delete agent conversation %q: %w", sessionID, err)
+	}
+	return nil
 }

@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,5 +50,39 @@ func TestConfigInitValidateAndShowCommands(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "jetstream.us-east.bsky.network") {
 		t.Fatalf("unexpected show output: %s", out.String())
+	}
+
+	// 4. Removed `mcp` command is no longer registered.
+	out.Reset()
+	mcpCmd := cli.NewRootCmd()
+	mcpCmd.SetOut(&out)
+	mcpCmd.SetErr(&out)
+	mcpCmd.SetArgs([]string{"mcp"})
+	if err := mcpCmd.Execute(); err == nil {
+		t.Fatalf("expected error for removed `mcp` command, got nil")
+	}
+}
+
+func TestAuthCodexStatusFromEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	authFile := filepath.Join(dir, "codex.json")
+	content := `{"access_token":"tok","refresh_token":"rt","account_id":"acct-cli-1","email":"cli@example.com","plan":"plus"}`
+	if err := os.WriteFile(authFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("THIMBLE_CODEX_AUTH_FILE", authFile)
+
+	var out bytes.Buffer
+	cmd := cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--data-dir", dir, "--json", "auth", "codex", "status"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("auth codex status error = %v\noutput: %s", err, out.String())
+	}
+	for _, want := range []string{`"authenticated": true`, `"source": "env-file"`, `"accountId": "acct-cli-1"`, `"email": "cli@example.com"`} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("auth codex status output missing %s:\n%s", want, out.String())
+		}
 	}
 }

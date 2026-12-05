@@ -150,13 +150,13 @@ func (m *storeStateMachine) RequeuePending(t *rapid.T) {
 func (m *storeStateMachine) UpsertPRSession(t *rapid.T) {
 	uri := rapid.SampledFrom(m.ticketURIs).Draw(t, "ticketURI")
 	sess := store.PRSession{
-		TicketURI:      uri,
-		RepoDID:        rapid.SampledFrom(m.repoDIDs).Draw(t, "repoDID"),
-		TicketRkey:     rapid.StringMatching(`[a-z0-9]{4,10}`).Draw(t, "rkey"),
-		ACPSessionID:   rapid.StringMatching(`sess-[a-z0-9]{1,8}`).Draw(t, "sessID"),
-		WorkspacePath:  "/tmp/ws/" + rapid.StringMatching(`[a-z]{1,6}`).Draw(t, "ws"),
-		HarnessCommand: rapid.SampledFrom([]string{"opencode", "codex-acp"}).Draw(t, "cmd"),
-		LastPatchCID:   rapid.StringMatching(`[0-9a-f]{7,12}`).Draw(t, "head"),
+		TicketURI:           uri,
+		RepoDID:             rapid.SampledFrom(m.repoDIDs).Draw(t, "repoDID"),
+		TicketRkey:          rapid.StringMatching(`[a-z0-9]{4,10}`).Draw(t, "rkey"),
+		SessionID:           rapid.StringMatching(`sess-[a-z0-9]{1,8}`).Draw(t, "sessID"),
+		WorkspacePath:       "/tmp/ws/" + rapid.StringMatching(`[a-z]{1,6}`).Draw(t, "ws"),
+		RunnerKey:           rapid.SampledFrom([]string{"native:codex:gpt-6.2-sol", "native:anthropic:claude-sonnet-4-5"}).Draw(t, "cmd"),
+		LastReviewedHeadOID: rapid.StringMatching(`[0-9a-f]{7,12}`).Draw(t, "head"),
 	}
 	if err := m.sut.UpsertPRSession(m.ctx, sess); err != nil {
 		t.Fatalf("UpsertPRSession: %v", err)
@@ -246,10 +246,10 @@ func (m *storeStateMachine) Check(t *rapid.T) {
 		if err != nil ||
 			got.RepoDID != want.RepoDID ||
 			got.TicketRkey != want.TicketRkey ||
-			got.ACPSessionID != want.ACPSessionID ||
+			got.SessionID != want.SessionID ||
 			got.WorkspacePath != want.WorkspacePath ||
-			got.HarnessCommand != want.HarnessCommand ||
-			got.LastPatchCID != want.LastPatchCID {
+			got.RunnerKey != want.RunnerKey ||
+			got.LastReviewedHeadOID != want.LastReviewedHeadOID {
 			t.Fatalf("GetPRSession(%q) = (%+v, %v), want %+v", uri, got, err, want)
 		}
 	}

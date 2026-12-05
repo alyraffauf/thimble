@@ -218,7 +218,6 @@ func (d *Daemon) handlePatch(ctx context.Context, ev *jetstream.Event, patch *ta
 		TicketURI:  ticketURI,
 		RepoDID:    view.Repo.Did,
 		TicketRkey: patch.Ticket,
-		PatchCID:   ev.Commit.CID,
 		Patch:      patch,
 	})
 }

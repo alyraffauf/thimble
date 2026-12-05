@@ -15,12 +15,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/acpclient"
+	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/atomicfile"
 	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/codexauth"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/daemon"
-	"github.com/alyraffauf/thimble/internal/mcpserver"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
@@ -61,7 +61,6 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(
 		newDaemonCmd(v, loadCfg),
 		newReviewCmd(loadCfg),
-		newMCPCmd(loadCfg),
 		newAuthCmd(loadCfg),
 		newConfigCmd(loadCfg),
 		newVersionCmd(),
@@ -71,6 +70,10 @@ func NewRootCmd() *cobra.Command {
 }
 
 func newDaemonCmd(v *viper.Viper, loadCfg func() (*config.Config, error)) *cobra.Command {
+	var (
+		providerOverride string
+		modelOverride    string
+	)
 	cmd := &cobra.Command{
 		Use:     "daemon",
 		Aliases: []string{"run"},
@@ -80,6 +83,7 @@ func newDaemonCmd(v *viper.Viper, loadCfg func() (*config.Config, error)) *cobra
 			if err != nil {
 				return err
 			}
+			applyAgentOverrides(cmd, cfg, providerOverride, modelOverride)
 			if err := cfg.Validate(); err != nil {
 				return err
 			}
@@ -102,15 +106,15 @@ func newDaemonCmd(v *viper.Viper, loadCfg func() (*config.Config, error)) *cobra
 		},
 	}
 
-	cmd.Flags().Int("concurrency", 2, "Maximum concurrent ACP review sessions")
+	cmd.Flags().Int("concurrency", 2, "Maximum concurrent review sessions")
 	cmd.Flags().String("jetstream-host", "", "Jetstream v2 host override")
-	cmd.Flags().String("acp-command", "", "ACP harness executable override")
+	cmd.Flags().StringVar(&providerOverride, "provider", "", "Review agent provider override (anthropic, openai, openrouter, codex)")
+	cmd.Flags().StringVar(&modelOverride, "model", "", "Review model override")
 	cmd.Flags().Bool("on-new-pr", true, "Trigger automatic reviews on newly opened PRs")
 	cmd.Flags().Bool("on-new-patch", false, "Trigger automatic reviews on new patch rounds")
 
 	_ = v.BindPFlag("daemon.concurrency", cmd.Flags().Lookup("concurrency"))
 	_ = v.BindPFlag("jetstream.host", cmd.Flags().Lookup("jetstream-host"))
-	_ = v.BindPFlag("acp.command", cmd.Flags().Lookup("acp-command"))
 	_ = v.BindPFlag("triggers.on_new_pr", cmd.Flags().Lookup("on-new-pr"))
 	_ = v.BindPFlag("triggers.on_new_patch", cmd.Flags().Lookup("on-new-patch"))
 
@@ -118,7 +122,11 @@ func newDaemonCmd(v *viper.Viper, loadCfg func() (*config.Config, error)) *cobra
 }
 
 func newReviewCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
-	return &cobra.Command{
+	var (
+		providerOverride string
+		modelOverride    string
+	)
+	cmd := &cobra.Command{
 		Use:   "review <owner/repo|repo-did> <ticket-rkey>",
 		Short: "Run a single PR review on demand",
 		Args:  cobra.ExactArgs(2),
@@ -127,6 +135,7 @@ func newReviewCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			applyAgentOverrides(cmd, cfg, providerOverride, modelOverride)
 			if err := cfg.Validate(); err != nil {
 				return err
 			}
@@ -143,6 +152,29 @@ func newReviewCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 
 			return d.ReviewOnce(ctx, args[0], args[1])
 		},
+	}
+	cmd.Flags().StringVar(&providerOverride, "provider", "", "Review agent provider override (anthropic, openai, openrouter, codex)")
+	cmd.Flags().StringVar(&modelOverride, "model", "", "Review model override")
+	return cmd
+}
+
+func applyAgentOverrides(cmd *cobra.Command, cfg *config.Config, providerOverride, modelOverride string) {
+	prevProvider := cfg.Agent.Provider
+	if cmd.Flags().Changed("provider") {
+		nextProvider := strings.ToLower(strings.TrimSpace(providerOverride))
+		if nextProvider != prevProvider {
+			cfg.Agent.Provider = nextProvider
+			// Never carry one provider's custom endpoint onto another provider
+			// (for example sending a ChatGPT Codex bearer token to a local
+			// OpenAI-compatible server configured in config.toml).
+			cfg.Agent.BaseURL = ""
+			if !cmd.Flags().Changed("model") {
+				cfg.Agent.Model = config.DefaultModel(nextProvider)
+			}
+		}
+	}
+	if cmd.Flags().Changed("model") {
+		cfg.Agent.Model = strings.TrimSpace(modelOverride)
 	}
 }
 
@@ -227,6 +259,7 @@ func newConfigCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 				return err
 			}
 			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetEscapeHTML(false)
 			enc.SetIndent("", "  ")
 			return enc.Encode(cfg.Redacted())
 		},
@@ -234,57 +267,6 @@ func newConfigCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 
 	cfgCmd.AddCommand(initCmd, validateCmd, showCmd)
 	return cfgCmd
-}
-
-func newMCPCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
-	var (
-		appViewURL   string
-		timeout      time.Duration
-		metaFile     string
-		receiptsFile string
-	)
-
-	cmd := &cobra.Command{
-		Use:   "mcp",
-		Short: "Run thimble's built-in reviewer-safe Tangled MCP server over stdio",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			loaded, err := loadCfg()
-			if err != nil {
-				return err
-			}
-			cfg := *loaded
-
-			tangledCfg := cfg.Tangled
-			if strings.TrimSpace(appViewURL) != "" {
-				tangledCfg.AppViewURL = strings.TrimSpace(appViewURL)
-			}
-			if timeout > 0 {
-				tangledCfg.Timeout = timeout
-			}
-
-			tclient, err := newTangledClient(tangledCfg, cfg.Daemon.DataDir, resolveAccountFlag(cmd))
-			if err != nil {
-				return err
-			}
-
-			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
-
-			return mcpserver.ServeStdio(ctx, mcpserver.Options{
-				Version:      Version,
-				Service:      tclient,
-				MetaFile:     metaFile,
-				ReceiptsFile: receiptsFile,
-			})
-		},
-	}
-
-	cmd.Flags().StringVar(&appViewURL, "appview-url", "", "Tangled Bobbin AppView URL override")
-	cmd.Flags().DurationVar(&timeout, "timeout", 0, "Per-request Tangled HTTP timeout override")
-	cmd.Flags().StringVar(&metaFile, "meta-file", "", "Path to JSON session metadata file for review formatting")
-	cmd.Flags().StringVar(&receiptsFile, "receipts-file", "", "Path to JSONL file recording posted comment receipts")
-
-	return cmd
 }
 
 func newVersionCmd() *cobra.Command {
@@ -338,8 +320,11 @@ func wireDaemon(ctx context.Context, cfg config.Config, account string, logger *
 	}
 
 	ws := workspace.NewManager(cfg.Daemon.WorkspacesDir)
-	runner := acpclient.NewRunner(cfg.ACP, cfg.Tangled, cfg.Daemon.DataDir, logger)
-	runner.SetAccount(account)
+	runner, err := newReviewRunner(cfg, tclient, st, logger)
+	if err != nil {
+		_ = st.Close()
+		return nil, nil, err
+	}
 
 	d, err := daemon.New(ctx, daemon.Dependencies{
 		Config:    cfg,
@@ -360,6 +345,32 @@ func wireDaemon(ctx context.Context, cfg config.Config, account string, logger *
 		}
 	}
 	return d, cleanup, nil
+}
+
+func newReviewRunner(
+	cfg config.Config,
+	tclient *tangledclient.Client,
+	st *store.Store,
+	logger *slog.Logger,
+) (daemon.ReviewRunner, error) {
+	var opts agent.ProviderOptions
+	if cfg.Agent.Provider == config.ProviderCodex {
+		opts.CodexTokens = codexauth.NewTokenManager(codexauth.ManagerOptions{
+			DataDir: cfg.Daemon.DataDir,
+		})
+	}
+	provider, err := agent.NewProvider(cfg.Agent, opts)
+	if err != nil {
+		return nil, err
+	}
+	return agent.NewRunner(agent.RunnerOptions{
+		Config:   cfg.Agent,
+		Provider: provider,
+		Tangled:  tclient,
+		Store:    st,
+		Version:  Version,
+		Logger:   logger,
+	})
 }
 
 func newLogger(w io.Writer, levelStr, format string) *slog.Logger {

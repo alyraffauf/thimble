@@ -30,28 +30,36 @@ func TestFormatInvariants(t *testing.T) {
 		}
 
 		out := reviewformat.Format(body, meta)
-
 		if !utf8.ValidString(out) {
 			t.Fatalf("Format produced invalid UTF-8 for HeadOID=%q body=%q", meta.HeadOID, body)
 		}
 
-		// Exact framing: single-line header + "\n\n" + body + "\n\n---\n" + single-line footer.
-		header, rest, ok := strings.Cut(out, "\n\n")
-		if !ok || strings.ContainsAny(header, "\r\n") || !strings.HasPrefix(header, "> **Automated ") {
-			t.Fatalf("header malformed or multiline: %q", header)
+		// Exact framing: [!NOTE] blockquote header + "\n\n" + trimmed body (no footer).
+		header, gotBody, ok := strings.Cut(out, "\n\n")
+		if !ok {
+			t.Fatalf("missing header/body separator in output:\n%s", out)
 		}
-		idx := strings.LastIndex(rest, "\n\n---\n\n")
-		if idx < 0 {
-			t.Fatalf("missing footer separator in output:\n%s", out)
-		}
-		gotBody := rest[:idx]
-		footer := rest[idx+len("\n\n---\n\n"):]
 
-		if strings.ContainsAny(footer, "\r\n") {
-			t.Fatalf("footer must be a single line (multiline metadata leaked): %q", footer)
+		headerLines := strings.Split(header, "\n")
+		if len(headerLines) < 3 || len(headerLines) > 4 {
+			t.Fatalf("expected 3 or 4 header lines, got %d:\n%s", len(headerLines), header)
 		}
-		if !strings.Contains(footer, "Posted by **thimble** (automated bot)") || !strings.Contains(footer, "Model: ") {
-			t.Fatalf("footer line missing disclosure/model: %q", footer)
+		if headerLines[0] != "> [!NOTE]" {
+			t.Fatalf("header line 0 = %q, want > [!NOTE]", headerLines[0])
+		}
+		if !strings.Contains(headerLines[1], "[thimble](https://tangled.org/aly.codes/thimble)") {
+			t.Fatalf("header line 1 missing Tangled repo link: %q", headerLines[1])
+		}
+		if !strings.HasPrefix(headerLines[2], "> Model: ") {
+			t.Fatalf("header line 2 missing Model prefix: %q", headerLines[2])
+		}
+		if len(headerLines) == 4 && !strings.HasPrefix(headerLines[3], "> Commit: ") {
+			t.Fatalf("header line 3 missing Commit prefix: %q", headerLines[3])
+		}
+		for i, line := range headerLines {
+			if strings.ContainsRune(line, '\r') || !strings.HasPrefix(line, "> ") {
+				t.Fatalf("header line %d broke blockquote framing: %q", i, line)
+			}
 		}
 
 		wantBody := strings.TrimSpace(body)
@@ -59,10 +67,10 @@ func TestFormatInvariants(t *testing.T) {
 			wantBody = "_No review findings reported._"
 		}
 		if gotBody != wantBody {
-			t.Fatalf("body between header and footer mismatch:\n got: %q\nwant: %q", gotBody, wantBody)
+			t.Fatalf("body mismatch:\n got: %q\nwant: %q", gotBody, wantBody)
 		}
-		if strings.EqualFold(strings.TrimSpace(meta.ThoughtLevel), "default") && strings.Contains(footer, "effort)") {
-			t.Fatalf("default effort should be omitted from footer: %q", footer)
+		if strings.EqualFold(strings.TrimSpace(meta.ThoughtLevel), "default") && strings.Contains(headerLines[2], "effort)") {
+			t.Fatalf("default effort should be omitted from header: %q", headerLines[2])
 		}
 	})
 }
