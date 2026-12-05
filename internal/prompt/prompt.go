@@ -90,30 +90,32 @@ func Build(in ReviewInput) string {
 
 	if in.ResumedSession {
 		b.WriteString("Continuing review on this Tangled pull request.\n")
-		b.WriteString("Use the `comment_on_pull_request` tool to post your reply on `" + in.RepoTarget + "` (PR `" + in.TicketRkey + "`). ")
-		b.WriteString("Pass ONLY the Markdown review or reply body; `comment_on_pull_request` adds thimble's bot header automatically.\n\n")
+		b.WriteString("Use the `comment_on_pull_request` tool to post on `" + in.RepoTarget + "` (PR `" + in.TicketRkey + "`). ")
+		if isFullReview {
+			b.WriteString("Populate its structured fields (`review_summary`, `findings`, optional `minor_suggestions`, and `verdict` from `Do not merge`, `Needs changes`, `Mergeable with fixes`, or `Mergeable as-is`, plus `walkthrough` when present in the schema); thimble renders the bot header, `<details>` blocks, diff links, and verdict automatically.\n\n")
+		} else {
+			b.WriteString("Pass only the `walkthrough` content (no `<details>` tags or Verdict line); thimble wraps it and adds the bot header automatically.\n\n")
+		}
 	} else {
 		b.WriteString("Review this Tangled pull request in the checked-out workspace and post your review using `comment_on_pull_request`.\n\n")
 		b.WriteString("Review rules:\n")
 		b.WriteString("- Focus on real bugs, edge cases, security issues, concurrency hazards, error handling, and broken assumptions. Skip formatting or style nitpicks.\n")
-		if strings.TrimSpace(in.DiffBaseURL) != "" {
-			fmt.Fprintf(&b, "- Label each substantive finding with Bug, Security, Concurrency, Edge case, or Correctness and link diff lines with Tangled inline links: [`path/to/file:24`](<%s#file-path/to/file:R24>) (`:R<line>` for head lines, `:L<line>` for deleted base lines). Explain why each issue matters and give a concrete fix in a fenced code or diff block.\n", strings.TrimSpace(in.DiffBaseURL))
-		} else {
-			b.WriteString("- Label each substantive finding with Bug, Security, Concurrency, Edge case, or Correctness, reference exact locations with `path/to/file:line` (or `path/to/file:start-end`), explain why each issue matters, and give a concrete fix in a fenced code or diff block.\n")
-		}
 		if isFullReview {
+			b.WriteString("- Put each substantive finding in the `findings` array with `category` (`Bug`, `Security`, `Concurrency`, `Edge case`, or `Correctness`), repo-relative `file`, 1-based `line` (plus optional `end_line` and `side`: `R` for head lines or `L` for deleted base lines), a single-line `headline`, and `details` explaining why the issue matters with a concrete fix in a fenced code or diff block. Thimble formats finding bullets and Tangled diff links automatically.\n")
 			if wantsWalkthrough {
-				b.WriteString("- Start with a collapsed `<details><summary>Walkthrough</summary>` block (closed by default, blank line after `</summary>` and blank line after `</details>`) giving a brief dependency-ordered guided reading of the change.\n")
+				b.WriteString("- Populate `walkthrough` with a brief dependency-ordered guided reading of the change (1-2 sentence lead plus numbered stops).\n")
 			} else if in.SkipWalkthrough {
-				b.WriteString("- This is a small change; skip the walkthrough and keep your review concise.\n")
+				b.WriteString("- This is a small change; the walkthrough is omitted for this review.\n")
 			}
-			b.WriteString("- Wrap your review summary and substantive findings in a sibling collapsed `<details><summary>Review (N findings)</summary>` block (closed by default, blank line after `</summary>` and blank line after `</details>`; use `Review (1 finding)` for 1 or `Review (0 findings)` when none, stating what you checked).\n")
-			b.WriteString("- If you have optional non-blocking suggestions (such as missing tests or API clarity improvements), put them in a sibling collapsed `<details><summary>Minor suggestions (M)</summary>` block right after the Review block (with a blank line after `</details>`).\n")
-			b.WriteString("- End outside all `<details>` blocks (after a blank line) with a visible Verdict using one of `**Verdict: Do not merge**`, `**Verdict: Needs changes**`, `**Verdict: Mergeable with fixes**`, or `**Verdict: Mergeable as-is**`, followed by one brief sentence explaining why.\n")
+			b.WriteString("- Populate `review_summary` with 1-2 sentences leading with the conclusion (or what you checked when `findings` is empty).\n")
+			b.WriteString("- Put optional non-blocking suggestions (such as missing tests or API clarity improvements) in `minor_suggestions`.\n")
+			b.WriteString("- Choose `verdict` from `Do not merge`, `Needs changes`, `Mergeable with fixes`, or `Mergeable as-is` (`Mergeable as-is` is valid only when `findings` is empty). Never write `<details>` tags or a Verdict line inside any text field.\n")
+		} else {
+			b.WriteString("- Populate `walkthrough` with a clear, dependency-ordered guided reading of the change (1-2 sentence lead plus numbered stops). Never write `<details>` tags or a Verdict line inside `walkthrough`.\n")
 		}
 		b.WriteString("- Write plainly and directly: short sentences, active voice, present tense, no em dashes, no filler or canned praise.\n")
 		b.WriteString("- Read surrounding files in the workspace to verify every claim against the code. You may also use the read-only Tangled tools (`view_pull_request`, `diff_pull_request`, `list_issues`, `view_issue`, `view_repo`, `list_pipelines`, `view_pipeline`, `pipeline_status`, `pipeline_logs`) for Tangled metadata or CI results.\n")
-		b.WriteString("- Post by calling `comment_on_pull_request` with `repo=\"" + in.RepoTarget + "\"` and `rkey=\"" + in.TicketRkey + "\"`. Pass ONLY the Markdown body (no bot banner or model signature).\n\n")
+		b.WriteString("- Post by calling `comment_on_pull_request` with `repo=\"" + in.RepoTarget + "\"`, `rkey=\"" + in.TicketRkey + "\"`, and its structured parameters.\n\n")
 	}
 
 	if extra := strings.TrimSpace(in.ExtraSystemPrompt); extra != "" {
@@ -185,12 +187,12 @@ func Build(in ReviewInput) string {
 		fmt.Fprintf(&b, "Trigger: @mention command by %s.\n", fallback(in.TriggerActor, "unknown"))
 		switch in.MentionCommand {
 		case scope.CommandWalkthrough:
-			b.WriteString("Command: `@thimble walkthrough`. Produce a clear, dependency-ordered walkthrough of this PR inside `<details><summary>Walkthrough</summary>` (with a blank line after `</summary>`) and post it with `comment_on_pull_request`. Do not include a Review block or Verdict.\n\n")
+			b.WriteString("Command: `@thimble walkthrough`. Produce a clear, dependency-ordered walkthrough of this PR and post it via `comment_on_pull_request` using the `walkthrough` parameter.\n\n")
 		default:
 			if wantsWalkthrough {
-				b.WriteString("Command: `@thimble review`. Perform a fresh full review of the current head using sibling collapsed Walkthrough, Review (N findings), and optional Minor suggestions (M) blocks followed by a visible Verdict, and post it with `comment_on_pull_request`.\n\n")
+				b.WriteString("Command: `@thimble review`. Perform a fresh full review of the current head and post it via `comment_on_pull_request` using all required structured fields (`walkthrough`, `review_summary`, `findings`, optional `minor_suggestions`, and `verdict`).\n\n")
 			} else {
-				b.WriteString("Command: `@thimble review`. Perform a fresh full review of the current head (skip the walkthrough since the diff is small) using a collapsed Review (N findings) block, optional Minor suggestions (M) block, and visible Verdict, and post it with `comment_on_pull_request`.\n\n")
+				b.WriteString("Command: `@thimble review`. Perform a fresh full review of the current head (skip the walkthrough since the diff is small) and post it via `comment_on_pull_request` using `review_summary`, `findings`, optional `minor_suggestions`, and `verdict`.\n\n")
 			}
 		}
 
@@ -200,11 +202,10 @@ func Build(in ReviewInput) string {
 			b.WriteString("Your existing summary comment will be updated in place, so write a complete, current review for the latest head. ")
 		}
 		if wantsWalkthrough {
-			b.WriteString("Use sibling collapsed Walkthrough, Review (N findings), and optional Minor suggestions (M) blocks followed by a visible Verdict, ")
+			b.WriteString("Post via `comment_on_pull_request` using `walkthrough`, `review_summary`, `findings`, optional `minor_suggestions`, and `verdict`.\n\n")
 		} else {
-			b.WriteString("Skip the walkthrough since the diff is small; use a collapsed Review (N findings) block, optional Minor suggestions (M) block, and visible Verdict, ")
+			b.WriteString("Skip the walkthrough since the diff is small; post via `comment_on_pull_request` using `review_summary`, `findings`, optional `minor_suggestions`, and `verdict`.\n\n")
 		}
-		b.WriteString("and post via `comment_on_pull_request`.\n\n")
 
 	default:
 		b.WriteString("Trigger: New pull request opened.\n\n")

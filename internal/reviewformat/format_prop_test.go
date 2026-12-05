@@ -34,34 +34,41 @@ func TestFormatInvariants(t *testing.T) {
 			t.Fatalf("Format produced invalid UTF-8 for HeadOID=%q body=%q", meta.HeadOID, body)
 		}
 
-		// Exact framing: [!NOTE] blockquote header + "\n\n" + trimmed body (no footer).
+		// Exact framing: blockquote advisory header + "\n\n" + trimmed body (no footer).
 		header, gotBody, ok := strings.Cut(out, "\n\n")
 		if !ok {
 			t.Fatalf("missing header/body separator in output:\n%s", out)
 		}
 
 		headerLines := strings.Split(header, "\n")
-		if len(headerLines) < 3 || len(headerLines) > 4 {
-			t.Fatalf("expected 3 or 4 header lines, got %d:\n%s", len(headerLines), header)
+		if len(headerLines) < 2 || len(headerLines) > 3 {
+			t.Fatalf("expected 2 or 3 header lines, got %d:\n%s", len(headerLines), header)
 		}
-		if headerLines[0] != "> [!NOTE]" {
-			t.Fatalf("header line 0 = %q, want > [!NOTE]", headerLines[0])
+		if strings.Contains(header, "[!NOTE]") {
+			t.Fatalf("header should not contain [!NOTE]:\n%s", header)
 		}
-		if !strings.Contains(headerLines[1], "[thimble](https://tangled.org/aly.codes/thimble)") {
-			t.Fatalf("header line 1 missing Tangled repo link: %q", headerLines[1])
+		if !strings.Contains(headerLines[0], "[thimble](https://tangled.org/aly.codes/thimble)") {
+			t.Fatalf("header line 0 missing Tangled repo link: %q", headerLines[0])
 		}
-		if !strings.HasPrefix(headerLines[2], "> Model: ") {
-			t.Fatalf("header line 2 missing Model prefix: %q", headerLines[2])
+		if !strings.HasPrefix(headerLines[1], "> Model: ") {
+			t.Fatalf("header line 1 missing Model prefix: %q", headerLines[1])
 		}
-		if len(headerLines) == 4 && !strings.HasPrefix(headerLines[3], "> Commit: ") {
-			t.Fatalf("header line 3 missing Commit prefix: %q", headerLines[3])
+		if len(headerLines) == 3 && !strings.HasPrefix(headerLines[2], "> Commit: ") {
+			t.Fatalf("header line 2 missing Commit prefix: %q", headerLines[2])
 		}
 		for i, line := range headerLines {
 			if strings.ContainsRune(line, '\r') || !strings.HasPrefix(line, "> ") {
 				t.Fatalf("header line %d broke blockquote framing: %q", i, line)
 			}
-			if i >= 1 && i < len(headerLines)-1 && !strings.HasSuffix(line, "  ") {
-				t.Fatalf("header line %d missing Markdown hard line break: %q", i, line)
+			trimmedLine := line
+			if i < len(headerLines)-1 {
+				if !strings.HasSuffix(line, "  ") {
+					t.Fatalf("header line %d missing Markdown hard line break: %q", i, line)
+				}
+				trimmedLine = strings.TrimSuffix(line, "  ")
+			}
+			if !strings.HasSuffix(trimmedLine, ".") {
+				t.Fatalf("header line %d must end in a period: %q", i, line)
 			}
 		}
 
@@ -72,8 +79,8 @@ func TestFormatInvariants(t *testing.T) {
 		if gotBody != wantBody {
 			t.Fatalf("body mismatch:\n got: %q\nwant: %q", gotBody, wantBody)
 		}
-		if strings.EqualFold(strings.TrimSpace(meta.ThoughtLevel), "default") && strings.Contains(headerLines[2], "effort)") {
-			t.Fatalf("default effort should be omitted from header: %q", headerLines[2])
+		if strings.EqualFold(strings.TrimSpace(meta.ThoughtLevel), "default") && strings.Contains(headerLines[1], "effort)") {
+			t.Fatalf("default effort should be omitted from header: %q", headerLines[1])
 		}
 	})
 }

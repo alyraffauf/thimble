@@ -25,6 +25,20 @@ type TangledService interface {
 	CommentOnPullRequest(ctx context.Context, repoRef, rkey, body string, opts tangledclient.CommentOptions) (*tangledclient.CreatedRecordResult, error)
 }
 
+// ReviewMode controls the structured comment_on_pull_request schema and
+// template validation enforced during a review session.
+type ReviewMode string
+
+const (
+	// ReviewModeRaw accepts a plain Markdown body (used by low-level tests).
+	ReviewModeRaw ReviewMode = ""
+	// ReviewModeFull enforces the structured full-review schema (walkthrough,
+	// review_summary, typed findings, minor_suggestions, and verdict enum).
+	ReviewModeFull ReviewMode = "full"
+	// ReviewModeWalkthrough enforces the structured walkthrough-only schema.
+	ReviewModeWalkthrough ReviewMode = "walkthrough"
+)
+
 // ReviewRequest configures a single PR review turn.
 type ReviewRequest struct {
 	WorkspaceDir      string
@@ -32,10 +46,13 @@ type ReviewRequest struct {
 	TicketCID         string
 	BaseOID           string
 	HeadOID           string
+	DiffBaseURL       string
 	HasPinnedDiff     bool
 	PinnedDiff        string
 	ResumeSessionID   string
 	ReadOnlySession   bool
+	ReviewMode        ReviewMode
+	SkipWalkthrough   bool
 	ReplyToURI        string
 	ReplyToCID        string
 	UpdateSummaryRkey string
@@ -86,8 +103,11 @@ type SessionContext struct {
 	TicketCID         string
 	BaseOID           string
 	HeadOID           string
+	DiffBaseURL       string
 	HasPinnedDiff     bool
 	PinnedDiff        string
+	ReviewMode        ReviewMode
+	SkipWalkthrough   bool
 	ReplyToURI        string
 	ReplyToCID        string
 	UpdateSummaryRkey string

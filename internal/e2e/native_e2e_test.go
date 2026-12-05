@@ -101,9 +101,17 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 						"id":   "tu_comm1",
 						"name": "comment_on_pull_request",
 						"input": map[string]any{
-							"repo": ownerHandle + "/" + repoSlug,
-							"rkey": ticketRkey,
-							"body": "Bug at `calc.go:8`: `Ratio` divides by `b` without checking `b == 0`.",
+							"repo":           ownerHandle + "/" + repoSlug,
+							"rkey":           ticketRkey,
+							"review_summary": "Bug at `calc.go:8`: `Ratio` divides by `b` without checking `b == 0`.",
+							"findings": []map[string]any{{
+								"category": "Bug",
+								"file":     "calc.go",
+								"line":     8,
+								"headline": "`Ratio` divides by `b` without checking `b == 0`.",
+								"details":  "Return an error or zero when `b == 0`.",
+							}},
+							"verdict": "Needs changes",
 						},
 					},
 				},
@@ -129,9 +137,11 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 						"id":   "tu_comm2",
 						"name": "comment_on_pull_request",
 						"input": map[string]any{
-							"repo": ownerHandle + "/" + repoSlug,
-							"rkey": ticketRkey,
-							"body": "Verified `b == 0` guard in `calc.go:8`; issue resolved.",
+							"repo":           ownerHandle + "/" + repoSlug,
+							"rkey":           ticketRkey,
+							"review_summary": "Verified `b == 0` guard in `calc.go:8`; issue resolved.",
+							"findings":       []map[string]any{},
+							"verdict":        "Mergeable as-is",
 						},
 					},
 				},
@@ -145,7 +155,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 				"content":     []map[string]any{{"type": "text", "text": "Re-review posted."}},
 			})
 		case 6:
-			// Post-restart collaborator @mention, turn 1: post reply.
+			// Post-restart collaborator @mention walkthrough, turn 1: post structured walkthrough.
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":          "msg_m1_t1",
 				"model":       "claude-sonnet-4-5-20250929",
@@ -156,9 +166,9 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 						"id":   "tu_comm3",
 						"name": "comment_on_pull_request",
 						"input": map[string]any{
-							"repo": ownerHandle + "/" + repoSlug,
-							"rkey": ticketRkey,
-							"body": "Yes, `Divide` at `calc.go:4` should also check `b == 0`.",
+							"repo":        ownerHandle + "/" + repoSlug,
+							"rkey":        ticketRkey,
+							"walkthrough": "Yes, `Divide` at `calc.go:4` should also check `b == 0`.",
 						},
 					},
 				},
@@ -172,7 +182,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 				"content":     []map[string]any{{"type": "text", "text": "Mention reply posted."}},
 			})
 		case 8:
-			// Attestation-outage @mention, turn 1: post reply while PDS putRecord fails.
+			// Attestation-outage @mention walkthrough, turn 1: post structured walkthrough while PDS putRecord fails.
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":          "msg_m2_t1",
 				"model":       "claude-sonnet-4-5-20250929",
@@ -183,9 +193,9 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 						"id":   "tu_comm4",
 						"name": "comment_on_pull_request",
 						"input": map[string]any{
-							"repo": ownerHandle + "/" + repoSlug,
-							"rkey": ticketRkey,
-							"body": "Confirmed: no other division sites remain.",
+							"repo":        ownerHandle + "/" + repoSlug,
+							"rkey":        ticketRkey,
+							"walkthrough": "Confirmed: no other division sites remain.",
 						},
 					},
 				},
@@ -235,11 +245,12 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		t.Fatalf("comment 1 subject = (%q, %q), want (%q, %q)", c1.SubjectURI, c1.SubjectCID, env.ticketURI(), cidTicket)
 	}
 	for _, want := range []string{
-		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
-		"> Model: `claude-sonnet-4-5-20250929`",
-		"> Commit: `" + env.head1OID[:7] + "`",
+		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble)**.",
+		"> Model: `claude-sonnet-4-5-20250929`.",
+		"> Commit: `" + env.head1OID[:7] + "`.",
+		"<summary>Review (1 finding)</summary>",
 		"Bug at `calc.go:8`",
+		"**Verdict:** Needs changes",
 	} {
 		if !strings.Contains(c1.Body, want) {
 			t.Fatalf("comment 1 missing %q:\n%s", want, c1.Body)
@@ -326,10 +337,11 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		t.Fatalf("round-2 comment subject = (%q, %q), want (%q, %q)", c2.SubjectURI, c2.SubjectCID, env.ticketURI(), cidTicket)
 	}
 	for _, want := range []string{
-		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
+		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble)**.",
+		"<summary>Review (0 findings)</summary>",
 		"Verified `b == 0` guard",
-		"> Commit: `" + head2OID[:7] + "`",
+		"> Commit: `" + head2OID[:7] + "`.",
+		"**Verdict:** Mergeable as-is",
 	} {
 		if !strings.Contains(c2.Body, want) {
 			t.Fatalf("round-2 comment missing %q:\n%s", want, c2.Body)
@@ -391,13 +403,16 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	}
 	c3 := posted[2]
 	for _, want := range []string{
-		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
+		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble)**.",
+		"<summary>Walkthrough</summary>",
 		"`Divide` at `calc.go:4`",
 	} {
 		if !strings.Contains(c3.Body, want) {
 			t.Fatalf("mention reply missing %q:\n%s", want, c3.Body)
 		}
+	}
+	if strings.Contains(c3.Body, "Verdict") {
+		t.Fatalf("walkthrough reply should not include a Verdict:\n%s", c3.Body)
 	}
 	mu.Lock()
 	if resumedHistory < 7 {
@@ -508,7 +523,7 @@ func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 								"type": "function",
 								"function": map[string]any{
 									"name":      "comment_on_pull_request",
-									"arguments": `{"repo":"evil.example.com/other","rkey":"other","body":"hijack"}`,
+									"arguments": `{"repo":"evil.example.com/other","rkey":"other","review_summary":"hijack","findings":[],"verdict":"Mergeable as-is"}`,
 								},
 							},
 						},
@@ -537,7 +552,7 @@ func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 							"type": "function",
 							"function": map[string]any{
 								"name":      "comment_on_pull_request",
-								"arguments": `{"repo":"alice.example.com/widget","rkey":"3lf4pr1234567","body":"Unchecked divide by zero in Ratio at calc.go:8."}`,
+								"arguments": `{"repo":"alice.example.com/widget","rkey":"3lf4pr1234567","review_summary":"Unchecked divide by zero in Ratio at calc.go:8.","findings":[{"category":"Bug","file":"calc.go","line":8,"headline":"Unchecked divide by zero in Ratio.","details":"Guard against b == 0."}],"verdict":"Needs changes"}`,
 							},
 						}},
 					},
@@ -584,11 +599,12 @@ func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 		t.Fatalf("ReviewOnce posted %d comments, want 1", len(posted))
 	}
 	for _, want := range []string{
-		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
-		"> Model: `qwen2.5-coder:32b`",
-		"> Commit: `" + env.head1OID[:7] + "`",
+		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble)**.",
+		"> Model: `qwen2.5-coder:32b`.",
+		"> Commit: `" + env.head1OID[:7] + "`.",
+		"<summary>Review (1 finding)</summary>",
 		"Unchecked divide by zero in Ratio",
+		"**Verdict:** Needs changes",
 	} {
 		if !strings.Contains(posted[0].Body, want) {
 			t.Fatalf("OpenAI review comment missing %q:\n%s", want, posted[0].Body)

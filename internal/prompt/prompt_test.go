@@ -32,13 +32,13 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 		"comment_on_pull_request",
 		"alice.example.com/thimble",
 		"3lf4abc",
-		"path/to/file:line",
-		"<details><summary>Walkthrough</summary>",
-		"<details><summary>Review (N findings)</summary>",
-		"**Verdict: Mergeable as-is**",
-		"**Verdict: Mergeable with fixes**",
-		"**Verdict: Needs changes**",
-		"**Verdict: Do not merge**",
+		"`findings`",
+		"`walkthrough`",
+		"`review_summary`",
+		"`Do not merge`",
+		"`Needs changes`",
+		"`Mergeable with fixes`",
+		"`Mergeable as-is`",
 		"Fix race in cursor save",
 		"@@ -1,1 +1,1 @@",
 	} {
@@ -63,7 +63,7 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 	for _, want := range []string{
 		"@mention command by alice.example.com",
 		"Command: `@thimble walkthrough`",
-		"<details><summary>Walkthrough</summary>",
+		"using the `walkthrough` parameter",
 		"Recent PR discussion",
 		"Initial note",
 	} {
@@ -72,8 +72,8 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 		}
 	}
 	for _, forbidden := range []string{
-		"<details><summary>Review (N findings)</summary>",
-		"**Verdict: Mergeable as-is**",
+		"`review_summary`",
+		"`Mergeable as-is`",
 	} {
 		if strings.Contains(walkthroughMention, forbidden) {
 			t.Fatalf("walkthrough mention prompt should not contain %q:\n%s", forbidden, walkthroughMention)
@@ -159,14 +159,14 @@ func TestBuildRepoInstructionsTrivialDiffAndWalkthroughCommand(t *testing.T) {
 		"https://tangled.org/alice.example.com/thimble/issues/12",
 		"https://tangled.org/alice.example.com/thimble/pipelines/42/workflow/test.yml",
 		"FAIL TestToken",
-		"skip the walkthrough",
-		"Minor suggestions",
+		"walkthrough is omitted",
+		"`minor_suggestions`",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, p)
 		}
 	}
-	if strings.Contains(p, "<details><summary>Walkthrough</summary>") {
+	if strings.Contains(p, "Populate `walkthrough`") {
 		t.Fatalf("trivial diff prompt should omit walkthrough request:\n%s", p)
 	}
 
@@ -178,7 +178,7 @@ func TestBuildRepoInstructionsTrivialDiffAndWalkthroughCommand(t *testing.T) {
 		TriggerActor:    "alice.example.com",
 		SkipWalkthrough: true,
 	})
-	if !strings.Contains(walkthrough, "<details><summary>Walkthrough</summary>") {
-		t.Fatalf("explicit walkthrough command should request collapsed walkthrough:\n%s", walkthrough)
+	if !strings.Contains(walkthrough, "using the `walkthrough` parameter") {
+		t.Fatalf("explicit walkthrough command should request structured walkthrough:\n%s", walkthrough)
 	}
 }

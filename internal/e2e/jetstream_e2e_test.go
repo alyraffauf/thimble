@@ -218,9 +218,17 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 					"id":   "tu_ws_post",
 					"name": "comment_on_pull_request",
 					"input": map[string]any{
-						"repo": ownerHandle + "/" + repoSlug,
-						"rkey": ticketRkey,
-						"body": "Live Jetstream E2E review: `Ratio` divides by zero when `b == 0`.",
+						"repo":           ownerHandle + "/" + repoSlug,
+						"rkey":           ticketRkey,
+						"review_summary": "Live Jetstream E2E review: `Ratio` divides by zero when `b == 0`.",
+						"findings": []map[string]any{{
+							"category": "Bug",
+							"file":     "calc.go",
+							"line":     8,
+							"headline": "Division by zero when b == 0.",
+							"details":  "Guard against `b == 0` before dividing.",
+						}},
+						"verdict": "Needs changes",
 					},
 				}},
 			})

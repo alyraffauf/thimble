@@ -697,3 +697,139 @@ func TestRunnerPreservesPostedCommentOnTrailingTurnError(t *testing.T) {
 		t.Fatalf("posted comments = %d / %d, want 1", len(res.PostedComments), len(svc.comments))
 	}
 }
+
+func TestRunnerStructuredReviewValidationAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+
+	turn := 0
+	var sawEnum bool
+	var sawValidationErr bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		rawReq, _ := json.Marshal(req)
+		if strings.Contains(string(rawReq), `"Do not merge"`) && strings.Contains(string(rawReq), `"Mergeable as-is"`) {
+			sawEnum = true
+		}
+		turn++
+		w.Header().Set("Content-Type", "application/json")
+		switch turn {
+		case 1:
+			// Invalid call: verdict includes extra description text instead of an enum choice.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "m_bad",
+				"model":       "claude-sonnet-4-5",
+				"stop_reason": "tool_use",
+				"content": []map[string]any{{
+					"type": "tool_use",
+					"id":   "tu_bad",
+					"name": "comment_on_pull_request",
+					"input": map[string]any{
+						"repo":           "alice.example.com/widget",
+						"rkey":           "3lf4struct",
+						"walkthrough":    "1. **Cache.** Adds `GetOrSet`.",
+						"review_summary": "Zero-value map panic.",
+						"findings": []map[string]any{{
+							"category": "Edge case",
+							"file":     "cache.go",
+							"line":     35,
+							"headline": "Panics on zero-value Store.",
+							"details":  "Initialize `s.values` when nil.",
+						}},
+						"verdict": "Needs changes. The new helper panics.",
+					},
+				}},
+			})
+		case 2:
+			if strings.Contains(string(rawReq), "invalid verdict") {
+				sawValidationErr = true
+			}
+			// Valid structured recovery call.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "m_ok",
+				"model":       "claude-sonnet-4-5",
+				"stop_reason": "tool_use",
+				"content": []map[string]any{{
+					"type": "tool_use",
+					"id":   "tu_ok",
+					"name": "comment_on_pull_request",
+					"input": map[string]any{
+						"repo":           "alice.example.com/widget",
+						"rkey":           "3lf4struct",
+						"walkthrough":    "1. **Cache.** Adds `GetOrSet`.",
+						"review_summary": "Zero-value map panic.",
+						"findings": []map[string]any{{
+							"category": "Edge case",
+							"file":     "cache.go",
+							"line":     35,
+							"headline": "Panics on zero-value Store.",
+							"details":  "Initialize `s.values` when nil.",
+						}},
+						"minor_suggestions": []string{"Add zero-value test."},
+						"verdict":           "Needs changes",
+					},
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "m_done",
+				"model":       "claude-sonnet-4-5",
+				"stop_reason": "end_turn",
+				"content":     []map[string]any{{"type": "text", "text": "Done."}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	svc := &fakeTangledService{}
+	provider := agent.NewAnthropicProvider("sk-test", srv.URL, srv.Client())
+	runner, err := agent.NewRunner(agent.RunnerOptions{
+		Config: config.AgentConfig{
+			Provider:  config.ProviderAnthropic,
+			Model:     "claude-sonnet-4-5",
+			MaxTurns:  5,
+			MaxTokens: 1024,
+		},
+		Provider: provider,
+		Tangled:  svc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := runner.RunReview(ctx, agent.ReviewRequest{
+		WorkspaceDir:   wsDir,
+		AllowedRepoDID: "did:plc:repo1",
+		AllowedRepos:   []string{"alice.example.com/widget"},
+		AllowedRkey:    "3lf4struct",
+		ReviewMode:     agent.ReviewModeFull,
+		DiffBaseURL:    "https://tangled.org/alice.example.com/widget/pulls/3lf4struct/1",
+		BuildPrompt:    func(bool) string { return "Review PR." },
+	})
+	if err != nil {
+		t.Fatalf("RunReview() error = %v", err)
+	}
+	if !sawEnum {
+		t.Fatal("expected tool schema sent to provider to include verdict enum options")
+	}
+	if !sawValidationErr {
+		t.Fatal("expected provider turn 2 to receive invalid verdict tool error")
+	}
+	if len(res.PostedComments) != 1 || len(svc.comments) != 1 {
+		t.Fatalf("posted comments = %d / %d, want 1", len(res.PostedComments), len(svc.comments))
+	}
+	body := svc.comments[0].body
+	for _, want := range []string{
+		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble)**.",
+		"<summary>Walkthrough</summary>",
+		"<summary>Review (1 finding)</summary>",
+		"[`cache.go:35`](<https://tangled.org/alice.example.com/widget/pulls/3lf4struct/1#file-cache.go:R35>)",
+		"<summary>Minor suggestions (1)</summary>",
+		"</details>\n\n**Verdict:** Needs changes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("rendered structured review missing %q:\n%s", want, body)
+		}
+	}
+}

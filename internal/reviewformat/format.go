@@ -9,6 +9,36 @@ import (
 
 const projectURL = "https://tangled.org/aly.codes/thimble"
 
+// Verdict represents the final review decision rendered outside collapsible
+// sections at the bottom of a full pull request review comment.
+type Verdict string
+
+const (
+	VerdictDoNotMerge         Verdict = "Do not merge"
+	VerdictNeedsChanges       Verdict = "Needs changes"
+	VerdictMergeableWithFixes Verdict = "Mergeable with fixes"
+	VerdictMergeableAsIs      Verdict = "Mergeable as-is"
+)
+
+// ValidVerdicts lists the allowed review verdicts in descending severity order.
+var ValidVerdicts = []string{
+	string(VerdictDoNotMerge),
+	string(VerdictNeedsChanges),
+	string(VerdictMergeableWithFixes),
+	string(VerdictMergeableAsIs),
+}
+
+// ParseVerdict validates a verdict string against ValidVerdicts.
+func ParseVerdict(raw string) (Verdict, error) {
+	v := strings.TrimSpace(raw)
+	for _, allowed := range ValidVerdicts {
+		if v == allowed {
+			return Verdict(allowed), nil
+		}
+	}
+	return "", fmt.Errorf("invalid verdict %q: must be one of %s", raw, strings.Join(ValidVerdicts, ", "))
+}
+
 // Meta carries deterministic bot, model, and commit provenance attached to
 // every review comment posted by thimble.
 type Meta struct {
@@ -20,29 +50,64 @@ type Meta struct {
 	AgentName    string
 	AgentVersion string
 	HeadOID      string
+	Verdict      Verdict
 }
 
 // Format wraps an agent-generated Markdown review body with a single note
 // callout header containing bot disclosure, model, and commit provenance.
+// When meta.Verdict is set to a valid Verdict, Format renders it outside all
+// collapsible sections at the bottom as "**Verdict:** <choice>".
 func Format(body string, meta Meta) string {
+	var verdict Verdict
+	if strings.TrimSpace(string(meta.Verdict)) != "" {
+		if parsed, err := ParseVerdict(string(meta.Verdict)); err == nil {
+			verdict = parsed
+		}
+	}
 	trimmed := strings.TrimSpace(body)
+	if verdict != "" {
+		trimmed = stripTrailingVerdictLine(trimmed)
+	}
 	if trimmed == "" {
 		trimmed = "_No review findings reported._"
 	}
-	return buildHeader(meta) + "\n\n" + trimmed
+	out := buildHeader(meta) + "\n\n" + trimmed
+	if verdict != "" {
+		out += "\n\n**Verdict:** " + string(verdict)
+	}
+	return out
+}
+
+func stripTrailingVerdictLine(body string) string {
+	lines := strings.Split(body, "\n")
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	plain := strings.TrimLeft(last, "*_ ")
+	if strings.HasPrefix(strings.ToLower(plain), "verdict:") {
+		lines = lines[:len(lines)-1]
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 func buildHeader(meta Meta) string {
 	bodyLines := []string{
-		fmt.Sprintf("> 🤖 **Automated review by [thimble](%s)**", projectURL),
-		"> Model: " + formatModel(meta),
+		fmt.Sprintf("> 🤖 **Automated review by [thimble](%s)**.", projectURL),
+		"> Model: " + formatModel(meta) + ".",
 	}
 	if shortHead := shortSHA(meta.HeadOID); shortHead != "" {
-		bodyLines = append(bodyLines, "> Commit: "+inlineCode(shortHead))
+		bodyLines = append(bodyLines, "> Commit: "+inlineCode(shortHead)+".")
 	}
 	// CommonMark collapses single newlines inside a blockquote into spaces;
 	// two trailing spaces produce explicit hard line breaks between lines.
-	return "> [!NOTE]\n" + strings.Join(bodyLines, "  \n")
+	return strings.Join(bodyLines, "  \n")
 }
 
 func formatModel(meta Meta) string {

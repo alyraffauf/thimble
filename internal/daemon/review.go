@@ -345,6 +345,10 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) (*store.PRSessio
 	}
 
 	skipWalkthrough := prepared.IsTrivialDiff()
+	reviewMode := agent.ReviewModeFull
+	if isWalkthrough {
+		reviewMode = agent.ReviewModeWalkthrough
+	}
 
 	res, err := d.runner.RunReview(ctx, agent.ReviewRequest{
 		WorkspaceDir:      prepared.Dir,
@@ -352,10 +356,13 @@ func (d *Daemon) executeJob(ctx context.Context, job ReviewJob) (*store.PRSessio
 		TicketCID:         view.Cid,
 		BaseOID:           prepared.BaseOID,
 		HeadOID:           prepared.HeadOID,
+		DiffBaseURL:       diffBaseURL,
 		PinnedDiff:        prepared.DiffPatch,
 		HasPinnedDiff:     prepared.BaseOID != "",
 		ResumeSessionID:   resumeID,
 		ReadOnlySession:   isWalkthrough,
+		ReviewMode:        reviewMode,
+		SkipWalkthrough:   skipWalkthrough,
 		ReplyToURI:        replyToURI,
 		ReplyToCID:        replyToCID,
 		UpdateSummaryRkey: updateSummaryRkey,

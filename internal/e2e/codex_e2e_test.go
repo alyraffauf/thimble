@@ -168,7 +168,7 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 							"type":      "function_call",
 							"call_id":   "call_post",
 							"name":      "comment_on_pull_request",
-							"arguments": fmt.Sprintf(`{"repo":"%s/%s","rkey":"%s","body":"Found divide-by-zero bug in calc.go:7."}`, ownerHandle, repoSlug, ticketRkey),
+							"arguments": fmt.Sprintf(`{"repo":"%s/%s","rkey":"%s","review_summary":"Found divide-by-zero bug in calc.go.","findings":[{"category":"Bug","file":"calc.go","line":7,"headline":"Ratio divides by zero when b == 0.","details":"Check b == 0 before dividing."}],"verdict":"Needs changes"}`, ownerHandle, repoSlug, ticketRkey),
 						},
 					},
 				},
@@ -190,7 +190,7 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 				},
 			}))
 		case 4:
-			// Resumed @mention turn 1: post reply.
+			// Resumed @mention walkthrough turn 1: post structured walkthrough.
 			_, _ = fmt.Fprint(w, codexSSE(map[string]any{
 				"type": "response.completed",
 				"response": map[string]any{
@@ -201,7 +201,7 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 							"type":      "function_call",
 							"call_id":   "call_reply",
 							"name":      "comment_on_pull_request",
-							"arguments": fmt.Sprintf(`{"repo":"%s/%s","rkey":"%s","body":"Returning an error when b == 0 resolves it."}`, ownerHandle, repoSlug, ticketRkey),
+							"arguments": fmt.Sprintf(`{"repo":"%s/%s","rkey":"%s","walkthrough":"Returning an error when b == 0 resolves it."}`, ownerHandle, repoSlug, ticketRkey),
 						},
 					},
 				},
@@ -289,18 +289,19 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 		t.Fatalf("posted %d comments, want 2", len(posted))
 	}
 	for _, want := range []string{
-		"> [!NOTE]",
-		"Automated review by [thimble](https://tangled.org/aly.codes/thimble)",
-		"> Model: `gpt-6.2-sol` (`low` effort)",
-		"> Commit: `" + env.head1OID[:7] + "`",
+		"> 🤖 **Automated review by [thimble](https://tangled.org/aly.codes/thimble)**.",
+		"> Model: `gpt-6.2-sol` (`low` effort).",
+		"> Commit: `" + env.head1OID[:7] + "`.",
+		"<summary>Review (1 finding)</summary>",
 		"Found divide-by-zero bug",
+		"**Verdict:** Needs changes",
 	} {
 		if !strings.Contains(posted[0].Body, want) {
 			t.Fatalf("first posted comment missing %q:\n%s", want, posted[0].Body)
 		}
 	}
-	if !strings.Contains(posted[1].Body, "Returning an error when b == 0") {
-		t.Fatalf("second posted comment missing expected reply:\n%s", posted[1].Body)
+	if !strings.Contains(posted[1].Body, "<summary>Walkthrough</summary>") || !strings.Contains(posted[1].Body, "Returning an error when b == 0") {
+		t.Fatalf("second posted comment missing expected walkthrough:\n%s", posted[1].Body)
 	}
 
 	codexMu.Lock()
