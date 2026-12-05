@@ -1,0 +1,6 @@
+/thimble
+/result
+*.db
+*.db-shm
+*.db-wal
+.envrc.local

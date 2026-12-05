@@ -1,0 +1,14 @@
+[
+  {
+    "package": "tangled",
+    "prefix": "org.tangled",
+    "outdir": "internal/lex/tangled",
+    "import": "github.com/alyraffauf/thimble/internal/lex/tangled"
+  },
+  {
+    "package": "comatproto",
+    "prefix": "com.atproto",
+    "outdir": "",
+    "import": "github.com/bluesky-social/indigo/api/atproto"
+  }
+]
