@@ -1,0 +1,62 @@
+package atpauth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/bluesky-social/indigo/atproto/auth"
+	"github.com/bluesky-social/indigo/atproto/auth/oauth"
+	"github.com/bluesky-social/indigo/atproto/syntax"
+)
+
+// ErrOAuthScopeMismatch is returned when a stored OAuth session does not grant
+// all permissions required by DefaultScopes.
+var ErrOAuthScopeMismatch = errors.New("OAuth permissions changed")
+
+// DefaultScopes are requested for a thimble OAuth session, following tg's
+// least-privilege granular scope model:
+//   - atproto: core identity/session access
+//   - repo:org.tangled.graph.attestation: writing PDS write-attestations
+//   - rpc:com.atproto.repo.createRecord?aud=*: minting knot service-auth JWTs
+//     to post org.tangled.feed.comment records on pull requests
+var DefaultScopes = []string{
+	"atproto",
+	"repo:org.tangled.graph.attestation",
+	"rpc:com.atproto.repo.createRecord?aud=*",
+}
+
+func hasOAuthScopes(granted, required []string) bool {
+	scopes := make(map[string]bool, len(granted))
+	for _, scope := range granted {
+		scopes[normalizeOAuthScope(scope)] = true
+	}
+	for _, scope := range required {
+		if !scopes[normalizeOAuthScope(scope)] {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeOAuthScope(scope string) string {
+	// Servers may encode query parameters or use their named equivalents.
+	if permission, err := auth.ParsePermissionString(scope); err == nil {
+		return permission.ScopeString()
+	}
+	return scope
+}
+
+func validateOAuthScopes(ctx context.Context, account Account, granted []string, store oauth.ClientAuthStore) error {
+	if hasOAuthScopes(granted, DefaultScopes) {
+		return nil
+	}
+	identifier := account.Handle
+	if identifier == "" {
+		identifier = account.DID
+	}
+	if err := store.DeleteSession(ctx, syntax.DID(account.DID), ""); err != nil {
+		return fmt.Errorf("%w for %s; could not clear saved credentials: %w", ErrOAuthScopeMismatch, identifier, err)
+	}
+	return fmt.Errorf("%w; signed out %s; run \"thimble auth login %s\" again", ErrOAuthScopeMismatch, identifier, identifier)
+}
