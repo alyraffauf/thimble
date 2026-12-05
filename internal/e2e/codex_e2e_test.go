@@ -271,7 +271,7 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 		},
 		"body": map[string]any{
 			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " how should I fix Ratio?",
+			"text":  "@" + botHandle + " walkthrough",
 		},
 		"createdAt": "2026-12-05T14:05:00Z",
 	}))
@@ -310,7 +310,7 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	if gotResumedInput < 6 {
 		t.Fatalf("resumed codex turn had only %d input items, expected full prior conversation history", gotResumedInput)
 	}
-	for _, want := range []string{"Review posted.", "how should I fix Ratio?"} {
+	for _, want := range []string{"Review posted.", "Command: `@thimble walkthrough`"} {
 		if !strings.Contains(gotResumedRaw, want) {
 			t.Fatalf("resumed codex input missing %q:\n%s", want, gotResumedRaw)
 		}

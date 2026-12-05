@@ -27,18 +27,23 @@ type TangledService interface {
 
 // ReviewRequest configures a single PR review turn.
 type ReviewRequest struct {
-	WorkspaceDir    string
-	TicketURI       string
-	TicketCID       string
-	BaseOID         string
-	HeadOID         string
-	PinnedDiff      string
-	ResumeSessionID string
-	ReviewMeta      reviewformat.Meta
-	AllowedRepoDID  string
-	AllowedRepos    []string
-	AllowedRkey     string
-	BuildPrompt     func(resumed bool) string
+	WorkspaceDir      string
+	TicketURI         string
+	TicketCID         string
+	BaseOID           string
+	HeadOID           string
+	HasPinnedDiff     bool
+	PinnedDiff        string
+	ResumeSessionID   string
+	ReadOnlySession   bool
+	ReplyToURI        string
+	ReplyToCID        string
+	UpdateSummaryRkey string
+	ReviewMeta        reviewformat.Meta
+	AllowedRepoDID    string
+	AllowedRepos      []string
+	AllowedRkey       string
+	BuildPrompt       func(resumed bool) string
 }
 
 // SessionMetadata captures harness and model provenance for a review session.
@@ -48,14 +53,16 @@ type SessionMetadata struct {
 	ModelID      string
 }
 
-// CommentReceipt records a PR comment posted during a review session.
+// CommentReceipt records a PR comment posted or updated during a review session.
 type CommentReceipt struct {
-	URI       string `json:"uri"`
-	CID       string `json:"cid"`
-	Repo      string `json:"repo"`
-	Rkey      string `json:"rkey"`
-	ModelID   string `json:"model_id,omitempty"`
-	AgentName string `json:"agent_name,omitempty"`
+	URI         string `json:"uri"`
+	CID         string `json:"cid"`
+	CommentRkey string `json:"comment_rkey,omitempty"`
+	Updated     bool   `json:"updated,omitempty"`
+	Repo        string `json:"repo"`
+	Rkey        string `json:"rkey"`
+	ModelID     string `json:"model_id,omitempty"`
+	AgentName   string `json:"agent_name,omitempty"`
 }
 
 // ReviewResult contains the outcome of a completed review turn.
@@ -71,15 +78,19 @@ type ReviewResult struct {
 // SessionContext carries review formatting provenance and target PR scoping
 // rules enforced by the in-process comment_on_pull_request and diff_pull_request tools.
 type SessionContext struct {
-	Meta           reviewformat.Meta
-	AllowedRepoDID string
-	AllowedRepos   []string
-	AllowedRkey    string
-	TicketURI      string
-	TicketCID      string
-	BaseOID        string
-	HeadOID        string
-	PinnedDiff     string
+	Meta              reviewformat.Meta
+	AllowedRepoDID    string
+	AllowedRepos      []string
+	AllowedRkey       string
+	TicketURI         string
+	TicketCID         string
+	BaseOID           string
+	HeadOID           string
+	HasPinnedDiff     bool
+	PinnedDiff        string
+	ReplyToURI        string
+	ReplyToCID        string
+	UpdateSummaryRkey string
 }
 
 // AllowsTarget verifies that a comment_on_pull_request call targets the PR

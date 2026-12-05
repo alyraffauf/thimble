@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/scope"
+	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
@@ -25,18 +27,21 @@ const (
 	streamKeySeqPrefix = "jetstream-v2-seq:"
 )
 
-// TangledAPI captures the read-only Tangled and ATProto identity operations
-// needed by the daemon.
+// TangledAPI captures the Tangled and ATProto operations needed by the daemon.
 type TangledAPI interface {
 	ResolveAccount(ctx context.Context, raw string) (did string, handle string, err error)
 	GetRepoByName(ctx context.Context, ownerDID, name string) (tangledclient.RepoMeta, error)
 	GetRepoManifest(ctx context.Context, repoDID string) (tangledclient.RepoMeta, error)
 	GetTicketView(ctx context.Context, ticketURI string) (*tangled.TrackDefs_TicketViewDetailed, error)
+	ViewIssue(ctx context.Context, repoRef, rkey string) (*tangledclient.TicketDetailView, error)
 	GetPatch(ctx context.Context, patchURI string) (*tangled.ReviewPatch, error)
 	ListPatches(ctx context.Context, ticketURI string, limit int64) ([]tangledclient.PatchInfo, error)
 	ListComments(ctx context.Context, ticketURI string, limit int64) ([]tangledclient.CommentInfo, error)
 	GetRecordEditor(ctx context.Context, recordURI string, oldest bool) (string, error)
 	ListCollaborators(ctx context.Context, repoDID string) (map[string]struct{}, error)
+	ListPipelines(ctx context.Context, repoRef string) (*tangledclient.PipelineListView, error)
+	CollectPipelineLogs(ctx context.Context, repoRef, pipelineID string, opts spindle.LogCollectionOptions) (*spindle.LogCollectionResult, error)
+	CommentOnPullRequest(ctx context.Context, repoRef, rkey, body string, opts tangledclient.CommentOptions) (*tangledclient.CreatedRecordResult, error)
 }
 
 // WorkspacePreparer checks out a PR's commits into a local directory.
@@ -51,14 +56,29 @@ type ReviewRunner interface {
 
 // ReviewJob describes a single deduplicated PR review work item.
 type ReviewJob struct {
-	EventKey       string
-	Trigger        scope.TriggerKind
-	TicketURI      string
-	RepoDID        string
-	TicketRkey     string
-	Patch          *tangled.ReviewPatch
-	TriggerComment string
-	TriggerActor   string
+	EventKey          string
+	Trigger           scope.TriggerKind
+	TicketURI         string
+	RepoDID           string
+	TicketRkey        string
+	PatchURI          string
+	Patch             *tangled.ReviewPatch
+	TriggerCommentURI string
+	TriggerCommentCID string
+	TriggerActor      string
+	MentionCommand    scope.MentionCommand
+	Manual            bool
+}
+
+type queuedJob struct {
+	ctx        context.Context
+	job        ReviewJob
+	batchEntry *cursorBatch
+}
+
+type prQueue struct {
+	items   []queuedJob
+	running bool
 }
 
 type cursorBatch struct {
@@ -94,9 +114,9 @@ type Daemon struct {
 	matcher *scope.Matcher
 	sem     chan struct{}
 
-	prLockMu sync.Mutex
-	prLocks  map[string]*sync.Mutex
-	wg       sync.WaitGroup
+	prQueueMu sync.Mutex
+	prQueues  map[string]*prQueue
+	wg        sync.WaitGroup
 
 	cursorMu        sync.Mutex
 	cursorStreamKey string
@@ -152,7 +172,7 @@ func New(ctx context.Context, deps Dependencies) (*Daemon, error) {
 		logger:    logger,
 		matcher:   scope.NewMatcher(resolved),
 		sem:       make(chan struct{}, conc),
-		prLocks:   make(map[string]*sync.Mutex),
+		prQueues:  make(map[string]*prQueue),
 	}, nil
 }
 
@@ -369,13 +389,23 @@ func (d *Daemon) ReviewOnce(ctx context.Context, repoRef, ticketRkey string) err
 	runCtx, cancel := context.WithTimeout(ctx, d.cfg.Daemon.ReviewTimeout)
 	defer cancel()
 
-	return d.executeJob(runCtx, ReviewJob{
+	sess, err := d.executeJob(runCtx, ReviewJob{
 		EventKey:   "manual:" + ticketURI,
 		Trigger:    scope.TriggerNewPR,
 		TicketURI:  ticketURI,
 		RepoDID:    repoDID,
 		TicketRkey: ticketRkey,
+		Manual:     true,
 	})
+	if err != nil {
+		return err
+	}
+	if sess != nil {
+		if err := d.store.UpsertPRSession(context.Background(), *sess); err != nil {
+			return fmt.Errorf("persist review session: %w", err)
+		}
+	}
+	return nil
 }
 
 func (d *Daemon) resolveRepoRef(ctx context.Context, repoRef string) (string, error) {
@@ -403,13 +433,12 @@ func (d *Daemon) resolveRepoRef(ctx context.Context, repoRef string) (string, er
 	return "", fmt.Errorf("repo %q must be owner/repo or a repo DID", repoRef)
 }
 
-func (d *Daemon) lockForPR(ticketURI string) *sync.Mutex {
-	d.prLockMu.Lock()
-	defer d.prLockMu.Unlock()
-	lk, ok := d.prLocks[ticketURI]
-	if !ok {
-		lk = &sync.Mutex{}
-		d.prLocks[ticketURI] = lk
+func (d *Daemon) prLockDir() string {
+	if dir := strings.TrimSpace(d.cfg.Daemon.DataDir); dir != "" {
+		return dir
 	}
-	return lk
+	if db := strings.TrimSpace(d.cfg.Daemon.StateDB); db != "" && db != ":memory:" {
+		return filepath.Dir(db)
+	}
+	return strings.TrimSpace(d.cfg.Daemon.WorkspacesDir)
 }

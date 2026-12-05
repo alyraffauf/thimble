@@ -372,3 +372,69 @@ func TestKeyringStoreAccountStateMachineProperty(t *testing.T) {
 		}
 	})
 }
+
+func TestOAuthPreUpgradeScopesPreserveSession(t *testing.T) {
+	ctx := context.Background()
+	const did = "did:plc:upgrade1111111111111111"
+
+	backend := newMemSecretBackend()
+	store := atpauth.NewKeyringStore(backend)
+
+	dpopKey, err := atcrypto.GeneratePrivateKeyP256()
+	if err != nil {
+		t.Fatalf("GeneratePrivateKeyP256: %v", err)
+	}
+
+	// Save a pre-upgrade OAuth session with baseline RequiredScopes (no ScopePutRecord).
+	if err := store.SaveSession(ctx, oauth.ClientSessionData{
+		AccountDID:              syntax.DID(did),
+		SessionID:               "pre-upgrade-sess",
+		HostURL:                 "https://pds.example.com",
+		AuthServerURL:           "https://pds.example.com",
+		AuthServerTokenEndpoint: "https://pds.example.com/oauth/token",
+		Scopes:                  append([]string(nil), atpauth.RequiredScopes...),
+		AccessToken:             "acc-pre-upgrade",
+		RefreshToken:            "ref-pre-upgrade",
+		DPoPPrivateKeyMultibase: dpopKey.Multibase(),
+	}); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+	callbackURL := "http://127.0.0.1:43211/callback"
+	oauthCfg := oauth.NewLocalhostConfig(callbackURL, atpauth.RequiredScopes)
+	if err := store.SetAccountOAuthClient(did, callbackURL, oauthCfg.ClientID); err != nil {
+		t.Fatalf("SetAccountOAuthClient: %v", err)
+	}
+
+	mgr, err := atpauth.NewSessionManager(atpauth.Options{
+		DID:           did,
+		SecretBackend: backend,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+
+	// Resuming the pre-upgrade session must succeed without deleting credentials.
+	if gotDID, err := mgr.CurrentDID(ctx); err != nil || gotDID.String() != did {
+		t.Fatalf("CurrentDID(pre-upgrade) = (%q, %v), want (%q, nil)", gotDID, err, did)
+	}
+
+	// Optional ScopePutRecord is absent, but session stays intact on disk.
+	hasPut, isOAuth, err := mgr.OAuthSessionHasScope(ctx, atpauth.ScopePutRecord)
+	if err != nil {
+		t.Fatalf("OAuthSessionHasScope(ScopePutRecord): %v", err)
+	}
+	if !isOAuth || hasPut {
+		t.Fatalf("OAuthSessionHasScope(ScopePutRecord) = (%v, %v), want (false, true)", hasPut, isOAuth)
+	}
+	hasCreate, isOAuth, err := mgr.OAuthSessionHasScope(ctx, "rpc:com.atproto.repo.createRecord?aud=*")
+	if err != nil {
+		t.Fatalf("OAuthSessionHasScope(createRecord): %v", err)
+	}
+	if !isOAuth || !hasCreate {
+		t.Fatalf("OAuthSessionHasScope(createRecord) = (%v, %v), want (true, true)", hasCreate, isOAuth)
+	}
+	// Stored session must NOT have been deleted.
+	if _, err := store.GetSession(ctx, syntax.DID(did), ""); err != nil {
+		t.Fatalf("pre-upgrade OAuth session was unexpectedly deleted: %v", err)
+	}
+}

@@ -38,7 +38,8 @@ type Cursor struct {
 }
 
 // PRSession stores the last review session associated with a pull request so
-// subsequent @mentions or patch rounds can resume it.
+// subsequent @mentions or patch rounds can resume it, update the summary
+// comment in place, or respect per-PR pause state.
 type PRSession struct {
 	TicketURI           string
 	RepoDID             string
@@ -47,6 +48,9 @@ type PRSession struct {
 	WorkspacePath       string
 	RunnerKey           string
 	LastReviewedHeadOID string
+	SummaryCommentRkey  string
+	SummaryCommentURI   string
+	Paused              bool
 	UpdatedAt           time.Time
 }
 
@@ -270,14 +274,15 @@ func (s *Store) RequeuePendingEvents(ctx context.Context) (int64, error) {
 	return rows, nil
 }
 
-// GetPRSession returns the stored ACP session for ticketURI, or ErrNotFound.
+// GetPRSession returns the stored review session for ticketURI, or ErrNotFound.
 func (s *Store) GetPRSession(ctx context.Context, ticketURI string) (PRSession, error) {
 	var (
 		sess      PRSession
+		pausedInt int
 		updatedAt string
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT ticket_uri, repo_did, ticket_rkey, acp_session_id, workspace_path, harness_command, last_patch_cid, updated_at
+		SELECT ticket_uri, repo_did, ticket_rkey, acp_session_id, workspace_path, harness_command, last_patch_cid, summary_comment_rkey, summary_comment_uri, paused, updated_at
 		FROM pr_sessions
 		WHERE ticket_uri = ?
 	`, ticketURI).Scan(
@@ -288,6 +293,9 @@ func (s *Store) GetPRSession(ctx context.Context, ticketURI string) (PRSession, 
 		&sess.WorkspacePath,
 		&sess.RunnerKey,
 		&sess.LastReviewedHeadOID,
+		&sess.SummaryCommentRkey,
+		&sess.SummaryCommentURI,
+		&pausedInt,
 		&updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -296,24 +304,89 @@ func (s *Store) GetPRSession(ctx context.Context, ticketURI string) (PRSession, 
 	if err != nil {
 		return PRSession{}, fmt.Errorf("get pr session %q: %w", ticketURI, err)
 	}
+	sess.Paused = pausedInt != 0
 	sess.UpdatedAt = parseTimestamp(updatedAt)
 	return sess, nil
 }
 
 // UpsertPRSession creates or updates the review session metadata for a PR.
+// SummaryCommentRkey and SummaryCommentURI are updated together only when
+// SummaryCommentRkey is non-empty; paused is never modified here so
+// SetPRPaused remains its sole writer.
 func (s *Store) UpsertPRSession(ctx context.Context, sess PRSession) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO pr_sessions (ticket_uri, repo_did, ticket_rkey, acp_session_id, workspace_path, harness_command, last_patch_cid, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	return s.upsertPRSessionExec(ctx, s.db, sess)
+}
+
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (s *Store) upsertPRSessionExec(ctx context.Context, execer sqlExecer, sess PRSession) error {
+	summaryRkey := strings.TrimSpace(sess.SummaryCommentRkey)
+	summaryURI := strings.TrimSpace(sess.SummaryCommentURI)
+	if summaryRkey == "" {
+		summaryURI = ""
+	}
+	_, err := execer.ExecContext(ctx, `
+		INSERT INTO pr_sessions (ticket_uri, repo_did, ticket_rkey, acp_session_id, workspace_path, harness_command, last_patch_cid, summary_comment_rkey, summary_comment_uri, paused, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
 		ON CONFLICT(ticket_uri) DO UPDATE SET
 			acp_session_id = excluded.acp_session_id,
 			workspace_path = excluded.workspace_path,
 			harness_command = excluded.harness_command,
 			last_patch_cid = excluded.last_patch_cid,
+			summary_comment_rkey = CASE WHEN excluded.summary_comment_rkey != '' THEN excluded.summary_comment_rkey ELSE pr_sessions.summary_comment_rkey END,
+			summary_comment_uri = CASE WHEN excluded.summary_comment_rkey != '' THEN excluded.summary_comment_uri ELSE pr_sessions.summary_comment_uri END,
 			updated_at = excluded.updated_at
-	`, sess.TicketURI, sess.RepoDID, sess.TicketRkey, sess.SessionID, sess.WorkspacePath, sess.RunnerKey, sess.LastReviewedHeadOID, s.timestamp())
+	`, sess.TicketURI, sess.RepoDID, sess.TicketRkey, sess.SessionID, sess.WorkspacePath, sess.RunnerKey, sess.LastReviewedHeadOID, summaryRkey, summaryURI, s.timestamp())
 	if err != nil {
 		return fmt.Errorf("upsert pr session %q: %w", sess.TicketURI, err)
+	}
+	return nil
+}
+
+// CompleteEventWithSession atomically persists an optional PR session update
+// and marks eventKey as completed in a single SQLite transaction.
+func (s *Store) CompleteEventWithSession(ctx context.Context, eventKey string, sess *PRSession) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin complete event transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if sess != nil {
+		if err := s.upsertPRSessionExec(ctx, tx, *sess); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE processed_events SET status = ?, error = '', updated_at = ?
+		WHERE event_key = ?
+	`, EventStatusCompleted, s.timestamp(), eventKey); err != nil {
+		return fmt.Errorf("complete event %q: %w", eventKey, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit complete event %q: %w", eventKey, err)
+	}
+	return nil
+}
+
+// SetPRPaused sets or clears the automatic-review pause flag for ticketURI
+// without disturbing existing session or summary comment fields.
+func (s *Store) SetPRPaused(ctx context.Context, ticketURI, repoDID, ticketRkey string, paused bool) error {
+	pausedInt := 0
+	if paused {
+		pausedInt = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO pr_sessions (ticket_uri, repo_did, ticket_rkey, acp_session_id, workspace_path, harness_command, last_patch_cid, summary_comment_rkey, summary_comment_uri, paused, updated_at)
+		VALUES (?, ?, ?, '', '', '', '', '', '', ?, ?)
+		ON CONFLICT(ticket_uri) DO UPDATE SET
+			paused = excluded.paused,
+			updated_at = excluded.updated_at
+	`, ticketURI, repoDID, ticketRkey, pausedInt, s.timestamp())
+	if err != nil {
+		return fmt.Errorf("set pr paused %q: %w", ticketURI, err)
 	}
 	return nil
 }

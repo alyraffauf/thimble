@@ -84,6 +84,26 @@ func (c *Client) QueryPipelines(ctx context.Context, repoDID, cursor string) (*Q
 	return &out, nil
 }
 
+// QueryPipelinesForCommit returns a bounded page of pipelines filtered to commit
+// on repoDID using Spindle's commits query parameter.
+func (c *Client) QueryPipelinesForCommit(ctx context.Context, repoDID, commit string, limit int) (*QueryPipelinesOutput, error) {
+	if limit <= 0 || limit > 250 {
+		limit = 20
+	}
+	params := map[string]any{
+		"repo":  repoDID,
+		"limit": limit,
+	}
+	if sha := strings.TrimSpace(commit); sha != "" {
+		params["commits"] = []string{sha}
+	}
+	var out QueryPipelinesOutput
+	if err := c.api.Get(ctx, nsidQueryPipelines, params, &out); err != nil {
+		return nil, fmt.Errorf("query pipelines for %q commit %q: %w", repoDID, commit, err)
+	}
+	return &out, nil
+}
+
 // QueryLatestPipeline returns the most recent pipeline for repoDID.
 func (c *Client) QueryLatestPipeline(ctx context.Context, repoDID string) (*QueryPipelinesOutput, error) {
 	var out QueryPipelinesOutput

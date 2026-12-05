@@ -201,7 +201,7 @@ func (tb *tangledToolbox) diffPullRequest(ctx context.Context, raw json.RawMessa
 	}
 	// Pin the diff for the active PR review target so mid-review pushes cannot
 	// mix findings from a newer patch round with the reviewed head's metadata.
-	if tb.sessionCtx.PinnedDiff != "" && tb.sessionCtx.AllowsTarget(in.Repo, in.Rkey) == nil {
+	if (tb.sessionCtx.HasPinnedDiff || tb.sessionCtx.PinnedDiff != "") && tb.sessionCtx.AllowsTarget(in.Repo, in.Rkey) == nil {
 		return marshalToolResult(trimPullDiffForTool(&tangledclient.PullDiffView{
 			URI:   tb.sessionCtx.TicketURI,
 			CID:   tb.sessionCtx.TicketCID,
@@ -384,25 +384,71 @@ func (tb *tangledToolbox) commentOnPullRequest(ctx context.Context, raw json.Raw
 		return "", err
 	}
 
+	// One final review/command submission per run: if the model already posted
+	// a comment during this turn, return its existing receipt instead of
+	// creating a duplicate comment or corrupting the summary pointer.
+	if len(tb.receipts) > 0 {
+		existing := tb.receipts[0]
+		return marshalToolResult(&tangledclient.CreatedRecordResult{
+			URI:      existing.URI,
+			CID:      existing.CID,
+			Rkey:     existing.CommentRkey,
+			Updated:  existing.Updated,
+			Warnings: []string{"comment already posted for this review run; returning existing receipt"},
+		}, nil)
+	}
+
 	meta := tb.sessionCtx.Meta
 
 	formatted := reviewformat.Format(in.Body, meta)
-	created, err := tb.svc.CommentOnPullRequest(ctx, in.Repo, in.Rkey, formatted, tangledclient.CommentOptions{
+	replyURI := strings.TrimSpace(tb.sessionCtx.ReplyToURI)
+	replyCID := strings.TrimSpace(tb.sessionCtx.ReplyToCID)
+	updateRkey := strings.TrimSpace(tb.sessionCtx.UpdateSummaryRkey)
+	if (replyURI != "" || replyCID != "") && (replyURI == "" || replyCID == "") {
+		return "", errors.New("session context has incomplete replyTo reference")
+	}
+	if replyURI != "" && updateRkey != "" {
+		return "", errors.New("session context cannot specify both ReplyToURI and UpdateSummaryRkey")
+	}
+
+	opts := tangledclient.CommentOptions{
 		ExpectedRepoDID: tb.sessionCtx.AllowedRepoDID,
 		TicketURI:       tb.sessionCtx.TicketURI,
 		TicketCID:       tb.sessionCtx.TicketCID,
-	})
+		ReplyToURI:      replyURI,
+		ReplyToCID:      replyCID,
+		UpdateRkey:      updateRkey,
+	}
+
+	created, err := tb.svc.CommentOnPullRequest(ctx, in.Repo, in.Rkey, formatted, opts)
+	if err != nil && opts.UpdateRkey != "" && errors.Is(err, tangledclient.ErrSummaryUpdateUnavailable) {
+		// Only fall back to creating a new comment on a definite non-committed
+		// rejection (missing putRecord OAuth scope, deleted summary record, or
+		// 4xx knot rejection), never on an ambiguous network/timeout error.
+		fallbackOpts := opts
+		fallbackOpts.UpdateRkey = ""
+		var fallbackErr error
+		created, fallbackErr = tb.svc.CommentOnPullRequest(ctx, in.Repo, in.Rkey, formatted, fallbackOpts)
+		if fallbackErr == nil {
+			created.Warnings = append(created.Warnings, fmt.Sprintf("in-place summary update unavailable (%v); posted new comment instead", err))
+			err = nil
+		} else {
+			err = fallbackErr
+		}
+	}
 	if err != nil {
 		return "", err
 	}
 
 	tb.receipts = append(tb.receipts, CommentReceipt{
-		URI:       created.URI,
-		CID:       created.CID,
-		Repo:      in.Repo,
-		Rkey:      in.Rkey,
-		ModelID:   meta.ModelID,
-		AgentName: meta.AgentName,
+		URI:         created.URI,
+		CID:         created.CID,
+		CommentRkey: created.Rkey,
+		Updated:     created.Updated,
+		Repo:        in.Repo,
+		Rkey:        in.Rkey,
+		ModelID:     meta.ModelID,
+		AgentName:   meta.AgentName,
 	})
 
 	return marshalToolResult(created, nil)

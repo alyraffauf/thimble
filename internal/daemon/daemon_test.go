@@ -15,6 +15,7 @@ import (
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/reviewformat"
 	"github.com/alyraffauf/thimble/internal/scope"
+	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
@@ -31,14 +32,27 @@ const (
 	testHead2OID  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 )
 
+type postedDirectComment struct {
+	repo string
+	rkey string
+	body string
+	opts tangledclient.CommentOptions
+}
+
 type fakeTangledAPI struct {
-	accounts      map[string][2]string
-	tickets       map[string]*tangled.TrackDefs_TicketViewDetailed
-	patches       map[string][]tangledclient.PatchInfo
-	comments      map[string][]tangledclient.CommentInfo
-	editors       map[string]string
-	collaborators map[string]map[string]struct{}
-	repos         map[string]tangledclient.RepoMeta
+	mu              sync.Mutex
+	accounts        map[string][2]string
+	tickets         map[string]*tangled.TrackDefs_TicketViewDetailed
+	issues          map[string]*tangledclient.TicketDetailView
+	patches         map[string][]tangledclient.PatchInfo
+	comments        map[string][]tangledclient.CommentInfo
+	editors         map[string]string
+	collaborators   map[string]map[string]struct{}
+	repos           map[string]tangledclient.RepoMeta
+	pipelines       map[string]*tangledclient.PipelineListView
+	pipelineLogs    map[string]*spindle.LogCollectionResult
+	pipelineLogOpts []spindle.LogCollectionOptions
+	postedComments  []postedDirectComment
 }
 
 func (f *fakeTangledAPI) ResolveAccount(_ context.Context, raw string) (string, string, error) {
@@ -68,6 +82,12 @@ func (f *fakeTangledAPI) GetTicketView(_ context.Context, ticketURI string) (*ta
 	}
 	return nil, fmt.Errorf("ticket %q not found", ticketURI)
 }
+func (f *fakeTangledAPI) ViewIssue(_ context.Context, repoRef, rkey string) (*tangledclient.TicketDetailView, error) {
+	if v, ok := f.issues[repoRef+"#"+rkey]; ok {
+		return v, nil
+	}
+	return nil, fmt.Errorf("issue %s#%s not found", repoRef, rkey)
+}
 func (f *fakeTangledAPI) GetPatch(_ context.Context, patchURI string) (*tangled.ReviewPatch, error) {
 	for _, list := range f.patches {
 		for _, p := range list {
@@ -93,18 +113,55 @@ func (f *fakeTangledAPI) GetRecordEditor(_ context.Context, recordURI string, _ 
 func (f *fakeTangledAPI) ListCollaborators(_ context.Context, repoDID string) (map[string]struct{}, error) {
 	return f.collaborators[repoDID], nil
 }
+func (f *fakeTangledAPI) ListPipelines(_ context.Context, repoRef string) (*tangledclient.PipelineListView, error) {
+	if v, ok := f.pipelines[repoRef]; ok {
+		return v, nil
+	}
+	return nil, fmt.Errorf("no pipelines for %q", repoRef)
+}
+func (f *fakeTangledAPI) CollectPipelineLogs(_ context.Context, _ string, pipelineID string, opts spindle.LogCollectionOptions) (*spindle.LogCollectionResult, error) {
+	f.mu.Lock()
+	f.pipelineLogOpts = append(f.pipelineLogOpts, opts)
+	f.mu.Unlock()
+	if v, ok := f.pipelineLogs[pipelineID]; ok {
+		return v, nil
+	}
+	return nil, fmt.Errorf("no logs for %q", pipelineID)
+}
+func (f *fakeTangledAPI) CommentOnPullRequest(_ context.Context, repoRef, rkey, body string, opts tangledclient.CommentOptions) (*tangledclient.CreatedRecordResult, error) {
+	f.mu.Lock()
+	f.postedComments = append(f.postedComments, postedDirectComment{repo: repoRef, rkey: rkey, body: body, opts: opts})
+	n := len(f.postedComments)
+	f.mu.Unlock()
+	rk := fmt.Sprintf("3lf4ctrl%d", n)
+	return &tangledclient.CreatedRecordResult{
+		URI:  fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionComment, rk),
+		CID:  fmt.Sprintf("bafyctrl%d", n),
+		Rkey: rk,
+	}, nil
+}
 
 type fakeWorkspace struct{ dir string }
 
 func (w *fakeWorkspace) Prepare(_ context.Context, req workspace.Request) (workspace.Prepared, error) {
-	return workspace.Prepared{Dir: w.dir, BaseOID: req.BaseOID, HeadOID: req.HeadOID, DiffStat: "main.go | 2 +-"}, nil
+	return workspace.Prepared{
+		Dir:          w.dir,
+		BaseOID:      req.BaseOID,
+		HeadOID:      req.HeadOID,
+		DiffStat:     "main.go | 2 +-",
+		ChangedFiles: []string{"main.go", "other.go"},
+		AddedLines:   25,
+	}, nil
 }
 
 type recordedReview struct {
-	resumeID    string
-	prompt      string
-	reviewMeta  reviewformat.Meta
-	allowedRkey string
+	resumeID          string
+	prompt            string
+	reviewMeta        reviewformat.Meta
+	allowedRkey       string
+	replyToURI        string
+	replyToCID        string
+	updateSummaryRkey string
 }
 
 type fakeRunner struct {
@@ -122,20 +179,25 @@ func (r *fakeRunner) RunReview(_ context.Context, req agent.ReviewRequest) (agen
 
 	r.mu.Lock()
 	r.reviews = append(r.reviews, recordedReview{
-		resumeID:    req.ResumeSessionID,
-		prompt:      p,
-		reviewMeta:  req.ReviewMeta,
-		allowedRkey: req.AllowedRkey,
+		resumeID:          req.ResumeSessionID,
+		prompt:            p,
+		reviewMeta:        req.ReviewMeta,
+		allowedRkey:       req.AllowedRkey,
+		replyToURI:        req.ReplyToURI,
+		replyToCID:        req.ReplyToCID,
+		updateSummaryRkey: req.UpdateSummaryRkey,
 	})
 	n := len(r.reviews)
 	r.mu.Unlock()
 
+	commentRkey := fmt.Sprintf("3lf4comm%d", n)
 	return agent.ReviewResult{
 		SessionID: sid,
 		Resumed:   resumed,
 		PostedComments: []agent.CommentReceipt{{
-			URI: fmt.Sprintf("at://%s/org.tangled.feed.comment/%d", testRepoDID, n),
-			CID: fmt.Sprintf("bafycomment%d", n),
+			URI:         fmt.Sprintf("at://%s/org.tangled.feed.comment/%s", testRepoDID, commentRkey),
+			CID:         fmt.Sprintf("bafycomment%d", n),
+			CommentRkey: commentRkey,
 		}},
 	}, nil
 }
@@ -239,8 +301,9 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	d.HandleEvent(ctx, ticketEv)
 	d.Wait()
 
-	// Follow-up @mention comment resumes the saved review session.
-	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, commentRkey, "bafycomm1", map[string]any{
+	// Freeform @mention without an explicit command must be ignored outside the LLM layer.
+	api.editors[fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionComment, "3lf4freeform1")] = testOwnerDID
+	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4freeform1", "bafycomm0", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
 			"$type": "com.atproto.repo.strongRef",
@@ -250,6 +313,25 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 		"body": map[string]any{
 			"$type": "org.tangled.markup.markdown",
 			"text":  "@thimble.example.com please double-check the lock ordering",
+		},
+		"createdAt": "2026-12-04T20:04:00Z",
+	}))
+	d.Wait()
+	if len(runner.reviews) != 1 {
+		t.Fatalf("freeform @mention triggered review: ran %d reviews, want 1", len(runner.reviews))
+	}
+
+	// Explicit `@thimble.example.com walkthrough` command resumes the saved review session.
+	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, commentRkey, "bafycomm1", map[string]any{
+		"$type": lex.CollectionComment,
+		"subject": map[string]any{
+			"$type": "com.atproto.repo.strongRef",
+			"uri":   ticketURI,
+			"cid":   "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+		},
+		"body": map[string]any{
+			"$type": "org.tangled.markup.markdown",
+			"text":  "@thimble.example.com walkthrough",
 		},
 		"createdAt": "2026-12-04T20:05:00Z",
 	}))
@@ -264,7 +346,7 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	if runner.reviews[1].resumeID != "session-1" ||
 		runner.reviews[1].reviewMeta.Trigger != scope.TriggerMention ||
 		runner.reviews[1].reviewMeta.TriggerActor != "alice.example.com" ||
-		!strings.Contains(runner.reviews[1].prompt, "double-check the lock ordering") {
+		!strings.Contains(runner.reviews[1].prompt, "Command: `@thimble walkthrough`") {
 		t.Fatalf("unexpected second review: %+v", runner.reviews[1])
 	}
 }

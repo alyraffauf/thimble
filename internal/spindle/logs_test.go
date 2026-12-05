@@ -169,4 +169,31 @@ func TestCollectLogsBoundsAndTerminationReasons(t *testing.T) {
 			t.Fatalf("cancel result = (%+v, %v), want (nil, context.Canceled)", resCancel, err)
 		}
 	})
+
+	t.Run("rolling tail keeps failure lines after earlier startup output exceeds cap", func(t *testing.T) {
+		_, cli := startLogServer(t, func(ctx context.Context, conn *websocket.Conn) {
+			for i := 0; i < 6; i++ {
+				_ = conn.Write(ctx, websocket.MessageBinary, dataFrame(t, "unit.yml", "startup"))
+			}
+			_ = conn.Write(ctx, websocket.MessageBinary, dataFrame(t, "unit.yml", "FAIL: TestBoom"))
+			_ = conn.Write(ctx, websocket.MessageBinary, dataFrame(t, "unit.yml", "exit status 1"))
+			_ = conn.Close(websocket.StatusNormalClosure, "done")
+		})
+		res, err := cli.CollectLogs(context.Background(), repoDID, pipelineID, spindle.LogCollectionOptions{
+			Workflows: []string{"unit.yml"},
+			MaxEvents: 2,
+			MaxBytes:  64 * 1024,
+			Tail:      true,
+			Timeout:   2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("CollectLogs(Tail=true) error = %v", err)
+		}
+		if !res.Truncated || res.StopReason != "eof" || len(res.Events) != 2 {
+			t.Fatalf("unexpected tail result: %+v", res)
+		}
+		if res.Events[0].Data.Content != "FAIL: TestBoom" || res.Events[1].Data.Content != "exit status 1" {
+			t.Fatalf("tail events = [%q, %q], want failure tail", res.Events[0].Data.Content, res.Events[1].Data.Content)
+		}
+	})
 }

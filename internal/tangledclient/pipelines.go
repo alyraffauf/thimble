@@ -44,6 +44,24 @@ func (c *Client) ListPipelines(ctx context.Context, repoRef string) (*PipelineLi
 	return &PipelineListView{Repo: repoDID, Pipelines: pipelines}, nil
 }
 
+// ListPipelinesForCommit queries a bounded set of CI pipelines matching commit
+// on repoRef's spindle without scanning the full pipeline history.
+func (c *Client) ListPipelinesForCommit(ctx context.Context, repoRef, commit string) (*PipelineListView, error) {
+	client, repoDID, err := c.spindleForRepo(ctx, repoRef)
+	if err != nil {
+		return nil, err
+	}
+	out, err := client.QueryPipelinesForCommit(ctx, repoDID, commit, 20)
+	if err != nil {
+		return nil, err
+	}
+	pipelines := out.Pipelines
+	if pipelines == nil {
+		pipelines = []spindle.Pipeline{}
+	}
+	return &PipelineListView{Repo: repoDID, Pipelines: pipelines}, nil
+}
+
 // ViewPipeline fetches one CI pipeline by ID and verifies it belongs to repoRef.
 func (c *Client) ViewPipeline(ctx context.Context, repoRef, pipelineID string) (*spindle.Pipeline, error) {
 	client, repoDID, err := c.spindleForRepo(ctx, repoRef)

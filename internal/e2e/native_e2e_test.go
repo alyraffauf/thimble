@@ -307,6 +307,20 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		t.Fatalf("after round-2 patch: posted = %d, want 2", len(posted))
 	}
 	c2 := posted[1]
+	// Round-2 patch updates the canonical summary comment in place via putRecord
+	// with swapRecord == c1.ReceiptCID, keeping the same URI and advancing the CID.
+	if !c2.Updated {
+		t.Fatalf("expected round-2 comment to update summary in place via putRecord")
+	}
+	if c2.ReceiptURI != c1.ReceiptURI {
+		t.Fatalf("round-2 comment URI = %q, want stable summary URI %q", c2.ReceiptURI, c1.ReceiptURI)
+	}
+	if c2.ReceiptCID == c1.ReceiptCID {
+		t.Fatalf("round-2 comment CID did not advance (%q)", c2.ReceiptCID)
+	}
+	if c2.SwapRecord != c1.ReceiptCID {
+		t.Fatalf("round-2 swapRecord = %q, want %q", c2.SwapRecord, c1.ReceiptCID)
+	}
 	// PR comments on Tangled must target the ticket strongRef to render in the PR thread.
 	if c2.SubjectURI != env.ticketURI() || c2.SubjectCID != cidTicket {
 		t.Fatalf("round-2 comment subject = (%q, %q), want (%q, %q)", c2.SubjectURI, c2.SubjectCID, env.ticketURI(), cidTicket)
@@ -334,7 +348,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	d2, st2, tclient2 := env.buildStack(ctx, dataDir, agentCfg, provider)
 	defer func() { _ = st2.Close() }()
 
-	// 4a. Non-collaborator @mention must be rejected before calling LLM.
+	// 4a. Non-collaborator @mention command must be rejected before calling LLM.
 	env.recordCommentEditor("3lf4strang001", strangerDID)
 	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4strang001", cidMention, map[string]any{
 		"$type": lex.CollectionComment,
@@ -345,7 +359,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		},
 		"body": map[string]any{
 			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " please review this too",
+			"text":  "@" + botHandle + " review",
 		},
 		"createdAt": "2026-12-05T09:15:00Z",
 	}))
@@ -354,7 +368,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		t.Fatalf("unauthorized @mention posted a comment: total=%d, want 2", got)
 	}
 
-	// 4b. Collaborator @mention resumes persisted SQLite conversation across the restart.
+	// 4b. Collaborator @mention walkthrough command resumes persisted SQLite conversation across the restart.
 	env.recordCommentEditor("3lf4collab001", collabDID)
 	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4collab001", cidMention, map[string]any{
 		"$type": lex.CollectionComment,
@@ -365,7 +379,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		},
 		"body": map[string]any{
 			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " should Divide also guard against zero?",
+			"text":  "@" + botHandle + " walkthrough",
 		},
 		"createdAt": "2026-12-05T09:20:00Z",
 	}))
@@ -389,7 +403,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	if resumedHistory < 7 {
 		t.Fatalf("resumed conversation across restart only carried %d messages, want >= 7", resumedHistory)
 	}
-	for _, want := range []string{"Posted initial review.", "Re-review posted.", "should Divide also guard against zero?"} {
+	for _, want := range []string{"Posted initial review.", "Re-review posted.", "Command: `@thimble walkthrough`"} {
 		if !strings.Contains(resumedRaw, want) {
 			t.Fatalf("resumed conversation missing %q:\n%s", want, resumedRaw)
 		}
@@ -408,7 +422,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		},
 		"body": map[string]any{
 			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " any other division sites left?",
+			"text":  "@" + botHandle + " walkthrough",
 		},
 		"createdAt": "2026-12-05T09:25:00Z",
 	}))

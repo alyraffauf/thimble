@@ -43,11 +43,17 @@ type PipelineLogEvent struct {
 }
 
 // LogCollectionOptions bounds how many log events, bytes, and seconds CollectLogs gathers.
+// When Tail is true, CollectLogs retains a rolling tail of the most recent
+// events within MaxEvents and MaxBytes while capping total streamed volume with
+// MaxReadEvents and MaxReadBytes.
 type LogCollectionOptions struct {
-	Workflows []string
-	MaxEvents int
-	MaxBytes  int
-	Timeout   time.Duration
+	Workflows     []string
+	MaxEvents     int
+	MaxBytes      int
+	Tail          bool
+	MaxReadEvents int
+	MaxReadBytes  int
+	Timeout       time.Duration
 }
 
 // LogCollectionResult is returned by CollectLogs for MCP callers.
@@ -71,6 +77,14 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = 262144
+	}
+	maxReadEvents := opts.MaxReadEvents
+	if maxReadEvents <= 0 {
+		maxReadEvents = max(maxEvents*20, 5000)
+	}
+	maxReadBytes := opts.MaxReadBytes
+	if maxReadBytes <= 0 {
+		maxReadBytes = max(maxBytes*64, 2<<20)
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -99,6 +113,13 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 		StopReason: "eof",
 		PipelineID: pipelineID,
 	}
+
+	var (
+		retainedSizes []int
+		retainedBytes int
+		totalEvents   int
+		totalBytes    int
+	)
 
 	for {
 		_, data, err := conn.Read(streamCtx)
@@ -136,13 +157,45 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 		if err != nil {
 			return nil, fmt.Errorf("marshal pipeline log event: %w", err)
 		}
-		if result.BytesRead+len(encoded) > maxBytes {
+		evBytes := len(encoded)
+
+		if opts.Tail {
+			totalEvents++
+			totalBytes += evBytes
+			if evBytes <= maxBytes {
+				for len(result.Events) > 0 && (len(result.Events) >= maxEvents || retainedBytes+evBytes > maxBytes) {
+					result.Events = result.Events[1:]
+					retainedBytes -= retainedSizes[0]
+					retainedSizes = retainedSizes[1:]
+					result.Truncated = true
+				}
+				result.Events = append(result.Events, *event)
+				retainedSizes = append(retainedSizes, evBytes)
+				retainedBytes += evBytes
+			} else {
+				result.Truncated = true
+			}
+			result.BytesRead = retainedBytes
+			if totalBytes >= maxReadBytes {
+				result.Truncated = true
+				result.StopReason = "max_read_bytes"
+				break
+			}
+			if totalEvents >= maxReadEvents {
+				result.Truncated = true
+				result.StopReason = "max_read_events"
+				break
+			}
+			continue
+		}
+
+		if result.BytesRead+evBytes > maxBytes {
 			result.Truncated = true
 			result.StopReason = "max_bytes"
 			break
 		}
 		result.Events = append(result.Events, *event)
-		result.BytesRead += len(encoded)
+		result.BytesRead += evBytes
 		if len(result.Events) >= maxEvents {
 			result.Truncated = true
 			result.StopReason = "max_events"

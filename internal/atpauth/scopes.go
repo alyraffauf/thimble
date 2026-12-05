@@ -10,20 +10,35 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
+// ScopePutRecord is requested on new OAuth logins so thimble can update
+// existing summary comments in place via com.atproto.repo.putRecord.
+const ScopePutRecord = "rpc:com.atproto.repo.putRecord?aud=*"
+
 // ErrOAuthScopeMismatch is returned when a stored OAuth session does not grant
-// all permissions required by DefaultScopes.
+// all permissions required by RequiredScopes.
 var ErrOAuthScopeMismatch = errors.New("OAuth permissions changed")
 
-// DefaultScopes are requested for a thimble OAuth session, following tg's
+// RequiredScopes are the baseline scopes required to resume an existing OAuth
+// session without forcing re-login.
+var RequiredScopes = []string{
+	"atproto",
+	"repo:org.tangled.graph.attestation",
+	"rpc:com.atproto.repo.createRecord?aud=*",
+}
+
+// DefaultScopes are requested for a new thimble OAuth session, following tg's
 // least-privilege granular scope model:
 //   - atproto: core identity/session access
 //   - repo:org.tangled.graph.attestation: writing PDS write-attestations
 //   - rpc:com.atproto.repo.createRecord?aud=*: minting knot service-auth JWTs
 //     to post org.tangled.feed.comment records on pull requests
+//   - rpc:com.atproto.repo.putRecord?aud=*: minting knot service-auth JWTs
+//     to update existing summary review comments in place
 var DefaultScopes = []string{
 	"atproto",
 	"repo:org.tangled.graph.attestation",
 	"rpc:com.atproto.repo.createRecord?aud=*",
+	ScopePutRecord,
 }
 
 func hasOAuthScopes(granted, required []string) bool {
@@ -48,7 +63,7 @@ func normalizeOAuthScope(scope string) string {
 }
 
 func validateOAuthScopes(ctx context.Context, account Account, granted []string, store oauth.ClientAuthStore) error {
-	if hasOAuthScopes(granted, DefaultScopes) {
+	if hasOAuthScopes(granted, RequiredScopes) {
 		return nil
 	}
 	identifier := account.Handle

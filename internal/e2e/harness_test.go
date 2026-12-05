@@ -94,6 +94,14 @@ type postedKnotRecord struct {
 	Body       string
 	ReceiptURI string
 	ReceiptCID string
+	Updated    bool
+	SwapRecord string
+}
+
+type storedKnotRecord struct {
+	URI   string
+	CID   string
+	Value map[string]any
 }
 
 type patchEntry struct {
@@ -136,6 +144,7 @@ type tangledEnv struct {
 	mu            sync.Mutex
 	patches       []patchEntry
 	comments      []commentEntry
+	knotRecords   map[string]storedKnotRecord
 	recordEditors map[string]string
 	posted        []postedKnotRecord
 	attestations  []string
@@ -179,6 +188,7 @@ func newTangledEnv(t *testing.T) *tangledEnv {
 		forkDir:       forkDir,
 		baseOID:       baseOID,
 		head1OID:      head1OID,
+		knotRecords:   make(map[string]storedKnotRecord),
 		recordEditors: make(map[string]string),
 	}
 	env.patches = []patchEntry{{
@@ -197,10 +207,28 @@ func newTangledEnv(t *testing.T) *tangledEnv {
 }
 
 func (e *tangledEnv) startServers() {
-	// Origin Knot server.
+	// Origin Knot server enforcing Tangled Knot's getRecord and putRecord contract.
 	knotMux := http.NewServeMux()
 	knotMux.HandleFunc("/xrpc/org.tangled.knot.describeKnot", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": []string{"knot-social-writes"}})
+	})
+	knotMux.HandleFunc("/xrpc/com.atproto.repo.getRecord", func(w http.ResponseWriter, r *http.Request) {
+		repo := r.URL.Query().Get("repo")
+		collection := r.URL.Query().Get("collection")
+		rkey := r.URL.Query().Get("rkey")
+		uri := fmt.Sprintf("at://%s/%s/%s", repo, collection, rkey)
+		e.mu.Lock()
+		rec, ok := e.knotRecords[uri]
+		e.mu.Unlock()
+		if !ok {
+			http.Error(w, `{"error":"RecordNotFound","message":"record not found"}`, http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uri":   rec.URI,
+			"cid":   rec.CID,
+			"value": rec.Value,
+		})
 	})
 	knotMux.HandleFunc("/xrpc/com.atproto.repo.createRecord", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -234,6 +262,11 @@ func (e *tangledEnv) startServers() {
 			ReceiptURI: ruri,
 			ReceiptCID: rcid,
 		})
+		e.knotRecords[ruri] = storedKnotRecord{
+			URI:   ruri,
+			CID:   rcid,
+			Value: body.Record,
+		}
 		e.comments = append(e.comments, commentEntry{
 			URI:       ruri,
 			CID:       rcid,
@@ -241,6 +274,83 @@ func (e *tangledEnv) startServers() {
 			Body:      text,
 			CreatedAt: "2026-12-05T09:05:00Z",
 		})
+		e.mu.Unlock()
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uri":    ruri,
+			"cid":    rcid,
+			"change": fmt.Sprintf("rev-%d", seq),
+		})
+	})
+	knotMux.HandleFunc("/xrpc/com.atproto.repo.putRecord", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Repo       string         `json:"repo"`
+			Collection string         `json:"collection"`
+			Rkey       string         `json:"rkey"`
+			SwapRecord string         `json:"swapRecord"`
+			Record     map[string]any `json:"record"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ruri := fmt.Sprintf("at://%s/%s/%s", body.Repo, body.Collection, body.Rkey)
+
+		e.mu.Lock()
+		existing, ok := e.knotRecords[ruri]
+		if !ok {
+			e.mu.Unlock()
+			http.Error(w, `{"error":"RecordNotFound","message":"record not found"}`, http.StatusNotFound)
+			return
+		}
+		if body.SwapRecord == "" || body.SwapRecord != existing.CID {
+			e.mu.Unlock()
+			http.Error(w, `{"error":"InvalidSwap","message":"missing or mismatched swapRecord"}`, http.StatusBadRequest)
+			return
+		}
+		oldSubj, _ := existing.Value["subject"].(map[string]any)
+		newSubj, _ := body.Record["subject"].(map[string]any)
+		if oldSubj["uri"] != newSubj["uri"] || oldSubj["cid"] != newSubj["cid"] {
+			e.mu.Unlock()
+			http.Error(w, `{"error":"InvalidRequest","message":"subject strongRef is immutable"}`, http.StatusBadRequest)
+			return
+		}
+
+		subjURI, _ := newSubj["uri"].(string)
+		subjCID, _ := newSubj["cid"].(string)
+		md, _ := body.Record["body"].(map[string]any)
+		text, _ := md["text"].(string)
+
+		receiptCIDs := []string{cidComm1, cidComm2, cidComm3, cidComm4}
+		e.commentSeq++
+		seq := e.commentSeq
+		rcid := receiptCIDs[(seq-1)%len(receiptCIDs)]
+		if rcid == existing.CID {
+			rcid = receiptCIDs[seq%len(receiptCIDs)]
+		}
+		e.knotRecords[ruri] = storedKnotRecord{
+			URI:   ruri,
+			CID:   rcid,
+			Value: body.Record,
+		}
+		e.posted = append(e.posted, postedKnotRecord{
+			Bearer:     r.Header.Get("Authorization"),
+			Repo:       body.Repo,
+			Collection: body.Collection,
+			SubjectURI: subjURI,
+			SubjectCID: subjCID,
+			Body:       text,
+			ReceiptURI: ruri,
+			ReceiptCID: rcid,
+			Updated:    true,
+			SwapRecord: body.SwapRecord,
+		})
+		for i := range e.comments {
+			if e.comments[i].URI == ruri {
+				e.comments[i].CID = rcid
+				e.comments[i].Body = text
+			}
+		}
 		e.mu.Unlock()
 
 		_ = json.NewEncoder(w).Encode(map[string]any{

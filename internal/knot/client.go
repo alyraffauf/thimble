@@ -2,6 +2,7 @@ package knot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -33,6 +34,13 @@ type Receipt struct {
 	URI    string `json:"uri"`
 	CID    string `json:"cid"`
 	Change string `json:"x-tngl-change,omitempty"`
+}
+
+// RecordView holds a record returned by com.atproto.repo.getRecord on a knot.
+type RecordView struct {
+	URI   string          `json:"uri"`
+	CID   string          `json:"cid"`
+	Value json.RawMessage `json:"value"`
 }
 
 // Client calls Tangled knot XRPC endpoints, optionally authenticated with a
@@ -87,6 +95,20 @@ func (c *Client) DescribeKnot(ctx context.Context) (*Description, error) {
 	}
 	if out.Capabilities == nil {
 		return nil, errors.New("knot capability response is missing capabilities")
+	}
+	return &out, nil
+}
+
+// GetRecord fetches a repository record via com.atproto.repo.getRecord.
+func (c *Client) GetRecord(ctx context.Context, repoDID, collection, rkey string) (*RecordView, error) {
+	var out RecordView
+	params := map[string]any{
+		"repo":       repoDID,
+		"collection": collection,
+		"rkey":       rkey,
+	}
+	if err := c.api.Get(ctx, syntax.NSID("com.atproto.repo.getRecord"), params, &out); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }

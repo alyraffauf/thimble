@@ -20,13 +20,16 @@ import (
 
 func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	const (
-		ownerDID   = "did:plc:owner1111111111111111111"
-		repoDID    = "did:plc:repo11111111111111111111"
-		botDID     = "did:plc:bot111111111111111111111"
-		ticketRkey = "3lf4pr1234567"
-		ticketURI  = "at://" + repoDID + "/" + lex.CollectionTicket + "/" + ticketRkey
-		ticketCID  = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
-		commentCID = "bafyreif2v3v2q7x5k3g7u2v7j7k7l7m7n7o7p7q7r7s7t7u7v7w7x7y7z2"
+		ownerDID          = "did:plc:owner1111111111111111111"
+		repoDID           = "did:plc:repo11111111111111111111"
+		botDID            = "did:plc:bot111111111111111111111"
+		ticketRkey        = "3lf4pr1234567"
+		ticketURI         = "at://" + repoDID + "/" + lex.CollectionTicket + "/" + ticketRkey
+		ticketCID         = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+		editedTicketCID   = "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		commentCID        = "bafyreif2v3v2q7x5k3g7u2v7j7k7l7m7n7o7p7q7r7s7t7u7v7w7x7y7z2"
+		updatedCommentCID = "bafyreig2v3v2q7x5k3g7u2v7j7k7l7m7n7o7p7q7r7s7t7u7v7w7x7y7z2"
+		parentLiveCID     = "bafyreih2v3v2q7x5k3g7u2v7j7k7l7m7n7o7p7q7r7s7t7u7v7w7x7y7z2"
 	)
 
 	var (
@@ -41,6 +44,7 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 
 		payloadMu     sync.Mutex
 		lastCreateReq map[string]any
+		lastPutReq    map[string]any
 	)
 	knotCapabilities.Store([]string{"knot-social-writes"})
 	receiptURI.Store("at://" + repoDID + "/" + lex.CollectionComment + "/3lf4comm12345")
@@ -49,11 +53,54 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	awaitStatus.Store("indexed")
 	sawBearer.Store("")
 
-	// 1. Origin knot server.
+	// 1. Origin knot server enforcing Tangled Knot's getRecord and putRecord rules.
 	knotMux := http.NewServeMux()
 	knotMux.HandleFunc("/xrpc/org.tangled.knot.describeKnot", func(w http.ResponseWriter, _ *http.Request) {
 		caps, _ := knotCapabilities.Load().([]string)
 		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": caps})
+	})
+	knotMux.HandleFunc("/xrpc/com.atproto.repo.getRecord", func(w http.ResponseWriter, r *http.Request) {
+		rkey := r.URL.Query().Get("rkey")
+		switch rkey {
+		case "3lf4comm12345":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"uri": "at://" + repoDID + "/" + lex.CollectionComment + "/3lf4comm12345",
+				"cid": commentCID,
+				"value": map[string]any{
+					"$type":     lex.CollectionComment,
+					"createdAt": "2026-12-04T20:01:00Z",
+					"subject": map[string]any{
+						"$type": "com.atproto.repo.strongRef",
+						"uri":   ticketURI,
+						"cid":   ticketCID,
+					},
+					"body": map[string]any{
+						"$type": "org.tangled.markup.markdown",
+						"text":  "Initial summary",
+					},
+				},
+			})
+		case "3lf4parent123":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"uri": "at://" + repoDID + "/" + lex.CollectionComment + "/3lf4parent123",
+				"cid": parentLiveCID,
+				"value": map[string]any{
+					"$type":     lex.CollectionComment,
+					"createdAt": "2026-12-04T20:02:00Z",
+					"subject": map[string]any{
+						"$type": "com.atproto.repo.strongRef",
+						"uri":   ticketURI,
+						"cid":   ticketCID,
+					},
+					"body": map[string]any{
+						"$type": "org.tangled.markup.markdown",
+						"text":  "Parent comment",
+					},
+				},
+			})
+		default:
+			http.Error(w, `{"error":"RecordNotFound","message":"record not found"}`, http.StatusNotFound)
+		}
 	})
 	knotMux.HandleFunc("/xrpc/com.atproto.repo.createRecord", func(w http.ResponseWriter, r *http.Request) {
 		sawBearer.Store(r.Header.Get("Authorization"))
@@ -69,6 +116,34 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 			"uri":    uri,
 			"cid":    cid,
 			"change": "rev-1",
+		})
+	})
+	knotMux.HandleFunc("/xrpc/com.atproto.repo.putRecord", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		payloadMu.Lock()
+		lastPutReq = body
+		payloadMu.Unlock()
+
+		// Tangled's Knot requires swapRecord matching the existing comment CID
+		// and preserves the original subject strongRef CID.
+		swap, _ := body["swapRecord"].(string)
+		if swap != commentCID {
+			http.Error(w, `{"error":"InvalidSwap","message":"missing or stale swapRecord"}`, http.StatusBadRequest)
+			return
+		}
+		rec, _ := body["record"].(map[string]any)
+		subj, _ := rec["subject"].(map[string]any)
+		if subj["uri"] != ticketURI || subj["cid"] != ticketCID {
+			http.Error(w, `{"error":"InvalidRequest","message":"comment subject strongRef is immutable"}`, http.StatusBadRequest)
+			return
+		}
+
+		rkey, _ := body["rkey"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uri":    "at://" + repoDID + "/" + lex.CollectionComment + "/" + rkey,
+			"cid":    updatedCommentCID,
+			"change": "rev-2",
 		})
 	})
 	knotSrv := httptest.NewServer(knotMux)
@@ -261,5 +336,93 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	}
 	if len(resDeleted.Warnings) == 0 || !strings.Contains(resDeleted.Warnings[0], "deleted") {
 		t.Fatalf("expected deleted warning from AwaitRecord, got warnings=%v", resDeleted.Warnings)
+	}
+
+	// Threaded reply refreshes stale replyTo CID against the live knot record.
+	awaitStatus.Store("indexed")
+	parentCommentURI := "at://" + repoDID + "/" + lex.CollectionComment + "/3lf4parent123"
+	if _, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "threaded reply", tangledclient.CommentOptions{
+		ExpectedRepoDID: repoDID,
+		TicketURI:       ticketURI,
+		TicketCID:       ticketCID,
+		ReplyToURI:      parentCommentURI,
+		ReplyToCID:      commentCID,
+	}); err != nil {
+		t.Fatalf("CommentOnPullRequest with replyTo errored: %v", err)
+	}
+	payloadMu.Lock()
+	replyRec, _ := lastCreateReq["record"].(map[string]any)
+	replyToMap, _ := replyRec["replyTo"].(map[string]any)
+	payloadMu.Unlock()
+	if replyToMap["uri"] != parentCommentURI || replyToMap["cid"] != parentLiveCID {
+		t.Fatalf("createRecord replyTo = %v, want (%s, %s)", replyToMap, parentCommentURI, parentLiveCID)
+	}
+
+	// Deleted parent comment (404 from getRecord) posts unthreaded with a warning.
+	missingParentURI := "at://" + repoDID + "/" + lex.CollectionComment + "/3lf4gone12345"
+	resUnthreaded, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "reply to deleted", tangledclient.CommentOptions{
+		ExpectedRepoDID: repoDID,
+		TicketURI:       ticketURI,
+		TicketCID:       ticketCID,
+		ReplyToURI:      missingParentURI,
+		ReplyToCID:      commentCID,
+	})
+	if err != nil {
+		t.Fatalf("CommentOnPullRequest with deleted parent errored: %v", err)
+	}
+	payloadMu.Lock()
+	unthreadedRec, _ := lastCreateReq["record"].(map[string]any)
+	_, hasReplyTo := unthreadedRec["replyTo"]
+	payloadMu.Unlock()
+	if hasReplyTo {
+		t.Fatalf("expected deleted parent to omit replyTo, got %v", unthreadedRec["replyTo"])
+	}
+	if len(resUnthreaded.Warnings) == 0 {
+		t.Fatalf("expected warning when falling back to unthreaded reply")
+	}
+
+	// Cross-repo or malformed replyTo is rejected before hitting the knot.
+	if _, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "bad reply", tangledclient.CommentOptions{
+		ReplyToURI: "at://did:plc:other1111111111111111111/" + lex.CollectionComment + "/3lf4parent123",
+		ReplyToCID: commentCID,
+	}); err == nil {
+		t.Fatalf("expected cross-repo replyTo to fail")
+	}
+
+	// UpdateRkey calls com.atproto.repo.putRecord with swapRecord and preserves
+	// the original subject strongRef CID even after the PR title/body was edited.
+	const updateRkey = "3lf4comm12345"
+	resUpdated, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "updated summary", tangledclient.CommentOptions{
+		ExpectedRepoDID: repoDID,
+		TicketURI:       ticketURI,
+		TicketCID:       editedTicketCID,
+		UpdateRkey:      updateRkey,
+	})
+	if err != nil {
+		t.Fatalf("CommentOnPullRequest with UpdateRkey errored: %v", err)
+	}
+	if !resUpdated.Updated || resUpdated.Rkey != updateRkey || resUpdated.CID != updatedCommentCID {
+		t.Fatalf("unexpected updated result: %+v", resUpdated)
+	}
+	payloadMu.Lock()
+	putRkey, _ := lastPutReq["rkey"].(string)
+	putRepo, _ := lastPutReq["repo"].(string)
+	putColl, _ := lastPutReq["collection"].(string)
+	putSwap, _ := lastPutReq["swapRecord"].(string)
+	putRec, _ := lastPutReq["record"].(map[string]any)
+	putSubj, _ := putRec["subject"].(map[string]any)
+	payloadMu.Unlock()
+	if putRkey != updateRkey || putRepo != repoDID || putColl != lex.CollectionComment || putSwap != commentCID {
+		t.Fatalf("putRecord got repo=%q collection=%q rkey=%q swapRecord=%q", putRepo, putColl, putRkey, putSwap)
+	}
+	if putSubj["uri"] != ticketURI || putSubj["cid"] != ticketCID {
+		t.Fatalf("putRecord subject = %v, want preserved (%s, %s)", putSubj, ticketURI, ticketCID)
+	}
+
+	// Invalid UpdateRkey is rejected.
+	if _, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "bad update", tangledclient.CommentOptions{
+		UpdateRkey: "not/valid/rkey",
+	}); err == nil {
+		t.Fatalf("expected invalid UpdateRkey to fail")
 	}
 }
