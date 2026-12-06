@@ -1,350 +1,1041 @@
-package store_test
+package store
 
 import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/alyraffauf/thimble/internal/store"
 	"pgregory.net/rapid"
 )
 
-type cursorModel struct {
-	seq       uint64
-	witnessed int64
+type modelEvent struct {
+	EventType string
+	TicketURI string
+	Status    string
+	Error     string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
-type repoModel struct {
-	repoDID    string
-	ownerDID   string
-	slug       string
-	name       string
-	knotHost   string
-	visibility string
+type modelBodyCommand struct {
+	CommandSig string
+	LastCID    string
+	UpdatedAt  time.Time
 }
 
-type storeStateMachine struct {
-	ctx context.Context
-	sut *store.Store
-
-	// Independent reference models.
-	cursors  map[string]cursorModel
-	events   map[string]string // event_key -> status
-	sessions map[string]store.PRSession
-	repos    map[string]repoModel
-
-	streamKeys []string
-	eventKeys  []string
-	ticketURIs []string
-	repoDIDs   []string
-	ownerDIDs  []string
-	slugs      []string
+// storeModel is an independent in-memory reference model for Store.
+// It intentionally implements all state transitions directly in Go without
+// sharing production helpers.
+type storeModel struct {
+	cursors       map[string]Cursor
+	events        map[string]modelEvent
+	sessions      map[string]PRSession
+	conversations map[string]AgentConversation
+	commands      map[string]modelBodyCommand
+	repos         map[string]RepoRecord
 }
 
-func (m *storeStateMachine) init(t *rapid.T) {
-	m.ctx = context.Background()
-	st, err := store.Open(m.ctx, ":memory:")
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+func newStoreModel() *storeModel {
+	return &storeModel{
+		cursors:       make(map[string]Cursor),
+		events:        make(map[string]modelEvent),
+		sessions:      make(map[string]PRSession),
+		conversations: make(map[string]AgentConversation),
+		commands:      make(map[string]modelBodyCommand),
+		repos:         make(map[string]RepoRecord),
 	}
-	m.sut = st
-	m.cursors = make(map[string]cursorModel)
-	m.events = make(map[string]string)
-	m.sessions = make(map[string]store.PRSession)
-	m.repos = make(map[string]repoModel)
-
-	m.streamKeys = []string{"jetstream-v2-time", "jetstream-v2-seq:a", "jetstream-v2-seq:b"}
-	m.eventKeys = []string{"ev:1", "ev:2", "ev:3", "ev:4", "ev:5"}
-	m.ticketURIs = []string{"at://did:plc:r1/org.tangled.track.ticket/1", "at://did:plc:r1/org.tangled.track.ticket/2", "at://did:plc:r2/org.tangled.track.ticket/3"}
-	m.repoDIDs = []string{"did:plc:r1", "did:plc:r2", "did:plc:r3"}
-	m.ownerDIDs = []string{"did:plc:o1", "did:plc:o2"}
-	m.slugs = []string{"Thimble", "thimble", "Widget", "alpha"}
 }
 
-func (m *storeStateMachine) SaveCursor(t *rapid.T) {
-	key := rapid.SampledFrom(m.streamKeys).Draw(t, "streamKey")
-	seq := rapid.Uint64Range(0, math.MaxInt64).Draw(t, "seq")
-	witnessed := rapid.Int64Range(0, math.MaxInt64).Draw(t, "witnessed")
-
-	if err := m.sut.SaveCursor(m.ctx, key, seq, witnessed); err != nil {
-		t.Fatalf("SaveCursor: %v", err)
+func (m *storeModel) saveCursor(streamKey string, seq uint64, witnessedAtUS int64, now time.Time) bool {
+	if seq > math.MaxInt64 {
+		return false
 	}
-	prev, exists := m.cursors[key]
-	if !exists {
-		m.cursors[key] = cursorModel{seq: seq, witnessed: witnessed}
+	cur, ok := m.cursors[streamKey]
+	if !ok {
+		m.cursors[streamKey] = Cursor{
+			StreamKey:     streamKey,
+			Seq:           seq,
+			WitnessedAtUS: witnessedAtUS,
+			UpdatedAt:     now,
+		}
+		return true
+	}
+	if seq > cur.Seq {
+		cur.Seq = seq
+	}
+	if witnessedAtUS > cur.WitnessedAtUS {
+		cur.WitnessedAtUS = witnessedAtUS
+	}
+	cur.UpdatedAt = now
+	m.cursors[streamKey] = cur
+	return true
+}
+
+func (m *storeModel) claimEvent(eventKey, eventType, ticketURI string, now time.Time) bool {
+	ev, ok := m.events[eventKey]
+	if !ok {
+		m.events[eventKey] = modelEvent{
+			EventType: eventType,
+			TicketURI: ticketURI,
+			Status:    EventStatusPending,
+			Error:     "",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		return true
+	}
+	if ev.Status == EventStatusFailed {
+		ev.Status = EventStatusPending
+		ev.Error = ""
+		ev.UpdatedAt = now
+		m.events[eventKey] = ev
+		return true
+	}
+	return false
+}
+
+func (m *storeModel) failEvent(eventKey string, cause error, now time.Time) bool {
+	ev, ok := m.events[eventKey]
+	if !ok || ev.Status != EventStatusPending {
+		return false
+	}
+	msg := ""
+	if cause != nil {
+		msg = cause.Error()
+	}
+	ev.Status = EventStatusFailed
+	ev.Error = msg
+	ev.UpdatedAt = now
+	m.events[eventKey] = ev
+	return true
+}
+
+func (m *storeModel) requeuePending(now time.Time) int64 {
+	var count int64
+	for k, ev := range m.events {
+		if ev.Status == EventStatusPending {
+			ev.Status = EventStatusFailed
+			ev.Error = "interrupted by daemon restart"
+			ev.UpdatedAt = now
+			m.events[k] = ev
+			count++
+		}
+	}
+	return count
+}
+
+func (m *storeModel) upsertPRSession(sess PRSession, now time.Time) {
+	summaryRkey := strings.TrimSpace(sess.SummaryCommentRkey)
+	summaryURI := strings.TrimSpace(sess.SummaryCommentURI)
+	if summaryRkey == "" {
+		summaryURI = ""
+	}
+	cur, ok := m.sessions[sess.TicketURI]
+	if !ok {
+		m.sessions[sess.TicketURI] = PRSession{
+			TicketURI:           sess.TicketURI,
+			RepoDID:             sess.RepoDID,
+			TicketRkey:          sess.TicketRkey,
+			SessionID:           sess.SessionID,
+			WorkspacePath:       sess.WorkspacePath,
+			RunnerKey:           sess.RunnerKey,
+			LastReviewedHeadOID: sess.LastReviewedHeadOID,
+			SummaryCommentRkey:  summaryRkey,
+			SummaryCommentURI:   summaryURI,
+			Paused:              false,
+			UpdatedAt:           now,
+		}
 		return
 	}
-	if seq > prev.seq {
-		prev.seq = seq
+	cur.SessionID = sess.SessionID
+	cur.WorkspacePath = sess.WorkspacePath
+	cur.RunnerKey = sess.RunnerKey
+	cur.LastReviewedHeadOID = sess.LastReviewedHeadOID
+	if summaryRkey != "" {
+		cur.SummaryCommentRkey = summaryRkey
+		cur.SummaryCommentURI = summaryURI
 	}
-	if witnessed > prev.witnessed {
-		prev.witnessed = witnessed
-	}
-	m.cursors[key] = prev
+	cur.UpdatedAt = now
+	m.sessions[sess.TicketURI] = cur
 }
 
-func (m *storeStateMachine) ClaimEvent(t *rapid.T) {
-	key := rapid.SampledFrom(m.eventKeys).Draw(t, "eventKey")
-	ticket := rapid.SampledFrom(m.ticketURIs).Draw(t, "ticketURI")
-	evType := rapid.SampledFrom([]string{"new_pr", "new_patch", "mention"}).Draw(t, "eventType")
-
-	claimed, err := m.sut.ClaimEvent(m.ctx, key, evType, ticket)
-	if err != nil {
-		t.Fatalf("ClaimEvent: %v", err)
-	}
-	status, exists := m.events[key]
-	wantClaimed := !exists || status == store.EventStatusFailed
-	if claimed != wantClaimed {
-		t.Fatalf("ClaimEvent(%q) with model status=%q: got claimed=%v, want %v", key, status, claimed, wantClaimed)
-	}
-	if wantClaimed {
-		m.events[key] = store.EventStatusPending
-	}
-}
-
-func (m *storeStateMachine) CompleteEventWithSession(t *rapid.T) {
-	key := rapid.SampledFrom(m.eventKeys).Draw(t, "eventKey")
-	withSess := rapid.Bool().Draw(t, "withSess")
-	var sess *store.PRSession
-	if withSess {
-		uri := rapid.SampledFrom(m.ticketURIs).Draw(t, "ticketURI")
-		s := store.PRSession{
-			TicketURI:           uri,
-			RepoDID:             rapid.SampledFrom(m.repoDIDs).Draw(t, "repoDID"),
-			TicketRkey:          rapid.StringMatching(`[a-z0-9]{4,10}`).Draw(t, "rkey"),
-			SessionID:           rapid.StringMatching(`sess-[a-z0-9]{1,8}`).Draw(t, "sessID"),
-			WorkspacePath:       "/tmp/ws/" + rapid.StringMatching(`[a-z]{1,6}`).Draw(t, "ws"),
-			RunnerKey:           rapid.SampledFrom([]string{"native:codex:gpt-6.2-sol", "native:anthropic:claude-sonnet-4-5"}).Draw(t, "cmd"),
-			LastReviewedHeadOID: rapid.StringMatching(`[0-9a-f]{7,12}`).Draw(t, "head"),
-		}
-		sess = &s
-	}
-
-	err := m.sut.CompleteEventWithSession(m.ctx, key, sess)
-	status, exists := m.events[key]
-	if !exists || status != store.EventStatusPending {
-		if !errors.Is(err, store.ErrEventNotPending) {
-			t.Fatalf("CompleteEventWithSession(%q) with status=%q: got %v, want ErrEventNotPending", key, status, err)
+func (m *storeModel) setPRPaused(ticketURI, repoDID, ticketRkey string, paused bool, now time.Time) {
+	cur, ok := m.sessions[ticketURI]
+	if !ok {
+		m.sessions[ticketURI] = PRSession{
+			TicketURI:  ticketURI,
+			RepoDID:    repoDID,
+			TicketRkey: ticketRkey,
+			Paused:     paused,
+			UpdatedAt:  now,
 		}
 		return
 	}
-	if err != nil {
-		t.Fatalf("CompleteEventWithSession(%q) unexpected error: %v", key, err)
+	cur.Paused = paused
+	cur.UpdatedAt = now
+	m.sessions[ticketURI] = cur
+}
+
+func (m *storeModel) completeEventWithSession(eventKey string, sess *PRSession, now time.Time) bool {
+	ev, ok := m.events[eventKey]
+	if !ok || ev.Status != EventStatusPending {
+		return false
 	}
-	m.events[key] = store.EventStatusCompleted
 	if sess != nil {
-		s := *sess
-		if prev, ok := m.sessions[s.TicketURI]; ok {
-			s.RepoDID = prev.RepoDID
-			s.TicketRkey = prev.TicketRkey
-		}
-		m.sessions[s.TicketURI] = s
+		m.upsertPRSession(*sess, now)
+	}
+	ev.Status = EventStatusCompleted
+	ev.Error = ""
+	ev.UpdatedAt = now
+	m.events[eventKey] = ev
+	return true
+}
+
+func (m *storeModel) completeEventWithPause(eventKey, ticketURI, repoDID, ticketRkey string, paused bool, now time.Time) bool {
+	ev, ok := m.events[eventKey]
+	if !ok || ev.Status != EventStatusPending {
+		return false
+	}
+	m.setPRPaused(ticketURI, repoDID, ticketRkey, paused, now)
+	ev.Status = EventStatusCompleted
+	ev.Error = ""
+	ev.UpdatedAt = now
+	m.events[eventKey] = ev
+	return true
+}
+
+func (m *storeModel) setTicketBodyCommand(ticketURI, commandSig, cid string, now time.Time) {
+	m.commands[ticketURI] = modelBodyCommand{
+		CommandSig: commandSig,
+		LastCID:    cid,
+		UpdatedAt:  now,
 	}
 }
 
-func (m *storeStateMachine) FailEvent(t *rapid.T) {
-	key := rapid.SampledFrom(m.eventKeys).Draw(t, "eventKey")
-	msg := rapid.StringN(0, 32, -1).Draw(t, "errMsg")
-	var cause error
-	if msg != "" {
-		cause = errors.New(msg)
+func (m *storeModel) upsertRepo(repo RepoRecord, now time.Time) {
+	slug := strings.ToLower(strings.TrimSpace(repo.Slug))
+	if slug == "" {
+		slug = strings.ToLower(strings.TrimSpace(repo.Name))
 	}
-	err := m.sut.FailEvent(m.ctx, key, cause)
-	status, exists := m.events[key]
-	if !exists || status != store.EventStatusPending {
-		if !errors.Is(err, store.ErrEventNotPending) {
-			t.Fatalf("FailEvent(%q) with status=%q: got %v, want ErrEventNotPending", key, status, err)
+	vis := repo.Visibility
+	if vis == "" {
+		vis = "public"
+	}
+	cur, ok := m.repos[repo.RepoDID]
+	if !ok {
+		m.repos[repo.RepoDID] = RepoRecord{
+			RepoDID:    repo.RepoDID,
+			OwnerDID:   repo.OwnerDID,
+			Slug:       slug,
+			Name:       repo.Name,
+			KnotHost:   repo.KnotHost,
+			Visibility: vis,
+			UpdatedAt:  now,
 		}
 		return
 	}
-	if err != nil {
-		t.Fatalf("FailEvent(%q) unexpected error: %v", key, err)
+	cur.OwnerDID = repo.OwnerDID
+	cur.Slug = slug
+	cur.Name = repo.Name
+	if repo.KnotHost != "" {
+		cur.KnotHost = repo.KnotHost
 	}
-	m.events[key] = store.EventStatusFailed
+	cur.Visibility = vis
+	cur.UpdatedAt = now
+	m.repos[repo.RepoDID] = cur
 }
 
-func (m *storeStateMachine) RequeuePending(t *rapid.T) {
-	requeued, err := m.sut.RequeuePendingEvents(m.ctx)
+func (m *storeModel) upsertConversation(conv AgentConversation, now time.Time) {
+	conv.UpdatedAt = now
+	m.conversations[conv.SessionID] = conv
+}
+
+func (m *storeModel) pruneRetention(cutoff time.Time) PruneStats {
+	cutoff = cutoff.UTC()
+	var stats PruneStats
+
+	for k, ev := range m.events {
+		if ev.Status != EventStatusPending && ev.UpdatedAt.Before(cutoff) {
+			delete(m.events, k)
+			stats.Events++
+		}
+	}
+
+	pendingTickets := make(map[string]bool)
+	for _, ev := range m.events {
+		if ev.Status == EventStatusPending {
+			pendingTickets[ev.TicketURI] = true
+		}
+	}
+
+	for ticketURI, sess := range m.sessions {
+		if !sess.Paused && sess.UpdatedAt.Before(cutoff) && !pendingTickets[ticketURI] {
+			delete(m.sessions, ticketURI)
+			stats.Sessions++
+		}
+	}
+
+	survivingSessionIDs := make(map[string]bool)
+	survivingTickets := make(map[string]bool)
+	survivingRepos := make(map[string]bool)
+	for _, sess := range m.sessions {
+		survivingTickets[sess.TicketURI] = true
+		survivingRepos[sess.RepoDID] = true
+		if sess.SessionID != "" {
+			survivingSessionIDs[sess.SessionID] = true
+		}
+	}
+
+	for sessID, conv := range m.conversations {
+		if conv.UpdatedAt.Before(cutoff) && !survivingSessionIDs[sessID] {
+			delete(m.conversations, sessID)
+			stats.Conversations++
+		}
+	}
+
+	for ticketURI, cmd := range m.commands {
+		if cmd.UpdatedAt.Before(cutoff) && !survivingTickets[ticketURI] {
+			delete(m.commands, ticketURI)
+			stats.Commands++
+		}
+	}
+
+	for repoDID, repo := range m.repos {
+		if repo.UpdatedAt.Before(cutoff) && !survivingRepos[repoDID] {
+			delete(m.repos, repoDID)
+			stats.Repos++
+		}
+	}
+
+	return stats
+}
+
+type storeSwarmProfile int
+
+const (
+	swarmStoreMixed storeSwarmProfile = iota
+	swarmStoreEventsAndAtomicity
+	swarmStoreRetentionHeavy
+	swarmStoreReopenHeavy
+)
+
+type storeMachine struct {
+	testingT *testing.T
+	dbPath   string
+	store    *Store
+	model    *storeModel
+	clock    time.Time
+	profile  storeSwarmProfile
+
+	streams  []string
+	events   []string
+	tickets  []string
+	sessions []string
+	repos    []string
+
+	steps       int
+	reopenCount int
+}
+
+func (sm *storeMachine) init(t *rapid.T, testingT *testing.T) {
+	sm.testingT = testingT
+	sm.profile = rapid.SampledFrom([]storeSwarmProfile{
+		swarmStoreMixed,
+		swarmStoreEventsAndAtomicity,
+		swarmStoreRetentionHeavy,
+		swarmStoreReopenHeavy,
+	}).Draw(t, "swarmProfile")
+
+	sm.clock = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	sm.model = newStoreModel()
+
+	nStreams := rapid.IntRange(1, 3).Draw(t, "nStreams")
+	nEvents := rapid.IntRange(2, 5).Draw(t, "nEvents")
+	nTickets := rapid.IntRange(2, 5).Draw(t, "nTickets")
+	nSessions := rapid.IntRange(2, 5).Draw(t, "nSessions")
+	nRepos := rapid.IntRange(2, 4).Draw(t, "nRepos")
+
+	sm.streams = make([]string, nStreams)
+	for i := range nStreams {
+		sm.streams[i] = "stream-" + string(rune('a'+i))
+	}
+	sm.events = make([]string, nEvents)
+	for i := range nEvents {
+		sm.events[i] = "evt-" + string(rune('a'+i))
+	}
+	sm.tickets = make([]string, nTickets)
+	for i := range nTickets {
+		sm.tickets[i] = "at://did:plc:repo/sh.tangled.repo.pull/" + string(rune('a'+i))
+	}
+	sm.sessions = make([]string, nSessions)
+	for i := range nSessions {
+		if i == 0 {
+			sm.sessions[i] = "" // exercise empty session_id edge case in retention join
+		} else {
+			sm.sessions[i] = "sess-" + string(rune('0'+i))
+		}
+	}
+	sm.repos = make([]string, nRepos)
+	for i := range nRepos {
+		sm.repos[i] = "did:plc:repo" + string(rune('0'+i))
+	}
+
+	if sm.profile == swarmStoreReopenHeavy {
+		dir := filepath.Join(testingT.TempDir(), "nested-store-dir")
+		sm.dbPath = filepath.Join(dir, "thimble.db")
+		sm.openStore(t, true)
+	} else {
+		sm.dbPath = ":memory:"
+		sm.openStore(t, false)
+	}
+}
+
+func (sm *storeMachine) openStore(t *rapid.T, verifyPerms bool) {
+	ctx := context.Background()
+	s, err := Open(ctx, sm.dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", sm.dbPath, err)
+	}
+	s.now = func() time.Time { return sm.clock }
+	sm.store = s
+
+	if verifyPerms {
+		info, err := os.Stat(filepath.Dir(sm.dbPath))
+		if err != nil {
+			t.Fatalf("stat store dir: %v", err)
+		}
+		if got := info.Mode().Perm(); got != 0o700 {
+			t.Fatalf("store dir perm = %04o, want 0700", got)
+		}
+	}
+}
+
+func (sm *storeMachine) cleanup() {
+	if sm.store != nil {
+		_ = sm.store.Close()
+		sm.store = nil
+	}
+}
+
+func (sm *storeMachine) tick(t *rapid.T) {
+	if rapid.Bool().Draw(t, "advanceOnOp") {
+		delta := rapid.Int64Range(1, 300).Draw(t, "tickSeconds")
+		sm.clock = sm.clock.Add(time.Duration(delta) * time.Second)
+	}
+}
+
+func (sm *storeMachine) drawPRSession(t *rapid.T, ticketURI string) PRSession {
+	rkeyChoices := []string{"", "   ", "rkey-1", " rkey-2 "}
+	uriChoices := []string{"", "  ", "at://did:plc:bot/org.tangled.feed.comment/1", " at://did:plc:bot/org.tangled.feed.comment/2 "}
+	return PRSession{
+		TicketURI:           ticketURI,
+		RepoDID:             rapid.SampledFrom(sm.repos).Draw(t, "repoDID"),
+		TicketRkey:          rapid.SampledFrom([]string{"rk1", "rk2", "rk3"}).Draw(t, "ticketRkey"),
+		SessionID:           rapid.SampledFrom(sm.sessions).Draw(t, "sessionID"),
+		WorkspacePath:       rapid.SampledFrom([]string{"", "/tmp/ws-1", "/tmp/ws-2"}).Draw(t, "workspacePath"),
+		RunnerKey:           rapid.SampledFrom([]string{"native", "codex", "claude"}).Draw(t, "runnerKey"),
+		LastReviewedHeadOID: rapid.SampledFrom([]string{"", "oid-1", "oid-2", "oid-3"}).Draw(t, "headOID"),
+		SummaryCommentRkey:  rapid.SampledFrom(rkeyChoices).Draw(t, "summaryRkey"),
+		SummaryCommentURI:   rapid.SampledFrom(uriChoices).Draw(t, "summaryURI"),
+		// Deliberately set Paused to true/false in input to assert UpsertPRSession never mutates Paused.
+		Paused: rapid.Bool().Draw(t, "ignoredPausedInput"),
+	}
+}
+
+func (sm *storeMachine) ClaimEvent(t *rapid.T) {
+	sm.tick(t)
+	eventKey := rapid.SampledFrom(sm.events).Draw(t, "eventKey")
+	eventType := rapid.SampledFrom([]string{"pull.create", "pull.update", "comment.create"}).Draw(t, "eventType")
+	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+
+	got, err := sm.store.ClaimEvent(context.Background(), eventKey, eventType, ticketURI)
+	if err != nil {
+		t.Fatalf("ClaimEvent(%q): unexpected error: %v", eventKey, err)
+	}
+	want := sm.model.claimEvent(eventKey, eventType, ticketURI, sm.clock)
+	if got != want {
+		t.Fatalf("ClaimEvent(%q) = %v, want %v", eventKey, got, want)
+	}
+}
+
+func (sm *storeMachine) FailEvent(t *rapid.T) {
+	sm.tick(t)
+	eventKey := rapid.SampledFrom(sm.events).Draw(t, "eventKey")
+	var cause error
+	if rapid.Bool().Draw(t, "hasCause") {
+		cause = errors.New(rapid.SampledFrom([]string{"boom", "timeout", "transient"}).Draw(t, "causeMsg"))
+	}
+
+	err := sm.store.FailEvent(context.Background(), eventKey, cause)
+	wantOK := sm.model.failEvent(eventKey, cause, sm.clock)
+	if wantOK {
+		if err != nil {
+			t.Fatalf("FailEvent(%q): unexpected error %v", eventKey, err)
+		}
+	} else {
+		if !errors.Is(err, ErrEventNotPending) {
+			t.Fatalf("FailEvent(%q) err = %v, want ErrEventNotPending", eventKey, err)
+		}
+	}
+}
+
+func (sm *storeMachine) RequeuePendingEvents(t *rapid.T) {
+	if sm.profile == swarmStoreRetentionHeavy && rapid.IntRange(0, 3).Draw(t, "skipRequeue") != 0 {
+		return
+	}
+	sm.tick(t)
+	got, err := sm.store.RequeuePendingEvents(context.Background())
 	if err != nil {
 		t.Fatalf("RequeuePendingEvents: %v", err)
 	}
-	var want int64
-	for k, status := range m.events {
-		if status == store.EventStatusPending {
-			m.events[k] = store.EventStatusFailed
-			want++
-		}
-	}
-	if requeued != want {
-		t.Fatalf("RequeuePendingEvents = %d, want %d", requeued, want)
+	want := sm.model.requeuePending(sm.clock)
+	if got != want {
+		t.Fatalf("RequeuePendingEvents() = %d, want %d", got, want)
 	}
 }
 
-func (m *storeStateMachine) UpsertPRSession(t *rapid.T) {
-	uri := rapid.SampledFrom(m.ticketURIs).Draw(t, "ticketURI")
-	sess := store.PRSession{
-		TicketURI:           uri,
-		RepoDID:             rapid.SampledFrom(m.repoDIDs).Draw(t, "repoDID"),
-		TicketRkey:          rapid.StringMatching(`[a-z0-9]{4,10}`).Draw(t, "rkey"),
-		SessionID:           rapid.StringMatching(`sess-[a-z0-9]{1,8}`).Draw(t, "sessID"),
-		WorkspacePath:       "/tmp/ws/" + rapid.StringMatching(`[a-z]{1,6}`).Draw(t, "ws"),
-		RunnerKey:           rapid.SampledFrom([]string{"native:codex:gpt-6.2-sol", "native:anthropic:claude-sonnet-4-5"}).Draw(t, "cmd"),
-		LastReviewedHeadOID: rapid.StringMatching(`[0-9a-f]{7,12}`).Draw(t, "head"),
+func (sm *storeMachine) CompleteEventWithSession(t *rapid.T) {
+	sm.tick(t)
+	eventKey := rapid.SampledFrom(sm.events).Draw(t, "eventKey")
+	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+	var sess *PRSession
+	if rapid.Bool().Draw(t, "withSession") {
+		s := sm.drawPRSession(t, ticketURI)
+		sess = &s
 	}
-	if err := m.sut.UpsertPRSession(m.ctx, sess); err != nil {
-		t.Fatalf("UpsertPRSession: %v", err)
+
+	err := sm.store.CompleteEventWithSession(context.Background(), eventKey, sess)
+	wantOK := sm.model.completeEventWithSession(eventKey, sess, sm.clock)
+	if wantOK {
+		if err != nil {
+			t.Fatalf("CompleteEventWithSession(%q): unexpected error: %v", eventKey, err)
+		}
+	} else {
+		if !errors.Is(err, ErrEventNotPending) {
+			t.Fatalf("CompleteEventWithSession(%q) err = %v, want ErrEventNotPending", eventKey, err)
+		}
 	}
-	if prev, exists := m.sessions[uri]; exists {
-		sess.RepoDID = prev.RepoDID
-		sess.TicketRkey = prev.TicketRkey
-	}
-	m.sessions[uri] = sess
+
+	// Verify atomicity immediately: session must match model (rolled back on failure).
+	sm.assertPRSessionMatches(t, ticketURI)
 }
 
-func (m *storeStateMachine) UpsertRepo(t *rapid.T) {
-	repoDID := rapid.SampledFrom(m.repoDIDs).Draw(t, "repoDID")
-	ownerDID := rapid.SampledFrom(m.ownerDIDs).Draw(t, "ownerDID")
-	name := rapid.SampledFrom(m.slugs).Draw(t, "name")
-	slug := rapid.SampledFrom([]string{"", name, " " + name + " "}).Draw(t, "slug")
-	knotHost := rapid.SampledFrom([]string{"", "knot1.tangled.sh", "knot2.tangled.sh"}).Draw(t, "knotHost")
-	vis := rapid.SampledFrom([]string{"", "public", "private"}).Draw(t, "visibility")
+func (sm *storeMachine) CompleteEventWithPause(t *rapid.T) {
+	sm.tick(t)
+	eventKey := rapid.SampledFrom(sm.events).Draw(t, "eventKey")
+	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+	repoDID := rapid.SampledFrom(sm.repos).Draw(t, "repoDID")
+	ticketRkey := rapid.SampledFrom([]string{"rk1", "rk2", "rk3"}).Draw(t, "ticketRkey")
+	paused := rapid.Bool().Draw(t, "paused")
 
-	if err := m.sut.UpsertRepo(m.ctx, store.RepoRecord{
-		RepoDID:    repoDID,
-		OwnerDID:   ownerDID,
-		Slug:       slug,
-		Name:       name,
-		KnotHost:   knotHost,
-		Visibility: vis,
-	}); err != nil {
-		t.Fatalf("UpsertRepo: %v", err)
+	err := sm.store.CompleteEventWithPause(context.Background(), eventKey, ticketURI, repoDID, ticketRkey, paused)
+	wantOK := sm.model.completeEventWithPause(eventKey, ticketURI, repoDID, ticketRkey, paused, sm.clock)
+	if wantOK {
+		if err != nil {
+			t.Fatalf("CompleteEventWithPause(%q): unexpected error: %v", eventKey, err)
+		}
+	} else {
+		if !errors.Is(err, ErrEventNotPending) {
+			t.Fatalf("CompleteEventWithPause(%q) err = %v, want ErrEventNotPending", eventKey, err)
+		}
 	}
 
-	normSlug := strings.ToLower(strings.TrimSpace(slug))
-	if normSlug == "" {
-		normSlug = strings.ToLower(strings.TrimSpace(name))
+	// Verify atomicity immediately: pause change must have rolled back if event was not pending.
+	sm.assertPRSessionMatches(t, ticketURI)
+}
+
+func (sm *storeMachine) UpsertPRSession(t *rapid.T) {
+	sm.tick(t)
+	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+	sess := sm.drawPRSession(t, ticketURI)
+	if err := sm.store.UpsertPRSession(context.Background(), sess); err != nil {
+		t.Fatalf("UpsertPRSession(%q): %v", ticketURI, err)
 	}
-	normVis := vis
-	if normVis == "" {
-		normVis = "public"
+	sm.model.upsertPRSession(sess, sm.clock)
+	sm.assertPRSessionMatches(t, ticketURI)
+}
+
+func (sm *storeMachine) SetPRPaused(t *rapid.T) {
+	sm.tick(t)
+	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+	repoDID := rapid.SampledFrom(sm.repos).Draw(t, "repoDID")
+	ticketRkey := rapid.SampledFrom([]string{"rk1", "rk2", "rk3"}).Draw(t, "ticketRkey")
+	paused := rapid.Bool().Draw(t, "paused")
+
+	if err := sm.store.SetPRPaused(context.Background(), ticketURI, repoDID, ticketRkey, paused); err != nil {
+		t.Fatalf("SetPRPaused(%q): %v", ticketURI, err)
 	}
-	prev, exists := m.repos[repoDID]
-	effKnot := knotHost
-	if effKnot == "" && exists {
-		effKnot = prev.knotHost
+	sm.model.setPRPaused(ticketURI, repoDID, ticketRkey, paused, sm.clock)
+	sm.assertPRSessionMatches(t, ticketURI)
+}
+
+func (sm *storeMachine) SaveCursor(t *rapid.T) {
+	sm.tick(t)
+	streamKey := rapid.SampledFrom(sm.streams).Draw(t, "streamKey")
+	var seq uint64
+	switch rapid.IntRange(0, 6).Draw(t, "seqKind") {
+	case 0:
+		seq = 0
+	case 1:
+		seq = math.MaxInt64
+	case 2:
+		seq = uint64(math.MaxInt64) + rapid.Uint64Range(1, 1000).Draw(t, "overflow")
+	default:
+		seq = rapid.Uint64Range(1, 5000).Draw(t, "seq")
 	}
-	m.repos[repoDID] = repoModel{
-		repoDID:    repoDID,
-		ownerDID:   ownerDID,
-		slug:       normSlug,
-		name:       name,
-		knotHost:   effKnot,
-		visibility: normVis,
+	witnessed := rapid.Int64Range(-100, 10000).Draw(t, "witnessedAtUS")
+
+	err := sm.store.SaveCursor(context.Background(), streamKey, seq, witnessed)
+	wantOK := sm.model.saveCursor(streamKey, seq, witnessed, sm.clock)
+	if wantOK && err != nil {
+		t.Fatalf("SaveCursor(%q, %d): unexpected error: %v", streamKey, seq, err)
+	}
+	if !wantOK && err == nil {
+		t.Fatalf("SaveCursor(%q, %d): expected overflow error, got nil", streamKey, seq)
+	}
+	sm.assertCursorMatches(t, streamKey)
+}
+
+func (sm *storeMachine) UpsertAgentConversation(t *rapid.T) {
+	sm.tick(t)
+	conv := AgentConversation{
+		SessionID:    rapid.SampledFrom(sm.sessions).Draw(t, "sessionID"),
+		TicketURI:    rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI"),
+		Provider:     rapid.SampledFrom([]string{"openai", "anthropic", "codex"}).Draw(t, "provider"),
+		Model:        rapid.SampledFrom([]string{"gpt-5", "claude-sonnet", "o3"}).Draw(t, "model"),
+		MessagesJSON: rapid.SampledFrom([]string{"[]", `[{"role":"user","content":"review"}]`, `[{"role":"assistant","content":"lgtm"}]`}).Draw(t, "messagesJSON"),
+	}
+	if err := sm.store.UpsertAgentConversation(context.Background(), conv); err != nil {
+		t.Fatalf("UpsertAgentConversation(%q): %v", conv.SessionID, err)
+	}
+	sm.model.upsertConversation(conv, sm.clock)
+	sm.assertConversationMatches(t, conv.SessionID)
+}
+
+func (sm *storeMachine) SetTicketBodyCommand(t *rapid.T) {
+	sm.tick(t)
+	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+	cmd := rapid.SampledFrom([]string{"", "review", "pause", "resume"}).Draw(t, "commandSig")
+	cid := rapid.SampledFrom([]string{"", "bafy1", "bafy2", "bafy3"}).Draw(t, "cid")
+
+	if err := sm.store.SetTicketBodyCommand(context.Background(), ticketURI, cmd, cid); err != nil {
+		t.Fatalf("SetTicketBodyCommand(%q): %v", ticketURI, err)
+	}
+	sm.model.setTicketBodyCommand(ticketURI, cmd, cid, sm.clock)
+	sm.assertBodyCommandMatches(t, ticketURI)
+}
+
+func (sm *storeMachine) UpsertRepo(t *rapid.T) {
+	sm.tick(t)
+	repo := RepoRecord{
+		RepoDID:    rapid.SampledFrom(sm.repos).Draw(t, "repoDID"),
+		OwnerDID:   rapid.SampledFrom([]string{"did:plc:alice", "did:plc:bob"}).Draw(t, "ownerDID"),
+		Slug:       rapid.SampledFrom([]string{"", "  ", "Thimble", " my-Repo "}).Draw(t, "slug"),
+		Name:       rapid.SampledFrom([]string{"Thimble", "Other-Name", "  Spaced  "}).Draw(t, "name"),
+		KnotHost:   rapid.SampledFrom([]string{"", "knot1.example", "knot2.example"}).Draw(t, "knotHost"),
+		Visibility: rapid.SampledFrom([]string{"", "public", "private"}).Draw(t, "visibility"),
+	}
+	if err := sm.store.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatalf("UpsertRepo(%q): %v", repo.RepoDID, err)
+	}
+	sm.model.upsertRepo(repo, sm.clock)
+	sm.assertRepoMatches(t, repo.RepoDID)
+}
+
+func (sm *storeMachine) AdvanceClock(t *rapid.T) {
+	delta := rapid.Int64Range(1, 3600).Draw(t, "advanceSeconds")
+	sm.clock = sm.clock.Add(time.Duration(delta) * time.Second)
+}
+
+func (sm *storeMachine) PruneRetention(t *rapid.T) {
+	// Pick cutoff from exact observed timestamps (tests strict `<` boundary) or offsets.
+	candidates := []time.Time{
+		sm.clock.Add(-7200 * time.Second),
+		sm.clock.Add(-600 * time.Second),
+		sm.clock,
+		sm.clock.Add(1 * time.Second),
+	}
+	for _, ev := range sm.model.events {
+		candidates = append(candidates, ev.UpdatedAt, ev.UpdatedAt.Add(time.Second))
+	}
+	for _, sess := range sm.model.sessions {
+		candidates = append(candidates, sess.UpdatedAt, sess.UpdatedAt.Add(time.Second))
+	}
+	cutoff := rapid.SampledFrom(candidates).Draw(t, "cutoff")
+
+	// Snapshot paused sessions before pruning to explicitly assert they survive.
+	pausedBefore := make(map[string]PRSession)
+	for k, sess := range sm.model.sessions {
+		if sess.Paused {
+			pausedBefore[k] = sess
+		}
+	}
+
+	gotStats, err := sm.store.PruneRetention(context.Background(), cutoff)
+	if err != nil {
+		t.Fatalf("PruneRetention(%v): %v", cutoff, err)
+	}
+	wantStats := sm.model.pruneRetention(cutoff)
+	if gotStats != wantStats {
+		t.Fatalf("PruneRetention(%v) stats = %+v, want %+v", cutoff, gotStats, wantStats)
+	}
+
+	for ticketURI := range pausedBefore {
+		sess, err := sm.store.GetPRSession(context.Background(), ticketURI)
+		if err != nil {
+			t.Fatalf("paused PR session %q vanished after PruneRetention(%v): %v", ticketURI, cutoff, err)
+		}
+		if !sess.Paused {
+			t.Fatalf("paused PR session %q lost Paused=true after PruneRetention", ticketURI)
+		}
+	}
+	sm.verifyAll(t)
+}
+
+func (sm *storeMachine) Reopen(t *rapid.T) {
+	if sm.dbPath == ":memory:" || sm.reopenCount >= 2 {
+		return
+	}
+	sm.reopenCount++
+	if err := sm.store.Close(); err != nil {
+		t.Fatalf("Close before reopen: %v", err)
+	}
+	sm.store = nil
+	sm.openStore(t, false)
+	sm.verifyAll(t)
+}
+
+func (sm *storeMachine) assertCursorMatches(t *rapid.T, streamKey string) {
+	got, err := sm.store.GetCursor(context.Background(), streamKey)
+	want, ok := sm.model.cursors[streamKey]
+	if !ok {
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetCursor(%q) err = %v, want ErrNotFound", streamKey, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("GetCursor(%q): %v", streamKey, err)
+	}
+	if got.StreamKey != want.StreamKey ||
+		got.Seq != want.Seq ||
+		got.WitnessedAtUS != want.WitnessedAtUS ||
+		!got.UpdatedAt.Equal(want.UpdatedAt) {
+		t.Fatalf("GetCursor(%q) mismatch:\n got: %+v\nwant: %+v", streamKey, got, want)
 	}
 }
 
-func (m *storeStateMachine) Check(t *rapid.T) {
-	for _, key := range m.streamKeys {
-		got, err := m.sut.GetCursor(m.ctx, key)
-		want, exists := m.cursors[key]
-		if !exists {
-			if !errors.Is(err, store.ErrNotFound) {
-				t.Fatalf("GetCursor(%q) = (%+v, %v), want ErrNotFound", key, got, err)
-			}
-			continue
+func (sm *storeMachine) assertPRSessionMatches(t *rapid.T, ticketURI string) {
+	got, err := sm.store.GetPRSession(context.Background(), ticketURI)
+	want, ok := sm.model.sessions[ticketURI]
+	if !ok {
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetPRSession(%q) err = %v, want ErrNotFound", ticketURI, err)
 		}
-		if err != nil || got.Seq != want.seq || got.WitnessedAtUS != want.witnessed {
-			t.Fatalf("GetCursor(%q) = (%+v, %v), want %+v", key, got, err, want)
+		return
+	}
+	if err != nil {
+		t.Fatalf("GetPRSession(%q): unexpected error: %v", ticketURI, err)
+	}
+	if got.TicketURI != want.TicketURI ||
+		got.RepoDID != want.RepoDID ||
+		got.TicketRkey != want.TicketRkey ||
+		got.SessionID != want.SessionID ||
+		got.WorkspacePath != want.WorkspacePath ||
+		got.RunnerKey != want.RunnerKey ||
+		got.LastReviewedHeadOID != want.LastReviewedHeadOID ||
+		got.SummaryCommentRkey != want.SummaryCommentRkey ||
+		got.SummaryCommentURI != want.SummaryCommentURI ||
+		got.Paused != want.Paused ||
+		!got.UpdatedAt.Equal(want.UpdatedAt) {
+		t.Fatalf("GetPRSession(%q) mismatch:\n got: %+v\nwant: %+v", ticketURI, got, want)
+	}
+}
+
+func (sm *storeMachine) assertBodyCommandMatches(t *rapid.T, ticketURI string) {
+	gotCmd, gotCID, err := sm.store.GetTicketBodyCommand(context.Background(), ticketURI)
+	if err != nil {
+		t.Fatalf("GetTicketBodyCommand(%q): %v", ticketURI, err)
+	}
+	wantCmd, ok := sm.model.commands[ticketURI]
+	if !ok {
+		if gotCmd != "" || gotCID != "" {
+			t.Fatalf("GetTicketBodyCommand(%q) = (%q, %q), want empty", ticketURI, gotCmd, gotCID)
 		}
+	} else if gotCmd != wantCmd.CommandSig || gotCID != wantCmd.LastCID {
+		t.Fatalf("GetTicketBodyCommand(%q) = (%q, %q), want (%q, %q)", ticketURI, gotCmd, gotCID, wantCmd.CommandSig, wantCmd.LastCID)
+	}
+}
+
+func (sm *storeMachine) assertConversationMatches(t *rapid.T, sessID string) {
+	got, err := sm.store.GetAgentConversation(context.Background(), sessID)
+	want, ok := sm.model.conversations[sessID]
+	if !ok {
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetAgentConversation(%q) err = %v, want ErrNotFound", sessID, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("GetAgentConversation(%q): %v", sessID, err)
+	}
+	if got.SessionID != want.SessionID ||
+		got.TicketURI != want.TicketURI ||
+		got.Provider != want.Provider ||
+		got.Model != want.Model ||
+		got.MessagesJSON != want.MessagesJSON ||
+		!got.UpdatedAt.Equal(want.UpdatedAt) {
+		t.Fatalf("GetAgentConversation(%q) mismatch:\n got: %+v\nwant: %+v", sessID, got, want)
+	}
+}
+
+func (sm *storeMachine) assertRepoMatches(t *rapid.T, repoDID string) {
+	got, err := sm.store.GetRepo(context.Background(), repoDID)
+	want, ok := sm.model.repos[repoDID]
+	if !ok {
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetRepo(%q) err = %v, want ErrNotFound", repoDID, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("GetRepo(%q): %v", repoDID, err)
+	}
+	if got.RepoDID != want.RepoDID ||
+		got.OwnerDID != want.OwnerDID ||
+		got.Slug != want.Slug ||
+		got.Name != want.Name ||
+		got.KnotHost != want.KnotHost ||
+		got.Visibility != want.Visibility ||
+		!got.UpdatedAt.Equal(want.UpdatedAt) {
+		t.Fatalf("GetRepo(%q) mismatch:\n got: %+v\nwant: %+v", repoDID, got, want)
+	}
+}
+
+func (sm *storeMachine) Check(t *rapid.T) {
+	sm.steps++
+	if sm.steps%12 == 0 {
+		sm.verifyAll(t)
+	}
+}
+
+func (sm *storeMachine) verifyAll(t *rapid.T) {
+	ctx := context.Background()
+
+	for _, streamKey := range sm.streams {
+		sm.assertCursorMatches(t, streamKey)
+	}
+	for _, ticketURI := range sm.tickets {
+		sm.assertPRSessionMatches(t, ticketURI)
+		sm.assertBodyCommandMatches(t, ticketURI)
+	}
+	for _, sessID := range sm.sessions {
+		sm.assertConversationMatches(t, sessID)
+	}
+	for _, repoDID := range sm.repos {
+		sm.assertRepoMatches(t, repoDID)
 	}
 
-	for _, uri := range m.ticketURIs {
-		got, err := m.sut.GetPRSession(m.ctx, uri)
-		want, exists := m.sessions[uri]
-		if !exists {
-			if !errors.Is(err, store.ErrNotFound) {
-				t.Fatalf("GetPRSession(%q) = (%+v, %v), want ErrNotFound", uri, got, err)
-			}
-			continue
+	// Verify processed_events table matches model exactly (status, ticket_uri, updated_at).
+	rows, err := sm.store.db.QueryContext(ctx, `SELECT event_key, event_type, ticket_uri, status, error, updated_at FROM processed_events`)
+	if err != nil {
+		t.Fatalf("query processed_events: %v", err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var key, evType, ticketURI, status, errMsg, updatedAtRaw string
+		if err := rows.Scan(&key, &evType, &ticketURI, &status, &errMsg, &updatedAtRaw); err != nil {
+			t.Fatalf("scan processed_events: %v", err)
 		}
-		if err != nil ||
-			got.RepoDID != want.RepoDID ||
-			got.TicketRkey != want.TicketRkey ||
-			got.SessionID != want.SessionID ||
-			got.WorkspacePath != want.WorkspacePath ||
-			got.RunnerKey != want.RunnerKey ||
-			got.LastReviewedHeadOID != want.LastReviewedHeadOID {
-			t.Fatalf("GetPRSession(%q) = (%+v, %v), want %+v", uri, got, err, want)
+		seen++
+		want, ok := sm.model.events[key]
+		if !ok {
+			t.Fatalf("unexpected row in processed_events: %q", key)
+		}
+		gotUpdated := parseTimestamp(updatedAtRaw)
+		if evType != want.EventType || ticketURI != want.TicketURI || status != want.Status || errMsg != want.Error || !gotUpdated.Equal(want.UpdatedAt) {
+			t.Fatalf("processed_events[%q] mismatch:\n got: (%q,%q,%q,%q,%v)\nwant: (%q,%q,%q,%q,%v)",
+				key, evType, ticketURI, status, errMsg, gotUpdated,
+				want.EventType, want.TicketURI, want.Status, want.Error, want.UpdatedAt)
 		}
 	}
-
-	for _, repoDID := range m.repoDIDs {
-		got, err := m.sut.GetRepo(m.ctx, repoDID)
-		want, exists := m.repos[repoDID]
-		if !exists {
-			if !errors.Is(err, store.ErrNotFound) {
-				t.Fatalf("GetRepo(%q) = (%+v, %v), want ErrNotFound", repoDID, got, err)
-			}
-			continue
-		}
-		if err != nil ||
-			got.OwnerDID != want.ownerDID ||
-			got.Slug != want.slug ||
-			got.Name != want.name ||
-			got.KnotHost != want.knotHost ||
-			got.Visibility != want.visibility {
-			t.Fatalf("GetRepo(%q) = (%+v, %v), want %+v", repoDID, got, err, want)
-		}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err(): %v", err)
+	}
+	if seen != len(sm.model.events) {
+		t.Fatalf("processed_events count = %d, want %d", seen, len(sm.model.events))
 	}
 }
 
 func TestStoreStateMachine(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
-		var sm storeStateMachine
-		sm.init(rt)
-		defer func() { _ = sm.sut.Close() }()
-		rt.Repeat(rapid.StateMachineActions(&sm))
+		sm := &storeMachine{}
+		sm.init(rt, t)
+		defer sm.cleanup()
+		rt.Repeat(rapid.StateMachineActions(sm))
+		sm.verifyAll(rt)
 	})
 }
 
-func TestStoreDiskPersistenceRequeueAndCursorBounds(t *testing.T) {
+func TestStoreCursorMonotonicityAndOverflowProperty(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "thimble.db")
-
-	st, err := store.Open(ctx, dbPath)
+	s, err := Open(ctx, ":memory:")
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("Open(:memory:): %v", err)
 	}
-	if err := st.SaveCursor(ctx, "s", math.MaxInt64+1, 1); err == nil {
-		t.Fatal("expected SaveCursor to reject seq > math.MaxInt64")
-	}
-	if err := st.SaveCursor(ctx, "s", 42, 100); err != nil {
-		t.Fatalf("SaveCursor: %v", err)
-	}
-	if claimed, err := st.ClaimEvent(ctx, "ev:stale", "new_pr", "at://r/t/1"); err != nil || !claimed {
-		t.Fatalf("ClaimEvent = (%v, %v)", claimed, err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	defer s.Close()
 
-	reopened, err := store.Open(ctx, dbPath)
+	iter := 0
+	rapid.Check(t, func(rt *rapid.T) {
+		iter++
+		streamKey := "jetstream-" + string(rune('a'+(iter%26))) + "-" + time.Duration(iter).String()
+		clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		s.now = func() time.Time { return clock }
+
+		var (
+			hasSaved      bool
+			maxSeq        uint64
+			maxWitnessed  int64
+			lastUpdatedAt time.Time
+		)
+
+		steps := rapid.IntRange(1, 25).Draw(rt, "steps")
+		for i := range steps {
+			clock = clock.Add(time.Second)
+			var seq uint64
+			if rapid.IntRange(0, 4).Draw(rt, "overflowRoll") == 0 {
+				seq = uint64(math.MaxInt64) + rapid.Uint64Range(1, 1<<32).Draw(rt, "seqOverflow")
+			} else {
+				seq = rapid.Uint64Range(0, math.MaxInt64).Draw(rt, "seqValid")
+			}
+			witnessed := rapid.Int64().Draw(rt, "witnessed")
+
+			err := s.SaveCursor(ctx, streamKey, seq, witnessed)
+			if seq > math.MaxInt64 {
+				if err == nil {
+					rt.Fatalf("step %d: expected error for seq=%d > MaxInt64", i, seq)
+				}
+			} else {
+				if err != nil {
+					rt.Fatalf("step %d: SaveCursor(%d, %d): %v", i, seq, witnessed, err)
+				}
+				if !hasSaved {
+					hasSaved = true
+					maxSeq = seq
+					maxWitnessed = witnessed
+				} else {
+					if seq > maxSeq {
+						maxSeq = seq
+					}
+					if witnessed > maxWitnessed {
+						maxWitnessed = witnessed
+					}
+				}
+				lastUpdatedAt = clock
+			}
+
+			got, gerr := s.GetCursor(ctx, streamKey)
+			if !hasSaved {
+				if !errors.Is(gerr, ErrNotFound) {
+					rt.Fatalf("step %d: GetCursor err = %v, want ErrNotFound", i, gerr)
+				}
+			} else {
+				if gerr != nil {
+					rt.Fatalf("step %d: GetCursor: %v", i, gerr)
+				}
+				if got.Seq != maxSeq || got.WitnessedAtUS != maxWitnessed || !got.UpdatedAt.Equal(lastUpdatedAt) {
+					rt.Fatalf("step %d: GetCursor = %+v, want seq=%d witnessed=%d updated=%v",
+						i, got, maxSeq, maxWitnessed, lastUpdatedAt)
+				}
+			}
+		}
+	})
+}
+
+func FuzzStoreParsingAndRoundTrip(f *testing.F) {
+	f.Add("2026-06-01T12:00:00.123456789Z", "  My-Repo  ", "Fallback", "public", "cmd:review", "bafy123", `[{"role":"user"}]`)
+	f.Add("not-a-timestamp", "", "  UPPER_NAME ", "", "", "", "")
+	f.Add("", "   ", "", "private", "a\x00b", "cid", "{invalid")
+
+	ctx := context.Background()
+	s, err := Open(ctx, ":memory:")
 	if err != nil {
-		t.Fatalf("re-Open: %v", err)
+		f.Fatalf("Open(:memory:): %v", err)
 	}
-	defer func() { _ = reopened.Close() }()
+	f.Cleanup(func() { _ = s.Close() })
 
-	cur, err := reopened.GetCursor(ctx, "s")
-	if err != nil || cur.Seq != 42 || cur.WitnessedAtUS != 100 {
-		t.Fatalf("reopened cursor = (%+v, %v)", cur, err)
-	}
-	if n, err := reopened.RequeuePendingEvents(ctx); err != nil || n != 1 {
-		t.Fatalf("RequeuePendingEvents = (%d, %v), want (1, nil)", n, err)
-	}
-	if claimed, err := reopened.ClaimEvent(ctx, "ev:stale", "new_pr", "at://r/t/1"); err != nil || !claimed {
-		t.Fatalf("re-claim after restart = (%v, %v), want (true, nil)", claimed, err)
-	}
+	f.Fuzz(func(t *testing.T, rawTS, slug, name, vis, cmdSig, cid, msgs string) {
+		ts := parseTimestamp(rawTS)
+		if !ts.IsZero() {
+			// Round-tripping a valid parsed timestamp must produce an equal instant.
+			reparsed := parseTimestamp(ts.UTC().Format(time.RFC3339Nano))
+			if !reparsed.Equal(ts) {
+				t.Fatalf("parseTimestamp round-trip mismatch: %v vs %v", reparsed, ts)
+			}
+		}
+
+		// SQLite TEXT round-trip invariant for arbitrary UTF-8/byte strings.
+		if err := s.UpsertRepo(ctx, RepoRecord{
+			RepoDID:    "did:plc:fuzz",
+			OwnerDID:   "did:plc:owner",
+			Slug:       slug,
+			Name:       name,
+			KnotHost:   "knot.example",
+			Visibility: vis,
+		}); err != nil {
+			t.Fatalf("UpsertRepo: %v", err)
+		}
+		gotRepo, err := s.GetRepo(ctx, "did:plc:fuzz")
+		if err != nil {
+			t.Fatalf("GetRepo: %v", err)
+		}
+		wantSlug := strings.ToLower(strings.TrimSpace(slug))
+		if wantSlug == "" {
+			wantSlug = strings.ToLower(strings.TrimSpace(name))
+		}
+		wantVis := vis
+		if wantVis == "" {
+			wantVis = "public"
+		}
+		if gotRepo.Slug != wantSlug || gotRepo.Visibility != wantVis || gotRepo.Name != name {
+			t.Fatalf("GetRepo mismatch: got (%q,%q,%q), want (%q,%q,%q)",
+				gotRepo.Slug, gotRepo.Visibility, gotRepo.Name, wantSlug, wantVis, name)
+		}
+
+		if err := s.SetTicketBodyCommand(ctx, "at://fuzz/pull/1", cmdSig, cid); err != nil {
+			t.Fatalf("SetTicketBodyCommand: %v", err)
+		}
+		gotCmd, gotCID, err := s.GetTicketBodyCommand(ctx, "at://fuzz/pull/1")
+		if err != nil {
+			t.Fatalf("GetTicketBodyCommand: %v", err)
+		}
+		if gotCmd != cmdSig || gotCID != cid {
+			t.Fatalf("GetTicketBodyCommand = (%q, %q), want (%q, %q)", gotCmd, gotCID, cmdSig, cid)
+		}
+
+		if err := s.UpsertAgentConversation(ctx, AgentConversation{
+			SessionID:    "sess-fuzz",
+			TicketURI:    "at://fuzz/pull/1",
+			Provider:     "openai",
+			Model:        "gpt-5",
+			MessagesJSON: msgs,
+		}); err != nil {
+			t.Fatalf("UpsertAgentConversation: %v", err)
+		}
+		gotConv, err := s.GetAgentConversation(ctx, "sess-fuzz")
+		if err != nil {
+			t.Fatalf("GetAgentConversation: %v", err)
+		}
+		if gotConv.MessagesJSON != msgs {
+			t.Fatalf("GetAgentConversation MessagesJSON mismatch: got %q, want %q", gotConv.MessagesJSON, msgs)
+		}
+	})
 }
