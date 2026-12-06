@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alyraffauf/thimble/internal/workspace"
 )
@@ -289,8 +290,385 @@ func TestManagerLiteralPathspecsAndTrivialDiffGuards(t *testing.T) {
 		ChangedFiles:  []string{"big.min.js"},
 		AddedLines:    1,
 		DiffTruncated: true,
+		HasPinnedDiff: true,
 	}
 	if trunc.IsTrivialDiff() {
 		t.Fatalf("truncated diff must not qualify as trivial")
+	}
+}
+
+func TestManagerUsesTargetBranchForPolicyAndRejectsMissingPinnedHead(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	target := filepath.Join(tmp, "target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(target, "AGENTS.md"), []byte("Old base policy.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "app.go"), []byte("package app\nvar v = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "add", "-A")
+	gitMust(t, target, "commit", "-m", "v1")
+	oldBase := gitMust(t, target, "rev-parse", "HEAD")
+
+	// Branch PR from oldBase.
+	gitMust(t, target, "checkout", "-b", "feature")
+	if err := os.WriteFile(filepath.Join(target, "app.go"), []byte("package app\nvar v = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "add", "app.go")
+	gitMust(t, target, "commit", "-m", "feature")
+	prHead := gitMust(t, target, "rev-parse", "HEAD")
+
+	// Advance main with updated AGENTS.md policy.
+	gitMust(t, target, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(target, "AGENTS.md"), []byte("Trusted target branch policy.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "add", "AGENTS.md")
+	gitMust(t, target, "commit", "-m", "update policy on main")
+	mainHead := gitMust(t, target, "rev-parse", "HEAD")
+
+	mgr := workspace.NewManager(filepath.Join(tmp, "workspaces"))
+	prep, err := mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:plc:repo-policy",
+		TicketRkey:     "10",
+		TargetCloneURL: target,
+		BaseOID:        oldBase,
+		HeadOID:        prHead,
+		TargetBranch:   "main",
+	})
+	if err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	if prep.PolicyOID != mainHead {
+		t.Fatalf("PolicyOID = %q, want main HEAD %q", prep.PolicyOID, mainHead)
+	}
+	if len(prep.RepoInstructions) != 1 || !strings.Contains(prep.RepoInstructions[0].Content, "Trusted target branch policy.") {
+		t.Fatalf("expected target branch policy, got %+v", prep.RepoInstructions)
+	}
+
+	// Missing pinned HeadOID must fail rather than falling back to a branch tip.
+	_, err = mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:plc:repo-policy",
+		TicketRkey:     "10",
+		TargetCloneURL: target,
+		SourceBranch:   "feature",
+		BaseOID:        oldBase,
+		HeadOID:        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+		TargetBranch:   "main",
+	})
+	if err == nil {
+		t.Fatal("expected error for missing pinned HeadOID, got nil")
+	}
+
+	// Missing target branch must fail instead of falling back to an untrusted base.
+	_, err = mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:plc:repo-policy",
+		TicketRkey:     "10",
+		TargetCloneURL: target,
+		BaseOID:        oldBase,
+		HeadOID:        prHead,
+		TargetBranch:   "does-not-exist",
+	})
+	if err == nil {
+		t.Fatal("expected error for missing TargetBranch, got nil")
+	}
+}
+
+func TestManagerCollisionResistantPathsAndEvictStaleWorktrees(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	target := filepath.Join(tmp, "target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(target, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "add", "a.txt")
+	gitMust(t, target, "commit", "-m", "init")
+	head := gitMust(t, target, "rev-parse", "HEAD")
+
+	mgr := workspace.NewManager(filepath.Join(tmp, "workspaces"))
+	p1, err := mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:web:a_b",
+		TicketRkey:     "1",
+		TargetCloneURL: target,
+		BaseOID:        head,
+		HeadOID:        head,
+		TargetBranch:   "main",
+	})
+	if err != nil {
+		t.Fatalf("Prepare(1) error = %v", err)
+	}
+	p2, err := mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:web:a:b",
+		TicketRkey:     "1",
+		TargetCloneURL: target,
+		BaseOID:        head,
+		HeadOID:        head,
+		TargetBranch:   "main",
+	})
+	if err != nil {
+		t.Fatalf("Prepare(2) error = %v", err)
+	}
+	if p1.Dir == p2.Dir {
+		t.Fatalf("expected distinct worktree dirs for distinct RepoDIDs, both got %q", p1.Dir)
+	}
+
+	// Age p1 past TTL and evict; p2 stays fresh.
+	oldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(p1.Dir, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes(p1): %v", err)
+	}
+	evicted, err := mgr.EvictStaleWorktrees(ctx, 24*time.Hour, nil)
+	if err != nil {
+		t.Fatalf("EvictStaleWorktrees() error = %v", err)
+	}
+	if evicted != 1 {
+		t.Fatalf("evicted = %d, want 1", evicted)
+	}
+	if _, err := os.Stat(p1.Dir); !os.IsNotExist(err) {
+		t.Fatalf("expected p1 evicted, stat err = %v", err)
+	}
+	if _, err := os.Stat(p2.Dir); err != nil {
+		t.Fatalf("expected p2 retained, stat err = %v", err)
+	}
+}
+
+func TestManagerPruneWorkspacesMirrorsBudgetAndForkRefs(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	target := filepath.Join(tmp, "target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(target, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "add", "a.txt")
+	gitMust(t, target, "commit", "-m", "init")
+	baseOID := gitMust(t, target, "rev-parse", "HEAD")
+
+	// Fork with an extra commit on a differently-named branch to exercise wildcard fallback + pr-source cleanup.
+	fork := filepath.Join(tmp, "fork")
+	gitMust(t, tmp, "clone", target, fork)
+	gitMust(t, fork, "checkout", "-b", "fork-feature")
+	if err := os.WriteFile(filepath.Join(fork, "b.txt"), []byte("from fork\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, fork, "add", "b.txt")
+	gitMust(t, fork, "commit", "-m", "fork change")
+	headOID := gitMust(t, fork, "rev-parse", "HEAD")
+
+	wsRoot := filepath.Join(tmp, "workspaces")
+	mgr := workspace.NewManager(wsRoot)
+
+	// Prepare three repos: r1 (old mirror, removed worktree), r2 (middle mirror, removed worktree), r3 (active worktree).
+	p1, err := mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:plc:repo1",
+		TicketRkey:     "1",
+		TargetCloneURL: target,
+		SourceCloneURL: fork,
+		SourceBranch:   "nonexistent-branch",
+		BaseOID:        baseOID,
+		HeadOID:        headOID,
+		TargetBranch:   "main",
+	})
+	if err != nil {
+		t.Fatalf("Prepare(r1): %v", err)
+	}
+	// Verify temporary refs/remotes/pr-source/* refs were pruned from r1's mirror.
+	mirrorsDir := filepath.Join(wsRoot, "mirrors")
+	entries, err := os.ReadDir(mirrorsDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("mirrors entries = %v, err = %v", entries, err)
+	}
+	r1Mirror := filepath.Join(mirrorsDir, entries[0].Name())
+	if refs := gitMust(t, r1Mirror, "for-each-ref", "refs/remotes/pr-source/"); refs != "" {
+		t.Fatalf("expected temporary pr-source refs pruned, got %q", refs)
+	}
+
+	p2, err := mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:plc:repo2",
+		TicketRkey:     "2",
+		TargetCloneURL: target,
+		BaseOID:        baseOID,
+		HeadOID:        baseOID,
+		TargetBranch:   "main",
+	})
+	if err != nil {
+		t.Fatalf("Prepare(r2): %v", err)
+	}
+	p3, err := mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:plc:repo3",
+		TicketRkey:     "3",
+		TargetCloneURL: target,
+		BaseOID:        baseOID,
+		HeadOID:        baseOID,
+		TargetBranch:   "main",
+	})
+	if err != nil {
+		t.Fatalf("Prepare(r3): %v", err)
+	}
+
+	// Remove r1 and r2 worktrees (simulating post-review cleanup); keep r3 active.
+	if err := mgr.RemoveWorktree(ctx, "did:plc:repo1", "1"); err != nil {
+		t.Fatalf("RemoveWorktree(r1): %v", err)
+	}
+	if err := mgr.RemoveWorktree(ctx, "did:plc:repo2", "2"); err != nil {
+		t.Fatalf("RemoveWorktree(r2): %v", err)
+	}
+	// Verify empty parent checkouts dir was cleaned up too.
+	if _, err := os.Stat(filepath.Dir(p1.Dir)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty repo checkouts dir removed for r1, stat err = %v", err)
+	}
+	_ = p2
+
+	// Age r1 mirror past MirrorTTL; keep r2 mirror fresh but older than r3.
+	r2Mirror := filepath.Join(mirrorsDir, filepath.Base(filepath.Dir(p2.Dir))+".git")
+	r3Mirror := filepath.Join(mirrorsDir, filepath.Base(filepath.Dir(p3.Dir))+".git")
+	oldMirrorTime := time.Now().Add(-72 * time.Hour)
+	midMirrorTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(r1Mirror, oldMirrorTime, oldMirrorTime); err != nil {
+		t.Fatalf("Chtimes(r1Mirror): %v", err)
+	}
+	if err := os.Chtimes(r2Mirror, midMirrorTime, midMirrorTime); err != nil {
+		t.Fatalf("Chtimes(r2Mirror): %v", err)
+	}
+
+	// 1. MirrorTTL=24h should evict r1Mirror, keep r2Mirror (fresh), and never touch r3Mirror (active checkout).
+	stats, err := mgr.PruneWorkspaces(ctx, workspace.PruneOptions{
+		WorktreeTTL: 24 * time.Hour,
+		MirrorTTL:   24 * time.Hour,
+		ActiveDirs:  map[string]struct{}{p3.Dir: {}},
+	})
+	if err != nil {
+		t.Fatalf("PruneWorkspaces(TTL): %v", err)
+	}
+	if stats.MirrorsEvicted != 1 {
+		t.Fatalf("MirrorsEvicted = %d, want 1", stats.MirrorsEvicted)
+	}
+	if _, err := os.Stat(r1Mirror); !os.IsNotExist(err) {
+		t.Fatalf("expected r1Mirror evicted, stat err = %v", err)
+	}
+	if _, err := os.Stat(r2Mirror); err != nil {
+		t.Fatalf("expected fresh r2Mirror kept, stat err = %v", err)
+	}
+	if _, err := os.Stat(r3Mirror); err != nil {
+		t.Fatalf("expected active r3Mirror kept, stat err = %v", err)
+	}
+
+	// 2. Tiny MaxWorkspaceBytes=1 forces LRU eviction of remaining idle r2Mirror while keeping active r3Mirror.
+	stats, err = mgr.PruneWorkspaces(ctx, workspace.PruneOptions{
+		MaxWorkspaceBytes: 1,
+		ActiveDirs:        map[string]struct{}{p3.Dir: {}},
+	})
+	if err != nil {
+		t.Fatalf("PruneWorkspaces(Budget): %v", err)
+	}
+	if stats.MirrorsEvicted != 1 || stats.BytesReclaimed <= 0 {
+		t.Fatalf("budget prune stats = %+v, want 1 mirror evicted and bytes > 0", stats)
+	}
+	if _, err := os.Stat(r2Mirror); !os.IsNotExist(err) {
+		t.Fatalf("expected idle r2Mirror evicted by disk budget, stat err = %v", err)
+	}
+	if _, err := os.Stat(r3Mirror); err != nil {
+		t.Fatalf("expected active r3Mirror protected from budget eviction, stat err = %v", err)
+	}
+}
+
+func TestManagerRejectsRefspecInjectionInBranchNames(t *testing.T) {
+	ctx := context.Background()
+	mgr := workspace.NewManager(t.TempDir())
+
+	badBranches := []string{
+		"x:refs/replace/deadbeef",
+		"main~5",
+		"main^1",
+		"feat..bar",
+		"feat@{0}",
+		"-evil",
+		"foo.lock",
+		"feat branch",
+	}
+	for _, bad := range badBranches {
+		if _, err := mgr.Prepare(ctx, workspace.Request{
+			RepoDID:        "did:plc:repo",
+			TicketRkey:     "1",
+			TargetCloneURL: "https://example.invalid/repo.git",
+			SourceBranch:   bad,
+		}); err == nil {
+			t.Fatalf("expected Prepare to reject SourceBranch %q", bad)
+		}
+		if _, err := mgr.Prepare(ctx, workspace.Request{
+			RepoDID:        "did:plc:repo",
+			TicketRkey:     "1",
+			TargetCloneURL: "https://example.invalid/repo.git",
+			TargetBranch:   bad,
+		}); err == nil {
+			t.Fatalf("expected Prepare to reject TargetBranch %q", bad)
+		}
+	}
+}
+
+func TestManagerDoesNotLoadPolicyWithoutTargetBranch(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	target := filepath.Join(tmp, "target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(target, "AGENTS.md"), []byte("UNTRUSTED BASE POLICY"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, ".thimble.toml"), []byte("ignore_paths = [\"app.go\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "app.go"), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "add", ".")
+	gitMust(t, target, "commit", "-m", "base")
+	baseOID := gitMust(t, target, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(target, "app.go"), []byte("package app\n// change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitMust(t, target, "add", "app.go")
+	gitMust(t, target, "commit", "-m", "head")
+	headOID := gitMust(t, target, "rev-parse", "HEAD")
+
+	mgr := workspace.NewManager(filepath.Join(tmp, "ws"))
+	prep, err := mgr.Prepare(ctx, workspace.Request{
+		RepoDID:        "did:plc:repo",
+		TicketRkey:     "no-target-branch",
+		TargetCloneURL: target,
+		BaseOID:        baseOID,
+		HeadOID:        headOID,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if prep.PolicyOID != "" {
+		t.Fatalf("PolicyOID = %q, want empty when TargetBranch is omitted", prep.PolicyOID)
+	}
+	if len(prep.RepoInstructions) != 0 {
+		t.Fatalf("RepoInstructions = %+v, want empty without verified TargetBranch", prep.RepoInstructions)
+	}
+	if len(prep.IgnoredFiles) != 0 || len(prep.ChangedFiles) != 1 || prep.ChangedFiles[0] != "app.go" {
+		t.Fatalf("unexpected filtering without TargetBranch: changed=%v ignored=%v", prep.ChangedFiles, prep.IgnoredFiles)
 	}
 }

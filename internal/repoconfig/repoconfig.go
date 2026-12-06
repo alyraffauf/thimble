@@ -4,16 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/alyraffauf/thimble/internal/gitcmd"
 	"github.com/spf13/viper"
 )
 
@@ -27,6 +25,8 @@ const (
 	maxTotalInstructionBytes = 24 * 1024
 	maxPathInstructionBytes  = 4 * 1024
 	maxSymlinkTargetBytes    = 4 * 1024
+	lsTreeBatchSize          = 64
+	maxLSTreeBytes           = 256 * 1024
 )
 
 // Config holds per-repository review settings parsed from .thimble.toml on the
@@ -65,7 +65,113 @@ type Bundle struct {
 	ConfigError  string
 }
 
-// ParseConfig parses a .thimble.toml document into a normalized Config.
+// CompiledGlob is a pre-parsed, validated glob pattern.
+type CompiledGlob struct {
+	raw        string
+	simple     bool // no '/' and no '**': matches either full path or basename
+	hasGlobStr bool // contains '**' segment
+	segs       []string
+}
+
+// CompileGlob parses and validates a glob pattern once.
+func CompileGlob(pattern string) (CompiledGlob, error) {
+	cleaned := cleanGitPath(strings.TrimSpace(pattern))
+	if cleaned == "" || cleaned == "." {
+		return CompiledGlob{}, fmt.Errorf("empty glob pattern %q", pattern)
+	}
+	if !strings.Contains(cleaned, "/") && !strings.Contains(cleaned, "**") {
+		if _, err := path.Match(cleaned, "x"); err != nil {
+			return CompiledGlob{}, fmt.Errorf("invalid glob pattern %q: %w", pattern, err)
+		}
+		return CompiledGlob{raw: cleaned, simple: true}, nil
+	}
+	segs := strings.Split(cleaned, "/")
+	hasDoublestar := false
+	for _, seg := range segs {
+		if seg == "**" {
+			hasDoublestar = true
+			continue
+		}
+		if _, err := path.Match(seg, "x"); err != nil {
+			return CompiledGlob{}, fmt.Errorf("invalid glob pattern %q: %w", pattern, err)
+		}
+	}
+	return CompiledGlob{
+		raw:        cleaned,
+		hasGlobStr: hasDoublestar,
+		segs:       segs,
+	}, nil
+}
+
+// Match reports whether Git slash-separated filePath matches the compiled glob.
+// Edge whitespace in filePath is preserved so filenames with leading/trailing
+// spaces are not altered.
+func (g CompiledGlob) Match(filePath string) bool {
+	cleaned := cleanGitPath(filePath)
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	if g.simple {
+		if ok, _ := path.Match(g.raw, cleaned); ok {
+			return true
+		}
+		ok, _ := path.Match(g.raw, path.Base(cleaned))
+		return ok
+	}
+	fSegs := strings.Split(cleaned, "/")
+	if !g.hasGlobStr {
+		if len(g.segs) != len(fSegs) {
+			return false
+		}
+		for i := range g.segs {
+			ok, _ := path.Match(g.segs[i], fSegs[i])
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return matchSegmentsRolling(g.segs, fSegs)
+}
+
+func cleanGitPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	return strings.TrimPrefix(path.Clean(p), "./")
+}
+
+// matchSegmentsRolling matches glob segments containing "**" using O(len(fSegs))
+// rolling boolean slices instead of a 2D DP matrix.
+func matchSegmentsRolling(pSegs, fSegs []string) bool {
+	n := len(fSegs)
+	prev := make([]bool, n+1)
+	curr := make([]bool, n+1)
+	prev[0] = true
+
+	for _, pSeg := range pSegs {
+		clear(curr)
+		if pSeg == "**" {
+			curr[0] = prev[0]
+			for j := 1; j <= n; j++ {
+				curr[j] = prev[j] || curr[j-1]
+			}
+		} else {
+			for j := 1; j <= n; j++ {
+				if prev[j-1] {
+					if ok, _ := path.Match(pSeg, fSegs[j-1]); ok {
+						curr[j] = true
+					}
+				}
+			}
+		}
+		prev, curr = curr, prev
+	}
+	return prev[n]
+}
+
+// ParseConfig parses a .thimble.toml document into a normalized Config,
+// validating glob patterns up front.
 func ParseConfig(raw []byte) (Config, error) {
 	if len(raw) > maxConfigFileBytes {
 		return Config{}, fmt.Errorf("%s exceeds %d byte limit", ConfigFileName, maxConfigFileBytes)
@@ -86,9 +192,13 @@ func ParseConfig(raw []byte) (Config, error) {
 	cleanedIgnores := make([]string, 0, len(cfg.IgnorePaths))
 	for _, p := range cfg.IgnorePaths {
 		p = strings.TrimSpace(p)
-		if p != "" {
-			cleanedIgnores = append(cleanedIgnores, p)
+		if p == "" {
+			continue
 		}
+		if _, err := CompileGlob(p); err != nil {
+			return Config{}, fmt.Errorf("ignore_paths: %w", err)
+		}
+		cleanedIgnores = append(cleanedIgnores, p)
 	}
 	cfg.IgnorePaths = cleanedIgnores
 
@@ -99,8 +209,12 @@ func ParseConfig(raw []byte) (Config, error) {
 		if rule.Path == "" || rule.Instructions == "" {
 			continue
 		}
+		if _, err := CompileGlob(rule.Path); err != nil {
+			return Config{}, fmt.Errorf("path_instructions: %w", err)
+		}
 		if len(rule.Instructions) > maxPathInstructionBytes {
-			rule.Instructions = trimUTF8(rule.Instructions, maxPathInstructionBytes) + "\n...[truncated]"
+			clipped, _ := gitcmd.ClipUTF8(rule.Instructions, maxPathInstructionBytes)
+			rule.Instructions = clipped + "\n...[truncated]"
 		}
 		cleanedRules = append(cleanedRules, rule)
 	}
@@ -111,64 +225,34 @@ func ParseConfig(raw []byte) (Config, error) {
 // MatchGlob reports whether Git slash-separated filePath matches pattern.
 // Patterns support '*', '?', and '**' (matching zero or more path segments).
 // Patterns without '/' or '**' match either the full path or the basename.
-// Backslashes in filePath are preserved as literal filename characters.
+// Backslashes and edge whitespace in filePath are preserved literally.
 func MatchGlob(pattern, filePath string) bool {
-	pattern = strings.TrimPrefix(path.Clean(strings.TrimSpace(pattern)), "./")
-	filePath = strings.TrimPrefix(path.Clean(strings.TrimSpace(filePath)), "./")
-	if pattern == "" || pattern == "." || filePath == "" || filePath == "." {
+	compiled, err := CompileGlob(pattern)
+	if err != nil {
 		return false
 	}
-
-	if !strings.Contains(pattern, "/") && !strings.Contains(pattern, "**") {
-		if ok, _ := path.Match(pattern, filePath); ok {
-			return true
-		}
-		ok, _ := path.Match(pattern, path.Base(filePath))
-		return ok
-	}
-
-	pSegs := strings.Split(pattern, "/")
-	fSegs := strings.Split(filePath, "/")
-	return matchSegments(pSegs, fSegs)
-}
-
-func matchSegments(pSegs, fSegs []string) bool {
-	m, n := len(pSegs), len(fSegs)
-	dp := make([][]bool, m+1)
-	for i := range dp {
-		dp[i] = make([]bool, n+1)
-	}
-	dp[0][0] = true
-	for i := 1; i <= m; i++ {
-		if pSegs[i-1] == "**" {
-			dp[i][0] = dp[i-1][0]
-		}
-	}
-	for i := 1; i <= m; i++ {
-		for j := 1; j <= n; j++ {
-			if pSegs[i-1] == "**" {
-				// '**' matches zero segments (dp[i-1][j]) or consumes one segment (dp[i][j-1]).
-				dp[i][j] = dp[i-1][j] || dp[i][j-1]
-				continue
-			}
-			if ok, _ := path.Match(pSegs[i-1], fSegs[j-1]); ok {
-				dp[i][j] = dp[i-1][j-1]
-			}
-		}
-	}
-	return dp[m][n]
+	return compiled.Match(filePath)
 }
 
 // FilterPaths splits filePaths into included and ignored lists according to
-// ignorePatterns.
+// ignorePatterns, compiling each pattern once.
 func FilterPaths(filePaths, ignorePatterns []string) (included, ignored []string) {
 	if len(ignorePatterns) == 0 {
 		return append([]string(nil), filePaths...), nil
 	}
+	compiled := make([]CompiledGlob, 0, len(ignorePatterns))
+	for _, pat := range ignorePatterns {
+		if cg, err := CompileGlob(pat); err == nil {
+			compiled = append(compiled, cg)
+		}
+	}
+	if len(compiled) == 0 {
+		return append([]string(nil), filePaths...), nil
+	}
 	for _, fp := range filePaths {
 		matched := false
-		for _, pat := range ignorePatterns {
-			if MatchGlob(pat, fp) {
+		for _, cg := range compiled {
+			if cg.Match(fp) {
 				matched = true
 				break
 			}
@@ -183,16 +267,20 @@ func FilterPaths(filePaths, ignorePatterns []string) (included, ignored []string
 }
 
 // MatchPathInstructions returns all path_instructions rules that match at least
-// one file in changedFiles.
+// one file in changedFiles, compiling each rule pattern once.
 func MatchPathInstructions(rules []PathInstruction, changedFiles []string) []MatchedPathInstruction {
 	if len(rules) == 0 || len(changedFiles) == 0 {
 		return nil
 	}
 	var out []MatchedPathInstruction
 	for _, rule := range rules {
+		cg, err := CompileGlob(rule.Path)
+		if err != nil {
+			continue
+		}
 		var matched []string
 		for _, fp := range changedFiles {
-			if MatchGlob(rule.Path, fp) {
+			if cg.Match(fp) {
 				matched = append(matched, fp)
 			}
 		}
@@ -215,7 +303,7 @@ func CandidateInstructionPaths(changedFiles []string) []string {
 	dirSet := make(map[string]struct{})
 	var dirs []string
 	for _, fp := range changedFiles {
-		clean := strings.TrimPrefix(path.Clean(strings.TrimSpace(fp)), "./")
+		clean := cleanGitPath(fp)
 		for dir := path.Dir(clean); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
 			if _, ok := dirSet[dir]; !ok {
 				dirSet[dir] = struct{}{}
@@ -237,6 +325,12 @@ func CandidateInstructionPaths(changedFiles []string) []string {
 	return candidates
 }
 
+type treeEntry struct {
+	mode string
+	oid  string
+	size int64
+}
+
 // LoadFromGit reads .thimble.toml and AGENTS.md/CLAUDE.md files exclusively
 // from git ref (the verified target branch commit) so PR head edits cannot
 // tamper with review rules or ignore lists.
@@ -247,8 +341,16 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 	}
 
 	var bundle Bundle
-	if rawCfg, truncated, ok := readGitFileBounded(ctx, repoDir, ref, ConfigFileName, maxConfigFileBytes); ok {
-		if truncated {
+	// 1. Load .thimble.toml first so ignore_paths can filter changedFiles before
+	// scanning nested instruction directories.
+	cfgEntries, err := gitTreeEntriesBatch(ctx, repoDir, ref, []string{ConfigFileName})
+	if err != nil {
+		bundle.ConfigError = fmt.Sprintf("read %s metadata: %v", ConfigFileName, err)
+	} else if entry, found := cfgEntries[ConfigFileName]; found {
+		rawCfg, truncated, err := readGitEntryBounded(ctx, repoDir, ref, ConfigFileName, entry, maxConfigFileBytes)
+		if err != nil {
+			bundle.ConfigError = fmt.Sprintf("read %s: %v", ConfigFileName, err)
+		} else if truncated {
 			bundle.ConfigError = fmt.Sprintf("%s exceeds %d byte limit", ConfigFileName, maxConfigFileBytes)
 		} else {
 			cfg, err := ParseConfig(rawCfg)
@@ -260,18 +362,42 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 		}
 	}
 
+	relevantFiles, _ := FilterPaths(changedFiles, bundle.Config.IgnorePaths)
+	candidates := CandidateInstructionPaths(relevantFiles)
+
+	// 2. Discover which candidate docs actually exist in batched ls-tree calls
+	// instead of spawning one git subprocess per candidate.
+	existing := make(map[string]treeEntry)
+	for i := 0; i < len(candidates); i += lsTreeBatchSize {
+		end := min(i+lsTreeBatchSize, len(candidates))
+		batch, berr := gitTreeEntriesBatch(ctx, repoDir, ref, candidates[i:end])
+		if berr != nil {
+			if bundle.ConfigError == "" {
+				bundle.ConfigError = fmt.Sprintf("list repository instruction docs: %v", berr)
+			}
+			break
+		}
+		for k, v := range batch {
+			existing[k] = v
+		}
+	}
+
 	seenHashes := make(map[[32]byte]struct{})
 	totalBytes := 0
-	for _, rel := range CandidateInstructionPaths(changedFiles) {
+	for _, rel := range candidates {
 		if totalBytes >= maxTotalInstructionBytes {
 			break
+		}
+		entry, ok := existing[rel]
+		if !ok {
+			continue
 		}
 		budget := maxInstructionFileBytes
 		if remaining := maxTotalInstructionBytes - totalBytes; remaining < budget {
 			budget = remaining
 		}
-		raw, truncated, ok := readGitFileBounded(ctx, repoDir, ref, rel, budget)
-		if !ok {
+		raw, truncated, err := readGitEntryBounded(ctx, repoDir, ref, rel, entry, budget)
+		if err != nil {
 			continue
 		}
 		content := strings.TrimSpace(string(raw))
@@ -285,7 +411,7 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 		seenHashes[sum] = struct{}{}
 
 		if len(content) > budget {
-			content = trimUTF8(content, budget)
+			content, _ = gitcmd.ClipUTF8(content, budget)
 			truncated = true
 		}
 		totalBytes += len(content)
@@ -299,65 +425,80 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 	return bundle
 }
 
-// readGitFileBounded reads up to maxBytes of a regular file from ref:relPath,
-// following in-repo symlinks up to 3 hops without escaping the repository tree
-// and without buffering oversized blobs into memory.
-func readGitFileBounded(ctx context.Context, repoDir, ref, relPath string, maxBytes int) ([]byte, bool, bool) {
+// readGitEntryBounded reads up to maxBytes of a tree entry, following in-repo
+// symlinks up to 3 hops without escaping the repository tree.
+func readGitEntryBounded(ctx context.Context, repoDir, ref, relPath string, entry treeEntry, maxBytes int) ([]byte, bool, error) {
 	current := relPath
+	curEntry := entry
+	env := gitcmd.Env()
 	for hop := 0; hop < 4; hop++ {
-		mode, oid, size, ok := gitTreeEntry(ctx, repoDir, ref, current)
-		if !ok {
-			return nil, false, false
-		}
-		if mode == "120000" {
-			if size > maxSymlinkTargetBytes {
-				return nil, false, false
+		if curEntry.mode == "120000" {
+			if curEntry.size > maxSymlinkTargetBytes {
+				return nil, false, fmt.Errorf("symlink target %q exceeds %d bytes", current, maxSymlinkTargetBytes)
 			}
-			data, _, err := runGitBytesBounded(ctx, repoDir, maxSymlinkTargetBytes, "cat-file", "blob", oid)
+			data, _, err := gitcmd.RunCapped(ctx, repoDir, env, maxSymlinkTargetBytes, "cat-file", "blob", curEntry.oid)
 			if err != nil {
-				return nil, false, false
+				return nil, false, err
 			}
 			target := strings.TrimSpace(string(data))
 			if target == "" || strings.HasPrefix(target, "/") {
-				return nil, false, false
+				return nil, false, fmt.Errorf("invalid symlink target %q", target)
 			}
 			resolved := path.Clean(path.Join(path.Dir(current), target))
 			if resolved == "." || resolved == ".." || strings.HasPrefix(resolved, "../") {
-				return nil, false, false
+				return nil, false, fmt.Errorf("symlink %q escapes repository", current)
+			}
+			nextEntries, err := gitTreeEntriesBatch(ctx, repoDir, ref, []string{resolved})
+			if err != nil {
+				return nil, false, err
+			}
+			next, ok := nextEntries[resolved]
+			if !ok {
+				return nil, false, os.ErrNotExist
 			}
 			current = resolved
+			curEntry = next
 			continue
 		}
-		data, hitCap, err := runGitBytesBounded(ctx, repoDir, maxBytes, "cat-file", "blob", oid)
+		data, hitCap, err := gitcmd.RunCapped(ctx, repoDir, env, maxBytes, "cat-file", "blob", curEntry.oid)
 		if err != nil {
-			return nil, false, false
+			return nil, false, err
 		}
-		truncated := hitCap || (size >= 0 && size > int64(maxBytes))
+		truncated := hitCap || (curEntry.size >= 0 && curEntry.size > int64(maxBytes))
 		if truncated {
-			data = []byte(trimUTF8(string(data), maxBytes))
+			clipped, _ := gitcmd.ClipUTF8(string(data), maxBytes)
+			data = []byte(clipped)
 		}
-		return data, truncated, true
+		return data, truncated, nil
 	}
-	return nil, false, false
+	return nil, false, fmt.Errorf("symlink loop resolving %q", relPath)
 }
 
-func gitTreeEntry(ctx context.Context, repoDir, ref, relPath string) (mode, oid string, size int64, ok bool) {
-	out, _, err := runGitBytesBounded(ctx, repoDir, 8*1024, "--literal-pathspecs", "ls-tree", "-l", "-z", ref, "--", relPath)
-	if err != nil || len(out) == 0 {
-		return "", "", 0, false
+func gitTreeEntriesBatch(ctx context.Context, repoDir, ref string, relPaths []string) (map[string]treeEntry, error) {
+	if len(relPaths) == 0 {
+		return nil, nil
 	}
+	args := make([]string, 0, 5+len(relPaths))
+	args = append(args, "--literal-pathspecs", "ls-tree", "-l", "-z", ref, "--")
+	args = append(args, relPaths...)
+
+	out, _, err := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), maxLSTreeBytes, args...)
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]treeEntry, len(relPaths))
 	for _, entry := range bytes.Split(out, []byte{0}) {
 		if len(entry) == 0 {
 			continue
 		}
 		// Format: "<mode> <type> <oid> <size>\t<path>"
 		meta, entryPath, found := bytes.Cut(entry, []byte{'\t'})
-		if !found || string(entryPath) != relPath {
+		if !found {
 			continue
 		}
 		fields := strings.Fields(string(meta))
 		if len(fields) != 4 || fields[1] != "blob" {
-			return "", "", 0, false
+			continue
 		}
 		parsedSize := int64(-1)
 		if fields[3] != "-" {
@@ -365,55 +506,11 @@ func gitTreeEntry(ctx context.Context, repoDir, ref, relPath string) (mode, oid 
 				parsedSize = n
 			}
 		}
-		return fields[0], fields[2], parsedSize, true
-	}
-	return "", "", 0, false
-}
-
-func runGitBytesBounded(ctx context.Context, dir string, maxBytes int, args ...string) ([]byte, bool, error) {
-	cmdCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	cmd := exec.CommandContext(cmdCtx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, false, err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, false, err
-	}
-
-	limit := int64(maxBytes) + 1
-	data, readErr := io.ReadAll(io.LimitReader(stdoutPipe, limit))
-	truncated := len(data) > maxBytes
-	if truncated {
-		data = data[:maxBytes]
-		cancel()
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil && !truncated {
-		return nil, false, readErr
-	}
-	if waitErr != nil && !truncated {
-		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, false, ctx.Err()
+		entries[string(entryPath)] = treeEntry{
+			mode: fields[0],
+			oid:  fields[2],
+			size: parsedSize,
 		}
-		return nil, false, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), waitErr, strings.TrimSpace(stderr.String()))
 	}
-	return data, truncated, nil
-}
-
-func trimUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	end := maxBytes
-	for end > 0 && (s[end]&0xC0) == 0x80 {
-		end--
-	}
-	return s[:end]
+	return entries, nil
 }

@@ -2,23 +2,33 @@ package workspace
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/alyraffauf/thimble/internal/filelock"
+	"github.com/alyraffauf/thimble/internal/gitcmd"
 	"github.com/alyraffauf/thimble/internal/repoconfig"
 )
 
 const (
-	defaultMaxDiffBytes = 64 * 1024
-	trivialMaxDiffLines = 20
+	defaultMaxDiffBytes  = 64 * 1024
+	maxDiffStatBytes     = 64 * 1024
+	maxDiffNumstatBytes  = 512 * 1024
+	maxDiffNameListBytes = 512 * 1024
+	pathspecChunkSize    = 200
+	trivialMaxDiffLines  = 20
 )
 
 // Request identifies the repository and commits to check out for a PR review.
@@ -37,11 +47,14 @@ type Request struct {
 // Prepared describes a checked-out PR worktree ready for a review session.
 type Prepared struct {
 	Dir                  string
-	BaseOID              string
+	BaseOID              string // effective comparison base (merge-base when available)
+	PatchBaseOID         string // raw base OID from patch/target before merge-base
+	PolicyOID            string // verified target-branch commit used for .thimble.toml and AGENTS.md
 	HeadOID              string
 	DiffStat             string
 	DiffPatch            string
 	DiffTruncated        bool
+	HasPinnedDiff        bool
 	ChangedFiles         []string
 	IgnoredFiles         []string
 	AddedLines           int
@@ -57,10 +70,10 @@ type Prepared struct {
 }
 
 // IsTrivialDiff reports whether the non-ignored PR diff is small enough
-// (complete stats, untruncated patch, at most 1 file and 20 added+deleted lines)
-// to omit the walkthrough by default.
+// (generated diff, complete stats, untruncated patch, at most 1 file and 20
+// added+deleted lines) to omit the walkthrough by default.
 func (p Prepared) IsTrivialDiff() bool {
-	if p.StatsUnknown || p.DiffTruncated {
+	if !p.HasPinnedDiff || p.StatsUnknown || p.DiffTruncated {
 		return false
 	}
 	return len(p.ChangedFiles) <= 1 && p.AddedLines+p.DeletedLines <= trivialMaxDiffLines
@@ -75,50 +88,88 @@ type Manager struct {
 	locks map[string]*sync.Mutex
 }
 
-// NewManager creates a workspace Manager rooted at workspacesDir.
+// NewManager creates a workspace Manager rooted at workspacesDir, normalizing
+// relative paths to an absolute path once at construction.
 func NewManager(workspacesDir string) *Manager {
+	root := strings.TrimSpace(workspacesDir)
+	if root != "" {
+		if abs, err := filepath.Abs(root); err == nil {
+			root = abs
+		}
+	}
 	return &Manager{
-		root:         workspacesDir,
+		root:         root,
 		maxDiffBytes: defaultMaxDiffBytes,
 		locks:        make(map[string]*sync.Mutex),
 	}
 }
 
-func (m *Manager) repoLock(repoDID string) *sync.Mutex {
+func (m *Manager) acquireMirrorLock(ctx context.Context, repoDID string) (func(), error) {
+	return m.acquireMirrorLockBySegment(ctx, collisionResistantSegment(repoDID))
+}
+
+func (m *Manager) acquireMirrorLockBySegment(ctx context.Context, repoSeg string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lockDir := filepath.Join(m.root, "locks")
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create mirror lock dir: %w", err)
+	}
+	lockPath := filepath.Join(lockDir, "mirror-"+repoSeg+".lock")
+	release, err := filelock.Acquire(ctx, lockPath, 0o600)
+	if err != nil {
+		if errors.Is(err, filelock.ErrUnsupported) {
+			// Fall back to in-process lock only when platform lacks flock.
+			lk := m.inProcessRepoLock(repoSeg)
+			lk.Lock()
+			return lk.Unlock, nil
+		}
+		return nil, fmt.Errorf("acquire mirror lock for %s: %w", repoSeg, err)
+	}
+	return release, nil
+}
+
+func (m *Manager) inProcessRepoLock(repoSeg string) *sync.Mutex {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	lk, ok := m.locks[repoDID]
+	lk, ok := m.locks[repoSeg]
 	if !ok {
 		lk = &sync.Mutex{}
-		m.locks[repoDID] = lk
+		m.locks[repoSeg] = lk
 	}
 	return lk
 }
 
-// CheckoutDir returns the deterministic worktree directory for a PR.
+// CheckoutDir returns the deterministic, collision-resistant worktree directory for a PR.
 func (m *Manager) CheckoutDir(repoDID, ticketRkey string) string {
-	return filepath.Join(m.root, "checkouts", sanitizePathSegment(repoDID), sanitizePathSegment(ticketRkey))
+	return filepath.Join(m.root, "checkouts", collisionResistantSegment(repoDID), collisionResistantSegment(ticketRkey))
 }
 
 func (m *Manager) mirrorDir(repoDID string) string {
-	return filepath.Join(m.root, "mirrors", sanitizePathSegment(repoDID)+".git")
+	return filepath.Join(m.root, "mirrors", collisionResistantSegment(repoDID)+".git")
 }
 
 // Prepare fetches the target (and optional fork) repository into a cached bare
 // mirror, checks out the PR head commit into a deterministic worktree, and
 // computes the diff against base.
 func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
-	if strings.TrimSpace(req.RepoDID) == "" || strings.TrimSpace(req.TicketRkey) == "" {
-		return Prepared{}, errors.New("workspace request requires RepoDID and TicketRkey")
-	}
-	if strings.TrimSpace(req.TargetCloneURL) == "" {
-		return Prepared{}, errors.New("workspace request requires TargetCloneURL")
-	}
+	req.RepoDID = strings.TrimSpace(req.RepoDID)
+	req.TicketRkey = strings.TrimSpace(req.TicketRkey)
+	req.TargetCloneURL = strings.TrimSpace(req.TargetCloneURL)
+	req.SourceCloneURL = strings.TrimSpace(req.SourceCloneURL)
 	req.BaseOID = strings.TrimSpace(req.BaseOID)
 	req.HeadOID = strings.TrimSpace(req.HeadOID)
 	req.PrevHeadOID = strings.TrimSpace(req.PrevHeadOID)
 	req.TargetBranch = strings.TrimSpace(req.TargetBranch)
 	req.SourceBranch = strings.TrimSpace(req.SourceBranch)
+
+	if req.RepoDID == "" || req.TicketRkey == "" {
+		return Prepared{}, errors.New("workspace request requires RepoDID and TicketRkey")
+	}
+	if req.TargetCloneURL == "" {
+		return Prepared{}, errors.New("workspace request requires TargetCloneURL")
+	}
 	if req.BaseOID != "" && !isValidHexOID(req.BaseOID) {
 		return Prepared{}, fmt.Errorf("invalid BaseOID %q", req.BaseOID)
 	}
@@ -128,128 +179,184 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 	if req.PrevHeadOID != "" && !isValidHexOID(req.PrevHeadOID) {
 		return Prepared{}, fmt.Errorf("invalid PrevHeadOID %q", req.PrevHeadOID)
 	}
-	if strings.HasPrefix(req.TargetBranch, "-") || strings.HasPrefix(req.SourceBranch, "-") {
-		return Prepared{}, errors.New("branch names must not start with '-'")
+	if req.TargetBranch != "" && !isValidBranchName(req.TargetBranch) {
+		return Prepared{}, fmt.Errorf("invalid TargetBranch %q", req.TargetBranch)
+	}
+	if req.SourceBranch != "" && !isValidBranchName(req.SourceBranch) {
+		return Prepared{}, fmt.Errorf("invalid SourceBranch %q", req.SourceBranch)
 	}
 
-	lk := m.repoLock(req.RepoDID)
-	lk.Lock()
-	defer lk.Unlock()
-
+	// Hold the mirror lock ONLY while mutating the shared mirror and syncing
+	// the worktree. Release it before loading policy or computing diffs from
+	// immutable commit OIDs so concurrent reviews on the same repo do not stall.
 	mirror := m.mirrorDir(req.RepoDID)
-	if err := m.ensureMirror(ctx, mirror, req.TargetCloneURL); err != nil {
-		return Prepared{}, err
-	}
+	checkout := m.CheckoutDir(req.RepoDID, req.TicketRkey)
 
-	// Fetch latest target refs.
-	if _, err := runGit(ctx, mirror, "fetch", "--prune", "origin"); err != nil {
-		return Prepared{}, fmt.Errorf("fetch target repo %q: %w", req.TargetCloneURL, err)
-	}
+	var (
+		targetBranchOID string
+		resolvedHead    string
+		baseRef         string
+		prevHeadReady   bool
+	)
 
-	// Resolve verified target-branch commit from the target origin mirror for
-	// trusted repository policy loading (.thimble.toml, AGENTS.md, CLAUDE.md).
-	targetBranchOID := ""
-	if req.TargetBranch != "" {
-		for _, candidate := range []string{"refs/heads/" + req.TargetBranch, "refs/remotes/origin/" + req.TargetBranch} {
-			if oid, err := runGit(ctx, mirror, "rev-parse", "--verify", "--", candidate+"^{commit}"); err == nil {
-				targetBranchOID = strings.TrimSpace(oid)
-				break
+	if err := func() error {
+		unlockMirror, err := m.acquireMirrorLock(ctx, req.RepoDID)
+		if err != nil {
+			return err
+		}
+		defer unlockMirror()
+
+		freshClone, err := m.ensureMirror(ctx, mirror, req.TargetCloneURL)
+		if err != nil {
+			return err
+		}
+		if !freshClone {
+			if _, err := runGit(ctx, mirror, "fetch", "--prune", "origin"); err != nil {
+				return fmt.Errorf("fetch target repo %q: %w", req.TargetCloneURL, err)
 			}
 		}
-	}
 
-	// Ensure HeadOID exists in the mirror.
-	if req.HeadOID != "" && !objectExists(ctx, mirror, req.HeadOID) {
-		fetched := false
-		if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "origin", req.HeadOID); err == nil && objectExists(ctx, mirror, req.HeadOID) {
-			fetched = true
-		}
-		if !fetched && req.SourceCloneURL != "" {
-			if req.SourceBranch != "" {
-				_, _ = runGit(ctx, mirror, "fetch", "--no-tags", req.SourceCloneURL, "refs/heads/"+req.SourceBranch)
+		// Resolve verified target-branch commit from the target origin mirror
+		// for trusted repository policy loading (.thimble.toml, AGENTS.md, CLAUDE.md).
+		// Note: do NOT pass "--" before "<ref>^{commit}", as git rev-parse
+		// treats arguments after "--" as file paths and rejects them.
+		if req.TargetBranch != "" {
+			for _, candidate := range []string{"refs/heads/" + req.TargetBranch, "refs/remotes/origin/" + req.TargetBranch} {
+				if oid, rerr := runGit(ctx, mirror, "rev-parse", "--verify", "--end-of-options", candidate+"^{commit}"); rerr == nil {
+					targetBranchOID = strings.TrimSpace(oid)
+					break
+				}
 			}
-			if !objectExists(ctx, mirror, req.HeadOID) {
-				_, _ = runGit(ctx, mirror, "fetch", "--no-tags", req.SourceCloneURL, req.HeadOID)
-			}
-			if !objectExists(ctx, mirror, req.HeadOID) {
-				_, _ = runGit(ctx, mirror, "fetch", "--no-tags", req.SourceCloneURL, "+refs/heads/*:refs/remotes/pr-source/*")
+			if targetBranchOID == "" {
+				return fmt.Errorf("resolve target branch %q commit in %s", req.TargetBranch, req.TargetCloneURL)
 			}
 		}
-	}
 
-	headRef := req.HeadOID
-	if headRef == "" || !objectExists(ctx, mirror, headRef) {
-		if req.SourceCloneURL != "" && req.SourceBranch != "" {
-			if _, err := runGit(ctx, mirror, "fetch", "--no-tags", req.SourceCloneURL, "refs/heads/"+req.SourceBranch); err == nil {
-				if oid, rerr := runGit(ctx, mirror, "rev-parse", "FETCH_HEAD"); rerr == nil {
-					headRef = strings.TrimSpace(oid)
+		// Resolve head commit: if an explicit HeadOID is requested, never
+		// silently substitute a branch tip if that commit cannot be fetched.
+		headRef := req.HeadOID
+		if headRef != "" {
+			if !objectExists(ctx, mirror, headRef) {
+				if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "origin", headRef); err != nil || !objectExists(ctx, mirror, headRef) {
+					if req.SourceCloneURL != "" {
+						if req.SourceBranch != "" {
+							_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "refs/heads/"+req.SourceBranch)
+						}
+						if !objectExists(ctx, mirror, headRef) {
+							_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, headRef)
+						}
+						if !objectExists(ctx, mirror, headRef) {
+							_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "+refs/heads/*:refs/remotes/pr-source/*")
+						}
+					}
+				}
+			}
+			if !objectExists(ctx, mirror, headRef) {
+				return fmt.Errorf("pinned PR head commit %q not found after fetching target and source repos", headRef)
+			}
+		} else {
+			if req.SourceCloneURL != "" && req.SourceBranch != "" {
+				if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "refs/heads/"+req.SourceBranch); err == nil {
+					if oid, rerr := runGit(ctx, mirror, "rev-parse", "FETCH_HEAD"); rerr == nil {
+						headRef = strings.TrimSpace(oid)
+					}
+				}
+			}
+			if headRef == "" || !objectExists(ctx, mirror, headRef) {
+				return fmt.Errorf("could not resolve PR head commit from source branch %q in %s", req.SourceBranch, req.TargetCloneURL)
+			}
+		}
+
+		baseRef = req.BaseOID
+		if baseRef == "" {
+			baseRef = targetBranchOID
+		} else if !objectExists(ctx, mirror, baseRef) {
+			if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "origin", baseRef); err != nil || !objectExists(ctx, mirror, baseRef) {
+				if targetBranchOID != "" {
+					baseRef = targetBranchOID
 				}
 			}
 		}
-	}
-	if headRef == "" {
-		return Prepared{}, fmt.Errorf("could not resolve PR head commit %q in %s", req.HeadOID, req.TargetCloneURL)
-	}
-	if !objectExists(ctx, mirror, headRef) {
-		return Prepared{}, fmt.Errorf("PR head commit %q not found after fetching target and source repos", headRef)
-	}
+		if baseRef == "" || !objectExists(ctx, mirror, baseRef) {
+			return fmt.Errorf("could not resolve PR base commit %q (target branch %q)", req.BaseOID, req.TargetBranch)
+		}
 
-	baseRef := req.BaseOID
-	if baseRef == "" || !objectExists(ctx, mirror, baseRef) {
-		baseRef = targetBranchOID
-	}
+		if err := m.syncWorktree(ctx, mirror, checkout, headRef); err != nil {
+			return err
+		}
+		// Remove any temporary fork refs created by the wildcard fallback fetch
+		// so unreachable fork commits can be reclaimed by git GC.
+		pruneTempForkRefs(ctx, mirror)
 
-	checkout := m.CheckoutDir(req.RepoDID, req.TicketRkey)
-	if err := m.syncWorktree(ctx, mirror, checkout, headRef); err != nil {
+		// Touch checkout and mirror mtimes so eviction tracks active usage accurately.
+		now := time.Now()
+		_ = os.Chtimes(checkout, now, now)
+		_ = os.Chtimes(mirror, now, now)
+
+		headOut, err := runGit(ctx, checkout, "rev-parse", "HEAD")
+		if err != nil {
+			return fmt.Errorf("resolve checked-out HEAD: %w", err)
+		}
+		resolvedHead = strings.TrimSpace(headOut)
+
+		// Fetch previous head while holding the mirror lock if needed for interdiff.
+		if req.PrevHeadOID != "" && req.PrevHeadOID != resolvedHead {
+			if objectExists(ctx, mirror, req.PrevHeadOID) {
+				prevHeadReady = true
+			} else {
+				_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "origin", req.PrevHeadOID)
+				if objectExists(ctx, mirror, req.PrevHeadOID) {
+					prevHeadReady = true
+				} else if req.SourceCloneURL != "" {
+					_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, req.PrevHeadOID)
+					prevHeadReady = objectExists(ctx, mirror, req.PrevHeadOID)
+				}
+			}
+		}
+		return nil
+	}(); err != nil {
 		return Prepared{}, err
 	}
 
-	resolvedHead, err := runGit(ctx, checkout, "rev-parse", "HEAD")
-	if err != nil {
-		return Prepared{}, fmt.Errorf("resolve checked-out HEAD: %w", err)
+	// Prefer merge-base so diffs match what the PR actually introduces.
+	diffBase := baseRef
+	if mb, mbErr := runGit(ctx, checkout, "merge-base", baseRef, resolvedHead); mbErr == nil && strings.TrimSpace(mb) != "" {
+		diffBase = strings.TrimSpace(mb)
 	}
-	resolvedHead = strings.TrimSpace(resolvedHead)
+
+	rawChanged, err := listDiffFiles(ctx, checkout, diffBase+".."+resolvedHead)
+	if err != nil {
+		return Prepared{}, fmt.Errorf("list changed files %s..%s: %w", diffBase, resolvedHead, err)
+	}
+
+	// Load AGENTS.md / CLAUDE.md and .thimble.toml strictly from the verified
+	// target branch commit. Never fall back to an untrusted PR base commit.
+	policyRef := targetBranchOID
+	var bundle repoconfig.Bundle
+	if policyRef != "" {
+		bundle = repoconfig.LoadFromGit(ctx, checkout, policyRef, rawChanged)
+	}
+
+	mainDiff, err := computeFilteredDiff(ctx, checkout, diffBase+".."+resolvedHead, rawChanged, bundle.Config.IgnorePaths, m.maxDiffBytes)
+	if err != nil {
+		return Prepared{}, fmt.Errorf("compute PR diff %s..%s: %w", diffBase, resolvedHead, err)
+	}
+	matchedRules := repoconfig.MatchPathInstructions(bundle.Config.PathInstructions, mainDiff.included)
 
 	var (
-		diffBase             string
-		rawChanged           []string
-		bundle               repoconfig.Bundle
-		mainDiff             filteredDiff
 		interDiff            filteredDiff
 		interdiffUnavailable bool
-		matchedRules         []repoconfig.MatchedPathInstruction
 	)
-	if baseRef != "" && objectExists(ctx, checkout, baseRef) {
-		// Prefer merge-base so diffs match what the PR introduces.
-		diffBase = baseRef
-		if mb, mbErr := runGit(ctx, checkout, "merge-base", baseRef, resolvedHead); mbErr == nil && strings.TrimSpace(mb) != "" {
-			diffBase = strings.TrimSpace(mb)
-		}
-		rawChanged = listDiffFiles(ctx, checkout, diffBase+".."+resolvedHead)
-		// Load AGENTS.md / CLAUDE.md and .thimble.toml strictly from the verified
-		// target branch commit (falling back to baseRef only when TargetBranch
-		// was not specified) so neither PR head nor a forged patch base commit
-		// can supply reviewer policy.
-		policyRef := targetBranchOID
-		if policyRef == "" {
-			policyRef = baseRef
-		}
-		bundle = repoconfig.LoadFromGit(ctx, checkout, policyRef, rawChanged)
-		mainDiff = computeFilteredDiff(ctx, checkout, diffBase+".."+resolvedHead, rawChanged, bundle.Config.IgnorePaths, m.maxDiffBytes)
-		matchedRules = repoconfig.MatchPathInstructions(bundle.Config.PathInstructions, mainDiff.included)
-	}
-
-	prevHead := req.PrevHeadOID
-	if prevHead != "" && prevHead != resolvedHead {
-		if !objectExists(ctx, checkout, prevHead) {
-			_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "origin", prevHead)
-		}
-		if !objectExists(ctx, checkout, prevHead) && req.SourceCloneURL != "" {
-			_, _ = runGit(ctx, mirror, "fetch", "--no-tags", req.SourceCloneURL, prevHead)
-		}
-		if objectExists(ctx, checkout, prevHead) {
-			interChanged := listDiffFiles(ctx, checkout, prevHead+".."+resolvedHead)
-			interDiff = computeFilteredDiff(ctx, checkout, prevHead+".."+resolvedHead, interChanged, bundle.Config.IgnorePaths, m.maxDiffBytes)
+	if req.PrevHeadOID != "" && req.PrevHeadOID != resolvedHead {
+		if prevHeadReady {
+			interChanged, ierr := listDiffFiles(ctx, checkout, req.PrevHeadOID+".."+resolvedHead)
+			if ierr != nil {
+				interdiffUnavailable = true
+			} else if computed, cerr := computeFilteredDiff(ctx, checkout, req.PrevHeadOID+".."+resolvedHead, interChanged, bundle.Config.IgnorePaths, m.maxDiffBytes); cerr != nil {
+				interdiffUnavailable = true
+			} else {
+				interDiff = computed
+			}
 		} else {
 			interdiffUnavailable = true
 		}
@@ -257,11 +364,14 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 
 	return Prepared{
 		Dir:                  checkout,
-		BaseOID:              baseRef,
+		BaseOID:              diffBase,
+		PatchBaseOID:         baseRef,
+		PolicyOID:            policyRef,
 		HeadOID:              resolvedHead,
 		DiffStat:             mainDiff.stat,
 		DiffPatch:            mainDiff.patch,
 		DiffTruncated:        mainDiff.truncated,
+		HasPinnedDiff:        true,
 		ChangedFiles:         mainDiff.included,
 		IgnoredFiles:         mainDiff.ignored,
 		AddedLines:           mainDiff.addedLines,
@@ -288,79 +398,131 @@ type filteredDiff struct {
 	statsUnknown bool
 }
 
-func listDiffFiles(ctx context.Context, repoDir, revRange string) []string {
-	out, err := runGit(ctx, repoDir, "diff", "--no-renames", "--name-only", "-z", revRange)
-	if err != nil || out == "" {
-		return nil
+func listDiffFiles(ctx context.Context, repoDir, revRange string) ([]string, error) {
+	out, truncated, err := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), maxDiffNameListBytes, "diff", "--no-renames", "--name-only", "-z", revRange)
+	if err != nil {
+		return nil, err
 	}
-	parts := strings.Split(out, "\x00")
+	if truncated {
+		return nil, fmt.Errorf("changed file list exceeds %d byte limit", maxDiffNameListBytes)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	parts := bytes.Split(out, []byte{0})
 	files := make([]string, 0, len(parts))
 	for _, p := range parts {
-		if p != "" {
-			files = append(files, p)
+		if len(p) > 0 {
+			files = append(files, string(p))
 		}
 	}
-	return files
+	return files, nil
 }
 
-func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles, ignorePatterns []string, maxBytes int) filteredDiff {
+func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles, ignorePatterns []string, maxBytes int) (filteredDiff, error) {
 	included, ignored := repoconfig.FilterPaths(rawFiles, ignorePatterns)
 	res := filteredDiff{
 		included: included,
 		ignored:  ignored,
 	}
 	if len(included) == 0 && len(ignored) > 0 {
-		return res
+		return res, nil
 	}
 
-	pathArgs := []string{}
-	if len(ignored) > 0 && len(included) > 0 {
-		pathArgs = append([]string{"--"}, included...)
+	ignoredSet := make(map[string]struct{}, len(ignored))
+	for _, ig := range ignored {
+		ignoredSet[ig] = struct{}{}
 	}
 
-	numstatArgs := append([]string{"--literal-pathspecs", "diff", "--no-renames", "--numstat", revRange}, pathArgs...)
-	if numstat, err := runGit(ctx, repoDir, numstatArgs...); err == nil {
-		res.addedLines, res.deletedLines, res.statsUnknown = parseNumstatTotals(numstat)
+	// Run a single capped --numstat -z without passing all paths on argv and
+	// filter ignored paths in Go so stats never hit OS argument limits.
+	numstatOut, numstatTrunc, err := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), maxDiffNumstatBytes, "diff", "--no-renames", "--numstat", "-z", revRange)
+	if err != nil {
+		return filteredDiff{}, fmt.Errorf("git diff --numstat: %w", err)
+	}
+	added, deleted, unknown := parseNumstatZ(numstatOut, ignoredSet)
+	res.addedLines = added
+	res.deletedLines = deleted
+	res.statsUnknown = unknown || numstatTrunc
+
+	// Build a deterministic stat summary directly from --numstat when ignoring
+	// files (or run capped --stat when unfiltered), avoiding extra git diffs
+	// and argv limits.
+	if len(ignored) == 0 {
+		statOut, statTrunc, serr := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), maxDiffStatBytes, "diff", "--no-renames", "--stat", revRange)
+		if serr != nil {
+			return filteredDiff{}, fmt.Errorf("git diff --stat: %w", serr)
+		}
+		statStr := strings.TrimSpace(string(statOut))
+		if statTrunc {
+			statStr = gitcmd.AppendTruncationNotice(statStr, maxDiffStatBytes, "\n... (stat truncated)")
+		}
+		res.stat = statStr
 	} else {
-		res.statsUnknown = true
+		res.stat = formatStatFromNumstatZ(numstatOut, ignoredSet, maxDiffStatBytes)
 	}
 
-	statArgs := append([]string{"--literal-pathspecs", "diff", "--no-renames", "--stat", revRange}, pathArgs...)
-	if stat, err := runGit(ctx, repoDir, statArgs...); err == nil {
-		res.stat = strings.TrimSpace(stat)
-	}
-
-	patchArgs := append([]string{"--literal-pathspecs", "diff", "--no-renames", "--unified=3", revRange}, pathArgs...)
-	if patch, truncated, err := runGitBounded(ctx, repoDir, maxBytes, patchArgs...); err == nil {
+	// Generate unified patch with bounded output, chunking pathspecs when
+	// ignored paths are present so argv never overflows.
+	if len(ignored) == 0 {
+		patchOut, truncated, perr := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), maxBytes, "diff", "--no-renames", "--unified=3", revRange)
+		if perr != nil {
+			return filteredDiff{}, fmt.Errorf("git diff patch: %w", perr)
+		}
 		if truncated {
-			cut := len(patch)
-			for cut > 0 && (patch[cut-1]&0xC0) == 0x80 {
-				cut--
-			}
-			// Drop any incomplete trailing multi-byte rune lead byte.
-			if cut > 0 && patch[cut-1] >= 0xC0 {
-				cut--
-			}
-			res.patch = patch[:cut]
+			res.patch, _ = gitcmd.ClipUTF8(string(patchOut), maxBytes)
 			res.truncated = true
 		} else {
-			res.patch = patch
+			res.patch = string(patchOut)
+		}
+		return res, nil
+	}
+
+	var patchBuf strings.Builder
+	remaining := maxBytes
+	for i := 0; i < len(included) && remaining > 0; i += pathspecChunkSize {
+		end := min(i+pathspecChunkSize, len(included))
+		args := make([]string, 0, 6+(end-i))
+		args = append(args, "--literal-pathspecs", "diff", "--no-renames", "--unified=3", revRange, "--")
+		args = append(args, included[i:end]...)
+
+		chunkOut, chunkTrunc, perr := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), remaining, args...)
+		if perr != nil {
+			return filteredDiff{}, fmt.Errorf("git diff filtered patch: %w", perr)
+		}
+		if chunkTrunc {
+			clipped, _ := gitcmd.ClipUTF8(string(chunkOut), remaining)
+			patchBuf.WriteString(clipped)
+			res.truncated = true
+			remaining = 0
+			break
+		}
+		patchBuf.Write(chunkOut)
+		remaining -= len(chunkOut)
+		if remaining <= 0 && end < len(included) {
+			res.truncated = true
+			break
 		}
 	}
-	return res
+	res.patch = patchBuf.String()
+	return res, nil
 }
 
-func parseNumstatTotals(raw string) (added, deleted int, hasBinaryOrUnknown bool) {
-	for _, line := range strings.Split(raw, "\n") {
-		if strings.TrimSpace(line) == "" {
+func parseNumstatZ(raw []byte, ignored map[string]struct{}) (added, deleted int, hasBinaryOrUnknown bool) {
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		if len(entry) == 0 {
 			continue
 		}
-		fields := strings.Split(line, "\t")
-		if len(fields) < 3 {
+		parts := bytes.SplitN(entry, []byte{'\t'}, 3)
+		if len(parts) < 3 {
 			continue
 		}
-		aStr := strings.TrimSpace(fields[0])
-		dStr := strings.TrimSpace(fields[1])
+		filePath := string(parts[2])
+		if _, skip := ignored[filePath]; skip {
+			continue
+		}
+		aStr := strings.TrimSpace(string(parts[0]))
+		dStr := strings.TrimSpace(string(parts[1]))
 		if aStr == "-" || dStr == "-" {
 			hasBinaryOrUnknown = true
 			continue
@@ -377,6 +539,45 @@ func parseNumstatTotals(raw string) (added, deleted int, hasBinaryOrUnknown bool
 	return added, deleted, hasBinaryOrUnknown
 }
 
+func formatStatFromNumstatZ(raw []byte, ignored map[string]struct{}, maxBytes int) string {
+	var b strings.Builder
+	fileCount := 0
+	totalAdded, totalDeleted := 0, 0
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		parts := bytes.SplitN(entry, []byte{'\t'}, 3)
+		if len(parts) < 3 {
+			continue
+		}
+		filePath := string(parts[2])
+		if _, skip := ignored[filePath]; skip {
+			continue
+		}
+		fileCount++
+		aStr := strings.TrimSpace(string(parts[0]))
+		dStr := strings.TrimSpace(string(parts[1]))
+		if aStr == "-" || dStr == "-" {
+			fmt.Fprintf(&b, " %s | Bin\n", filePath)
+		} else {
+			a, _ := strconv.Atoi(aStr)
+			d, _ := strconv.Atoi(dStr)
+			totalAdded += a
+			totalDeleted += d
+			fmt.Fprintf(&b, " %s | +%d -%d\n", filePath, a, d)
+		}
+		if b.Len() >= maxBytes {
+			clipped, _ := gitcmd.ClipUTF8WithNotice(b.String(), maxBytes, "\n... (stat truncated)")
+			return clipped
+		}
+	}
+	if fileCount > 0 {
+		fmt.Fprintf(&b, " %d files changed, %d insertions(+), %d deletions(-)", fileCount, totalAdded, totalDeleted)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func isValidHexOID(oid string) bool {
 	if len(oid) != 40 && len(oid) != 64 {
 		return false
@@ -390,11 +591,29 @@ func isValidHexOID(oid string) bool {
 	return true
 }
 
-// RemoveWorktree deletes a PR worktree cleanly.
+// PruneOptions configures periodic workspace disk hygiene across checked-out PR
+// worktrees and shared bare mirrors.
+type PruneOptions struct {
+	WorktreeTTL       time.Duration
+	MirrorTTL         time.Duration
+	MaxWorkspaceBytes int64
+	ActiveDirs        map[string]struct{}
+}
+
+// PruneStats reports what PruneWorkspaces reclaimed.
+type PruneStats struct {
+	WorktreesEvicted int
+	MirrorsEvicted   int
+	BytesReclaimed   int64
+}
+
+// RemoveWorktree deletes a PR worktree cleanly under the repo mirror lock.
 func (m *Manager) RemoveWorktree(ctx context.Context, repoDID, ticketRkey string) error {
-	lk := m.repoLock(repoDID)
-	lk.Lock()
-	defer lk.Unlock()
+	unlockMirror, err := m.acquireMirrorLock(ctx, repoDID)
+	if err != nil {
+		return err
+	}
+	defer unlockMirror()
 
 	mirror := m.mirrorDir(repoDID)
 	checkout := m.CheckoutDir(repoDID, ticketRkey)
@@ -402,21 +621,301 @@ func (m *Manager) RemoveWorktree(ctx context.Context, repoDID, ticketRkey string
 		_, _ = runGit(ctx, mirror, "worktree", "remove", "--force", checkout)
 		_, _ = runGit(ctx, mirror, "worktree", "prune")
 	}
-	return os.RemoveAll(checkout)
+	err = os.RemoveAll(checkout)
+	if parent := filepath.Dir(checkout); parent != "" {
+		if rem, rerr := os.ReadDir(parent); rerr == nil && len(rem) == 0 {
+			_ = os.Remove(parent)
+		}
+	}
+	return err
 }
 
-func (m *Manager) ensureMirror(ctx context.Context, mirrorDir, remoteURL string) error {
-	if _, err := os.Stat(filepath.Join(mirrorDir, "HEAD")); err == nil {
-		_, _ = runGit(ctx, mirrorDir, "remote", "set-url", "origin", remoteURL)
+// EvictStaleWorktrees removes checked-out PR worktrees older than maxAge
+// (excluding any absolute checkout directories in activeDirs) under each repo's
+// mirror lock and prunes mirror worktree bookkeeping.
+func (m *Manager) EvictStaleWorktrees(ctx context.Context, maxAge time.Duration, activeDirs map[string]struct{}) (int, error) {
+	stats, err := m.PruneWorkspaces(ctx, PruneOptions{
+		WorktreeTTL: maxAge,
+		ActiveDirs:  activeDirs,
+	})
+	return stats.WorktreesEvicted, err
+}
+
+// PruneWorkspaces enforces bounded disk usage under m.root safely across
+// concurrent reviews:
+//  1. Removes orphaned PR worktrees older than opts.WorktreeTTL under each
+//     repo's mirror lock (skipping opts.ActiveDirs).
+//  2. Evicts idle bare mirrors older than opts.MirrorTTL that have no remaining
+//     or active checkouts.
+//  3. When opts.MaxWorkspaceBytes > 0 and total workspace bytes exceed the cap,
+//     evicts the least-recently-used idle bare mirrors until within budget.
+func (m *Manager) PruneWorkspaces(ctx context.Context, opts PruneOptions) (PruneStats, error) {
+	var stats PruneStats
+	if m.root == "" {
+		return stats, nil
+	}
+
+	checkoutsRoot := filepath.Join(m.root, "checkouts")
+	mirrorsRoot := filepath.Join(m.root, "mirrors")
+	activeRepos := activeRepoSegments(opts.ActiveDirs, checkoutsRoot)
+	now := time.Now()
+
+	// Phase 1: Orphaned PR worktree eviction under per-repo mirror locks.
+	if opts.WorktreeTTL > 0 {
+		repoEntries, err := os.ReadDir(checkoutsRoot)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return stats, fmt.Errorf("read checkouts root: %w", err)
+		}
+		cutoff := now.Add(-opts.WorktreeTTL)
+		for _, repoEntry := range repoEntries {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			if !repoEntry.IsDir() {
+				continue
+			}
+			repoSeg := repoEntry.Name()
+			if err := m.evictRepoWorktrees(ctx, repoSeg, checkoutsRoot, mirrorsRoot, cutoff, opts.ActiveDirs, &stats); err != nil {
+				return stats, err
+			}
+		}
+	}
+
+	// Phase 2: Idle bare mirror TTL eviction under per-repo mirror locks.
+	if opts.MirrorTTL > 0 {
+		mirrorEntries, err := os.ReadDir(mirrorsRoot)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return stats, fmt.Errorf("read mirrors root: %w", err)
+		}
+		cutoff := now.Add(-opts.MirrorTTL)
+		for _, mirrorEntry := range mirrorEntries {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			if !mirrorEntry.IsDir() || !strings.HasSuffix(mirrorEntry.Name(), ".git") {
+				continue
+			}
+			repoSeg := strings.TrimSuffix(mirrorEntry.Name(), ".git")
+			if _, active := activeRepos[repoSeg]; active {
+				continue
+			}
+			if err := m.evictIdleMirror(ctx, repoSeg, checkoutsRoot, mirrorsRoot, &cutoff, activeRepos, &stats); err != nil {
+				return stats, err
+			}
+		}
+	}
+
+	// Phase 3: Hard LRU disk-budget eviction across remaining idle bare mirrors.
+	if opts.MaxWorkspaceBytes > 0 {
+		totalBytes := dirSizeBytes(checkoutsRoot) + dirSizeBytes(mirrorsRoot)
+		if totalBytes > opts.MaxWorkspaceBytes {
+			type mirrorCandidate struct {
+				repoSeg string
+				modTime time.Time
+			}
+			mirrorEntries, err := os.ReadDir(mirrorsRoot)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return stats, fmt.Errorf("read mirrors root for budget check: %w", err)
+			}
+			var candidates []mirrorCandidate
+			for _, mirrorEntry := range mirrorEntries {
+				if !mirrorEntry.IsDir() || !strings.HasSuffix(mirrorEntry.Name(), ".git") {
+					continue
+				}
+				repoSeg := strings.TrimSuffix(mirrorEntry.Name(), ".git")
+				if _, active := activeRepos[repoSeg]; active {
+					continue
+				}
+				info, ierr := mirrorEntry.Info()
+				if ierr != nil {
+					continue
+				}
+				candidates = append(candidates, mirrorCandidate{
+					repoSeg: repoSeg,
+					modTime: info.ModTime(),
+				})
+			}
+			slices.SortFunc(candidates, func(a, b mirrorCandidate) int {
+				if c := a.modTime.Compare(b.modTime); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.repoSeg, b.repoSeg)
+			})
+			for _, cand := range candidates {
+				if totalBytes <= opts.MaxWorkspaceBytes {
+					break
+				}
+				if err := ctx.Err(); err != nil {
+					return stats, err
+				}
+				before := stats.BytesReclaimed
+				if err := m.evictIdleMirror(ctx, cand.repoSeg, checkoutsRoot, mirrorsRoot, nil, activeRepos, &stats); err != nil {
+					return stats, err
+				}
+				if reclaimed := stats.BytesReclaimed - before; reclaimed > 0 {
+					totalBytes -= reclaimed
+				}
+			}
+		}
+	}
+
+	return stats, nil
+}
+
+func (m *Manager) evictRepoWorktrees(
+	ctx context.Context,
+	repoSeg, checkoutsRoot, mirrorsRoot string,
+	cutoff time.Time,
+	activeDirs map[string]struct{},
+	stats *PruneStats,
+) error {
+	unlockMirror, err := m.acquireMirrorLockBySegment(ctx, repoSeg)
+	if err != nil {
+		return err
+	}
+	defer unlockMirror()
+
+	repoCheckoutsDir := filepath.Join(checkoutsRoot, repoSeg)
+	ticketEntries, err := os.ReadDir(repoCheckoutsDir)
+	if err != nil {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(mirrorDir), 0o755); err != nil {
-		return fmt.Errorf("create mirrors dir: %w", err)
+	mirror := filepath.Join(mirrorsRoot, repoSeg+".git")
+	prunedRepo := false
+	for _, ticketEntry := range ticketEntries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !ticketEntry.IsDir() {
+			continue
+		}
+		checkoutDir := filepath.Join(repoCheckoutsDir, ticketEntry.Name())
+		if _, active := activeDirs[checkoutDir]; active {
+			continue
+		}
+		// Re-stat under the mirror lock so a concurrent Prepare that just
+		// touched this checkout is never evicted.
+		info, err := os.Stat(checkoutDir)
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		size := dirSizeBytes(checkoutDir)
+		if _, serr := os.Stat(mirror); serr == nil {
+			_, _ = runGit(ctx, mirror, "worktree", "remove", "--force", checkoutDir)
+			prunedRepo = true
+		}
+		if err := os.RemoveAll(checkoutDir); err == nil {
+			stats.WorktreesEvicted++
+			stats.BytesReclaimed += size
+		}
 	}
-	if _, err := runGit(ctx, "", "clone", "--mirror", remoteURL, mirrorDir); err != nil {
-		return fmt.Errorf("clone mirror %q: %w", remoteURL, err)
+	if prunedRepo {
+		_, _ = runGit(ctx, mirror, "worktree", "prune")
+	}
+	if rem, err := os.ReadDir(repoCheckoutsDir); err == nil && len(rem) == 0 {
+		_ = os.Remove(repoCheckoutsDir)
 	}
 	return nil
+}
+
+func (m *Manager) evictIdleMirror(
+	ctx context.Context,
+	repoSeg, checkoutsRoot, mirrorsRoot string,
+	cutoff *time.Time,
+	activeRepos map[string]struct{},
+	stats *PruneStats,
+) error {
+	if _, active := activeRepos[repoSeg]; active {
+		return nil
+	}
+	unlockMirror, err := m.acquireMirrorLockBySegment(ctx, repoSeg)
+	if err != nil {
+		return err
+	}
+	defer unlockMirror()
+
+	// Never remove a mirror that still has any checked-out PR worktree.
+	repoCheckoutsDir := filepath.Join(checkoutsRoot, repoSeg)
+	if entries, err := os.ReadDir(repoCheckoutsDir); err == nil && len(entries) > 0 {
+		return nil
+	}
+	mirrorPath := filepath.Join(mirrorsRoot, repoSeg+".git")
+	info, err := os.Stat(mirrorPath)
+	if err != nil {
+		return nil
+	}
+	if cutoff != nil && info.ModTime().After(*cutoff) {
+		return nil
+	}
+	size := dirSizeBytes(mirrorPath)
+	if err := os.RemoveAll(mirrorPath); err == nil {
+		stats.MirrorsEvicted++
+		stats.BytesReclaimed += size
+	}
+	return nil
+}
+
+func activeRepoSegments(activeDirs map[string]struct{}, checkoutsRoot string) map[string]struct{} {
+	if len(activeDirs) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(activeDirs))
+	cleanRoot := filepath.Clean(checkoutsRoot)
+	for dir := range activeDirs {
+		rel, err := filepath.Rel(cleanRoot, filepath.Clean(dir))
+		if err != nil || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) > 0 && parts[0] != "" && parts[0] != "." {
+			out[parts[0]] = struct{}{}
+		}
+	}
+	return out
+}
+
+func pruneTempForkRefs(ctx context.Context, mirrorDir string) {
+	out, err := runGit(ctx, mirrorDir, "for-each-ref", "--format=%(refname)", "refs/remotes/pr-source/")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return
+	}
+	for _, ref := range strings.Split(out, "\n") {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			continue
+		}
+		_, _ = runGit(ctx, mirrorDir, "update-ref", "-d", ref)
+	}
+}
+
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func (m *Manager) ensureMirror(ctx context.Context, mirrorDir, remoteURL string) (freshClone bool, err error) {
+	if _, err := os.Stat(filepath.Join(mirrorDir, "HEAD")); err == nil {
+		if _, setErr := runGit(ctx, mirrorDir, "remote", "set-url", "origin", remoteURL); setErr != nil {
+			return false, fmt.Errorf("update mirror remote %q: %w", remoteURL, setErr)
+		}
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(mirrorDir), 0o755); err != nil {
+		return false, fmt.Errorf("create mirrors dir: %w", err)
+	}
+	if _, err := runGit(ctx, "", "clone", "--mirror", remoteURL, mirrorDir); err != nil {
+		return false, fmt.Errorf("clone mirror %q: %w", remoteURL, err)
+	}
+	return true, nil
 }
 
 func (m *Manager) syncWorktree(ctx context.Context, mirrorDir, checkoutDir, headRef string) error {
@@ -427,18 +926,56 @@ func (m *Manager) syncWorktree(ctx context.Context, mirrorDir, checkoutDir, head
 
 	if _, err := os.Stat(filepath.Join(checkoutDir, ".git")); err == nil {
 		if _, err := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", headRef); err == nil {
-			_, _ = runGit(ctx, checkoutDir, "clean", "-fdx")
+			if _, cleanErr := runGit(ctx, checkoutDir, "clean", "-fdx"); cleanErr != nil {
+				return fmt.Errorf("clean reused worktree %q: %w", checkoutDir, cleanErr)
+			}
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		// Recover from a broken or stale worktree by recreating it.
 		_, _ = runGit(ctx, mirrorDir, "worktree", "remove", "--force", checkoutDir)
-		_ = os.RemoveAll(checkoutDir)
+		if err := os.RemoveAll(checkoutDir); err != nil {
+			return fmt.Errorf("remove broken worktree %q: %w", checkoutDir, err)
+		}
 	}
 
-	if _, err := runGit(ctx, mirrorDir, "worktree", "add", "--force", "--detach", checkoutDir, headRef); err != nil {
+	if _, err := runGit(ctx, mirrorDir, "worktree", "add", "--force", "--force", "--detach", checkoutDir, headRef); err != nil {
 		return fmt.Errorf("add worktree at %q for %s: %w", checkoutDir, headRef, err)
 	}
 	return nil
+}
+
+// isValidBranchName validates a git branch name against git-check-ref-format
+// rules so untrusted PR metadata cannot inject refspecs (e.g. "x:refs/replace/...")
+// or revision expressions (e.g. "main~5") into git fetch/rev-parse.
+func isValidBranchName(name string) bool {
+	if name == "" || name == "@" || strings.HasPrefix(name, "-") {
+		return false
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "//") || strings.Contains(name, "@{") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+		switch c {
+		case ':', '^', '~', '?', '*', '[', '\\':
+			return false
+		}
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return false
+		}
+	}
+	return true
 }
 
 func objectExists(ctx context.Context, repoDir, rev string) bool {
@@ -451,74 +988,33 @@ func objectExists(ctx context.Context, repoDir, rev string) bool {
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.String(), nil
-}
-
-func runGitBounded(ctx context.Context, dir string, maxBytes int, args ...string) (string, bool, error) {
-	if maxBytes <= 0 {
-		out, err := runGit(ctx, dir, args...)
-		return out, false, err
-	}
-	cmdCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	cmd := exec.CommandContext(cmdCtx, "git", args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	stdoutPipe, err := cmd.StdoutPipe()
+	out, err := gitcmd.Run(ctx, dir, gitcmd.Env(), args...)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return "", false, err
-	}
-
-	data, readErr := io.ReadAll(io.LimitReader(stdoutPipe, int64(maxBytes)+1))
-	truncated := len(data) > maxBytes
-	if truncated {
-		data = data[:maxBytes]
-		cancel()
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil && !truncated {
-		return "", false, readErr
-	}
-	if waitErr != nil && !truncated {
-		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", false, ctx.Err()
-		}
-		return "", false, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), waitErr, strings.TrimSpace(stderr.String()))
-	}
-	return string(data), truncated, nil
+	return string(out), nil
 }
 
-func sanitizePathSegment(raw string) string {
+func hashKey(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:12])
+}
+
+func collisionResistantSegment(raw string) string {
 	var b strings.Builder
 	for _, r := range raw {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			b.WriteRune(r)
 		} else {
 			b.WriteByte('_')
 		}
+		if b.Len() >= 40 {
+			break
+		}
 	}
-	out := strings.Trim(b.String(), ".")
-	if out == "" {
-		return "unknown"
+	prefix := strings.Trim(b.String(), "_")
+	if prefix == "" {
+		prefix = "id"
 	}
-	return out
+	return prefix + "-" + hashKey(raw)
 }
