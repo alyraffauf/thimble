@@ -29,7 +29,7 @@ thimble auth login bot.example.com
 thimble auth codex login
 # Or: export ANTHROPIC_API_KEY="sk-ant-..."
 
-# Check your config and resolve configured handles and repos
+# Check your config and resolve configured bot DIDs and repos
 thimble config validate
 
 # Start watching Jetstream v2 (edit config.toml or pass --provider codex)
@@ -39,16 +39,16 @@ thimble daemon --provider codex
 thimble review --provider codex alice.example.com/my-repo 3lf4abcd12345
 ```
 
-Edit `config.toml` to choose what to review and which model backend to run:
+Edit `config.toml` to choose what to review and which model backend to run (all scope and mention account lists require immutable DIDs rather than handles):
 
 ```toml
 [scope]
-owners = ["alice.example.com"]
-repos = ["bob.example.com/some-repo"]
+owners = ["did:plc:alice1234567890abcdefg"]
+repos = ["did:plc:bob1234567890abcdefghij/some-repo"]
 
 [mentions]
 enabled = true
-accounts = ["bot.example.com"]
+accounts = ["did:plc:bot1234567890abcdefghij"]
 scope = "configured"
 allowed_callers = "collaborators"
 
@@ -76,15 +76,69 @@ For headless services and containers, set `THIMBLE_ACCOUNT` to a handle or DID a
 Choose a provider in `[agent]` (or with `--provider`):
 
 - `codex`: uses ChatGPT Codex OAuth against the Codex Responses API (`gpt-6.2-sol` by default). Run `thimble auth codex login` to authenticate via PKCE (pass `--no-browser` on remote/headless machines to paste the callback URL, and `--insecure` when no OS keyring is available). Check or clear stored tokens with `thimble auth codex status` and `thimble auth codex logout`. For containers and servers, set `THIMBLE_CODEX_AUTH_FILE` to a mounted JSON file (either thimble's `codex.json` or Codex CLI's `auth.json`). If no thimble-managed token is stored, `thimble` falls back read-only to `$CODEX_HOME/auth.json` or `~/.codex/auth.json`.
-- `anthropic`: set `ANTHROPIC_API_KEY`.
-- `openai`: set `OPENAI_API_KEY` (optional when `agent.base_url` points to a local OpenAI-compatible server such as Ollama or vLLM; also works with Gemini's OpenAI-compatible endpoint).
-- `openrouter`: set `OPENROUTER_API_KEY`.
+- `anthropic`: set `ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY_FILE`.
+- `openai`: set `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE` (optional when `agent.base_url` points to a local OpenAI-compatible server such as Ollama or vLLM; also works with Gemini's OpenAI-compatible endpoint).
+- `openrouter`: set `OPENROUTER_API_KEY` or `OPENROUTER_API_KEY_FILE`.
 
 ## How reviews run
 
-For each matching PR or `@mention`, `thimble` updates a bare git mirror under `daemon.data_dir`, checks out the PR into a worktree, and runs its built-in Go agent loop directly against the configured LLM API. The agent gets read-only workspace tools jailed to the worktree (`read_file`, `list_files`, `search_files`, `git_diff`, `git_log`, `git_show`) with no shell execution, plus in-process Tangled tools (`view_pull_request`, `diff_pull_request`, `list_issues`, `view_issue`, `view_repo`, `list_pipelines`, `view_pipeline`, `pipeline_status`, `pipeline_logs`, and target-scoped `comment_on_pull_request`). `search_files` uses `rg` (ripgrep, respecting `.gitignore`) when available and falls back to a built-in Go walker. When reviewing a patch round, the agent also receives the PR's Tangled diff URL so it can link findings directly to diff lines (for example ``[`path/file.go:24`](<https://tangled.org/owner/repo/pulls/<rkey>/<round>#file-path/file.go:R24>)``). Only `thimble`, `git`, and optionally `rg` (bundled in the Nix package) are needed at runtime, so it fits in a minimal container image.
+For each matching PR or `@mention`, `thimble` updates a bare git mirror under `daemon.workspaces_dir` (defaulting to `$CACHE_DIRECTORY/workspaces` or `$XDG_CACHE_HOME/thimble/workspaces`), checks out the PR into a worktree, runs its built-in Go agent loop directly against the configured LLM API, and removes the worktree once the review finishes. Periodic maintenance prunes orphaned worktrees, evicts idle bare mirrors (`daemon.mirror_ttl`), and enforces an LRU disk cap (`daemon.max_workspace_mb`). The agent gets read-only workspace tools jailed to the worktree (`read_file`, `list_files`, `search_files`, `git_diff`, `git_log`, `git_show`) with no shell execution, plus in-process Tangled tools (`view_pull_request`, `diff_pull_request`, `list_issues`, `view_issue`, `view_repo`, `list_pipelines`, `view_pipeline`, `pipeline_status`, `pipeline_logs`, and target-scoped `comment_on_pull_request`). `search_files` uses `rg` (ripgrep, respecting `.gitignore`) when available and falls back to a built-in Go walker. When reviewing a patch round, the agent also receives the PR's Tangled diff URL so it can link findings directly to diff lines (for example ``[`path/file.go:24`](<https://tangled.org/owner/repo/pulls/<rkey>/<round>#file-path/file.go:R24>)``). Only `thimble`, `git`, and optionally `rg` (bundled in the Nix package and OCI image) are needed at runtime.
 
-SQLite state (Jetstream cursors, deduplicated events, repo metadata, PR session records, and agent conversation histories) lives in `daemon.data_dir`. Follow-up `@mentions` and new patch rounds resume the stored conversation cleanly across restarts. Pending ATProto write attestations queue under `<data_dir>/attestations` and retry on startup or via `thimble auth attestations retry`.
+SQLite state (Jetstream cursors, deduplicated events, repo metadata, PR session records, and agent conversation histories) and pending ATProto write attestations live separately in `daemon.data_dir` (defaulting to `$STATE_DIRECTORY` or `$XDG_DATA_HOME/thimble`). Follow-up `@mentions` and new patch rounds resume the stored conversation cleanly across restarts, and pending write attestations retry on startup or via `thimble auth attestations retry`.
+
+## Observability and health checks
+
+Enable the optional HTTP listener with `daemon.health_addr` (for example `127.0.0.1:8080`, `THIMBLE_DAEMON_HEALTH_ADDR`, or `--health-addr`):
+
+- `GET /healthz`: liveness probe (`200 OK` while the daemon process is up).
+- `GET /readyz`: readiness probe (`200 OK` when watching Jetstream v2, `503 Service Unavailable` during startup, stream errors, or shutdown draining).
+- `GET /metrics`: Prometheus exposition format reporting LLM token consumption (`thimble_llm_tokens_total{provider,model,type}`), LLM request counts and latency, agent tool calls, review outcomes/durations/turns, posted comments, Jetstream batches/events/cursor/lag, queue depth, workspace pruning/reclaimed bytes, SQLite retention, and Go/process runtime stats.
+
+Run `thimble healthcheck` (or `thimble healthcheck --ready`) to probe a running daemon without installing `curl` or `wget`.
+
+On `SIGTERM`, the daemon immediately stops reading new Jetstream events, flips `/readyz` to `503`, and gives in-flight reviews up to `daemon.shutdown_timeout` (default `45s`) to finish before cancelling them.
+
+## Deployment
+
+### Docker / OCI (Nix layered image)
+
+Build and load the layered OCI image directly with Nix:
+
+```bash
+# Stream straight into Docker/Podman without writing a tarball to disk
+nix run .#ociImageStream | docker load
+
+# Or build the OCI tarball into ./result
+nix build .#ociImage && docker load < result
+```
+
+Then start it with [compose.yaml](compose.yaml) (or your container orchestrator). The image separates persistent state (`/var/lib/thimble`) from rebuildable git cache (`/var/cache/thimble`), runs as non-root `thimble` (`1000:1000`), logs JSON, supports comma-separated list env vars (such as `THIMBLE_SCOPE_OWNERS="did:plc:alice1234567890abcdefg,did:plc:bob1234567890abcdefghij"`) and `*_FILE` secret mounts, and configures a built-in `Healthcheck` running `/bin/thimble healthcheck`.
+
+### NixOS service
+
+Import the flake module `thimble.nixosModules.default` and enable `services.thimble`:
+
+```nix
+{
+  services.thimble = {
+    enable = true;
+    account = "bot.example.com";
+    appPasswordFile = "/run/secrets/tangled-app-password";
+    anthropicApiKeyFile = "/run/secrets/anthropic-api-key";
+    settings = {
+      daemon = {
+        health_addr = "127.0.0.1:8080";
+        log_format = "json";
+      };
+      scope.owners = ["did:plc:alice1234567890abcdefg"];
+      mentions.accounts = ["did:plc:bot1234567890abcdefghij"];
+      agent.provider = "anthropic";
+    };
+  };
+}
+```
+
+The module stores persistent state in systemd `StateDirectory` (`/var/lib/thimble`), keeps rebuildable git mirrors in `CacheDirectory` (`/var/cache/thimble/workspaces`), and injects secret files via `LoadCredential`.
 
 ## Configuration
 

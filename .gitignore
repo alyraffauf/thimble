@@ -1,5 +1,6 @@
 /thimble
 /result
+/secrets/
 *.db
 *.db-shm
 *.db-wal

@@ -1,0 +1,55 @@
+services:
+  thimble:
+    # Build and load the Nix layered OCI image first:
+    #   nix run .#ociImageStream | docker load
+    # or:
+    #   nix build .#ociImage && docker load < result
+    image: thimble:0.1.0
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 60s
+    ports:
+      # Bind health + Prometheus /metrics to localhost by default.
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Tangled headless bot account
+      THIMBLE_ACCOUNT: bot.example.com
+      THIMBLE_APP_PASSWORD_FILE: /run/secrets/tangled_app_password
+      # LLM provider ("anthropic", "openai", "openrouter", or "codex")
+      THIMBLE_AGENT_PROVIDER: anthropic
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+      # Scope (use immutable DIDs; handles are rejected for security)
+      THIMBLE_SCOPE_OWNERS: did:plc:alice1234567890abcdefg
+      THIMBLE_MENTIONS_ACCOUNTS: did:plc:bot1234567890abcdefghij
+      # Disk bounds for ephemeral git mirrors/worktrees under /var/cache/thimble
+      THIMBLE_DAEMON_MAX_WORKSPACE_MB: "2048"
+      THIMBLE_DAEMON_MIRROR_TTL: 336h
+      THIMBLE_DAEMON_SHUTDOWN_TIMEOUT: 45s
+    volumes:
+      # Persistent SQLite state, sessions, and pending attestations
+      - thimble-state:/var/lib/thimble
+      # Rebuildable git mirrors and PR worktrees (safe to wipe anytime)
+      - thimble-cache:/var/cache/thimble
+      # Optional: mount a config.toml instead of pure env configuration
+      # - ./config.toml:/etc/thimble/config.toml:ro
+    secrets:
+      - tangled_app_password
+      - anthropic_api_key
+
+volumes:
+  thimble-state:
+  thimble-cache:
+
+# Host secret files are bind-mounted into /run/secrets and must be readable by
+# the container user (UID 1000, GID 1000), e.g. `chown 1000:1000 secrets/* && chmod 0400 secrets/*`.
+secrets:
+  tangled_app_password:
+    file: ./secrets/tangled_app_password
+  anthropic_api_key:
+    file: ./secrets/anthropic_api_key

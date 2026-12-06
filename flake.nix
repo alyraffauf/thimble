@@ -45,13 +45,28 @@
       formatting = treefmtEval.${pkgs.stdenv.hostPlatform.system}.config.build.check self;
     });
 
-    packages = forAllSystems (pkgs: rec {
+    nixosModules = rec {
+      thimble = import ./nix/nixos-module.nix {
+        defaultPackage = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.thimble;
+      };
+      default = thimble;
+    };
+
+    apps = forAllSystems (pkgs:
+      pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        ociImageStream = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.ociImageStream}";
+        };
+      });
+
+    packages = forAllSystems (pkgs: let
       thimble = pkgs.buildGoModule {
         pname = "thimble";
         version = "0.1.0";
         src = self;
         subPackages = ["cmd/thimble"];
-        vendorHash = "sha256-w7MnvxXdArt1K1XvBqCjUI2lzTe4BflOfgKVqHyFx/0=";
+        vendorHash = "sha256-JALiKpzkS/ceHrLU6aSBOSu9QR8AR2JUPVVaDZQXD3A=";
         ldflags = [
           "-s"
           "-w"
@@ -60,7 +75,7 @@
         nativeBuildInputs = [pkgs.makeWrapper];
         postInstall = ''
           wrapProgram $out/bin/thimble \
-            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.git pkgs.ripgrep]}
+            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.gitMinimal pkgs.ripgrep]}
         '';
         meta = with pkgs.lib; {
           description = "Automated AI pull request reviewer daemon for Tangled";
@@ -68,8 +83,78 @@
           mainProgram = "thimble";
         };
       };
-      default = thimble;
-    });
+    in
+      {
+        inherit thimble;
+        default = thimble;
+      }
+      // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (let
+        ociImageArgs = {
+          name = "thimble";
+          tag = thimble.version;
+          maxLayers = 100;
+          contents = [
+            thimble
+            pkgs.gitMinimal
+            pkgs.ripgrep
+            pkgs.tzdata
+            pkgs.dockerTools.caCertificates
+          ];
+          fakeRootCommands = ''
+            mkdir -p ./etc ./tmp ./var/lib/thimble ./var/cache/thimble/workspaces ./etc/thimble
+            cat > ./etc/passwd <<'EOF'
+            root:x:0:0:root:/root:/bin/sh
+            thimble:x:1000:1000:thimble:/var/lib/thimble:/sbin/nologin
+            EOF
+            cat > ./etc/group <<'EOF'
+            root:x:0:
+            thimble:x:1000:
+            EOF
+            cat > ./etc/nsswitch.conf <<'EOF'
+            passwd: files
+            group: files
+            hosts: files dns
+            EOF
+            chmod 1777 ./tmp
+            chown -R 1000:1000 ./var/lib/thimble ./var/cache/thimble ./etc/thimble
+          '';
+          config = {
+            User = "1000:1000";
+            WorkingDir = "/var/lib/thimble";
+            Entrypoint = ["/bin/thimble"];
+            Cmd = ["daemon"];
+            ExposedPorts = {
+              "8080/tcp" = {};
+            };
+            Volumes = {
+              "/var/lib/thimble" = {};
+              "/var/cache/thimble" = {};
+            };
+            StopSignal = "SIGTERM";
+            Healthcheck = {
+              Test = ["CMD" "/bin/thimble" "healthcheck"];
+              Interval = 30000000000;
+              Timeout = 5000000000;
+              StartPeriod = 15000000000;
+              Retries = 3;
+            };
+            Env = [
+              "HOME=/var/lib/thimble"
+              "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+              "GIT_SSL_CAINFO=/etc/ssl/certs/ca-bundle.crt"
+              "TZDIR=${pkgs.tzdata}/share/zoneinfo"
+              "XDG_CONFIG_HOME=/etc"
+              "THIMBLE_DAEMON_DATA_DIR=/var/lib/thimble"
+              "THIMBLE_DAEMON_WORKSPACES_DIR=/var/cache/thimble/workspaces"
+              "THIMBLE_DAEMON_LOG_FORMAT=json"
+              "THIMBLE_DAEMON_HEALTH_ADDR=0.0.0.0:8080"
+            ];
+          };
+        };
+      in {
+        ociImage = pkgs.dockerTools.buildLayeredImage ociImageArgs;
+        ociImageStream = pkgs.dockerTools.streamLayeredImage ociImageArgs;
+      }));
 
     devShells = forAllSystems (pkgs: {
       default = pkgs.mkShell {
