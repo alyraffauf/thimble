@@ -94,7 +94,7 @@ func newAuthCodexLoginCmd(loadCfg func() (*config.Config, error)) *cobra.Command
 						finishErr = err
 						return
 					}
-					if err := mgr.Save(creds, useInsecureFileStore); err != nil {
+					if err := mgr.Save(ctx, creds, useInsecureFileStore); err != nil {
 						finishErr = err
 						return
 					}
@@ -102,81 +102,36 @@ func newAuthCodexLoginCmd(loadCfg func() (*config.Config, error)) *cobra.Command
 				return finishErr
 			}
 
-			resultCh := make(chan error, 1)
-			server, bindErr := startCodexCallbackServer(finishLogin, resultCh)
-			if server != nil {
-				defer func() { _ = server.Shutdown(context.Background()) }()
+			var (
+				listener net.Listener
+				bindErr  error
+			)
+			if !noBrowser {
+				listener, bindErr = net.Listen("tcp", codexauth.CallbackAddr)
 			}
 
-			ctx := cmd.Context()
-			manualCallback := make(chan url.Values, 1)
-			pasteOnly := server == nil || noBrowser
-			startManualPrompt := func() {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Open this URL in your browser:\n%s\n", pkce.AuthorizeURL)
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "After signing in, copy the full callback URL from your browser's address bar and paste it here.")
-				go func() {
-					query, err := promptOAuthCallback(cmd.InOrStdin(), cmd.ErrOrStderr(), pkce.RedirectURI)
-					if errors.Is(err, io.EOF) {
-						if pasteOnly {
-							select {
-							case resultCh <- errors.New("stdin closed before codex oauth callback URL was pasted"):
-							case <-ctx.Done():
-							}
-						}
-						return
-					}
-					if err != nil {
-						select {
-						case resultCh <- err:
-						case <-ctx.Done():
-						}
-						return
-					}
-					select {
-					case manualCallback <- query:
-					case <-ctx.Done():
-					}
-				}()
+			err = runOAuthLoopbackFlow(cmd.Context(), oauthLoopbackOptions{
+				Listener:       listener,
+				BindErr:        bindErr,
+				CallbackPath:   codexauth.CallbackPath,
+				ExpectedURL:    pkce.RedirectURI,
+				AuthorizeURL:   pkce.AuthorizeURL,
+				OpeningMessage: "Opening browser to complete Codex login...",
+				SuccessMessage: "Authenticated with Codex OAuth. You can close this tab.",
+				NoBrowser:      noBrowser,
+				ManualEOFError: errors.New("stdin closed before codex oauth callback URL was pasted"),
+				Stdin:          cmd.InOrStdin(),
+				Stderr:         cmd.ErrOrStderr(),
+				IsIgnoredError: func(err error) bool {
+					return errors.Is(err, errIgnoredOAuthCallback)
+				},
+				FinishCallback: finishLogin,
+			})
+			if errors.Is(err, errIgnoredOAuthCallback) {
+				return errors.New("codex oauth state mismatch")
 			}
-
-			var browserResult chan error
-			if noBrowser || bindErr != nil {
-				if bindErr != nil {
-					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Note: could not bind %s (%v); using manual callback paste.\n", codexauth.CallbackAddr, bindErr)
-				}
-				startManualPrompt()
-			} else {
-				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Opening browser to complete Codex login...")
-				browserResult = make(chan error, 1)
-				go func() { browserResult <- openBrowser(pkce.AuthorizeURL) }()
-			}
-
-		waitLoop:
-			for {
-				select {
-				case err := <-browserResult:
-					browserResult = nil
-					if err != nil {
-						_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Could not open browser.")
-						startManualPrompt()
-					}
-				case query := <-manualCallback:
-					err := finishLogin(ctx, query)
-					if errors.Is(err, errIgnoredOAuthCallback) {
-						return errors.New("codex oauth state mismatch")
-					}
-					if err != nil {
-						return err
-					}
-					break waitLoop
-				case err := <-resultCh:
-					if err != nil {
-						return err
-					}
-					break waitLoop
-				case <-ctx.Done():
-					return ctx.Err()
-				}
+			if err != nil {
+				return err
 			}
 
 			if envFile := strings.TrimSpace(os.Getenv(codexauth.EnvAuthFileVar)); envFile != "" {
@@ -191,8 +146,8 @@ func newAuthCodexLoginCmd(loadCfg func() (*config.Config, error)) *cobra.Command
 			if err != nil {
 				return err
 			}
-			return outputCommand(cmd, st, func(s codexauth.Status) {
-				renderCodexAuthLogin(cmd.OutOrStdout(), s)
+			return outputCommand(cmd, st, func(s codexauth.Status) error {
+				return renderCodexAuthLogin(cmd.OutOrStdout(), s)
 			})
 		},
 	}
@@ -200,51 +155,6 @@ func newAuthCodexLoginCmd(loadCfg func() (*config.Config, error)) *cobra.Command
 	cmd.Flags().BoolVar(&useInsecureFileStore, "insecure", false, "Store credentials in <data_dir>/auth/codex.json instead of the OS keyring")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "Print the login URL and read the callback URL from stdin")
 	return cmd
-}
-
-func startCodexCallbackServer(
-	finishLogin func(context.Context, url.Values) error,
-	resultCh chan<- error,
-) (*http.Server, error) {
-	listener, err := net.Listen("tcp", codexauth.CallbackAddr)
-	if err != nil {
-		return nil, err
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc(codexauth.CallbackPath, func(w http.ResponseWriter, r *http.Request) {
-		err := finishLogin(r.Context(), r.URL.Query())
-		if errors.Is(err, errIgnoredOAuthCallback) {
-			http.Error(w, "invalid or expired login state", http.StatusBadRequest)
-			return
-		}
-		if err != nil {
-			select {
-			case resultCh <- err:
-			default:
-			}
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		select {
-		case resultCh <- nil:
-		default:
-		}
-		_, _ = fmt.Fprintln(w, "Authenticated with Codex OAuth. You can close this tab.")
-	})
-
-	srv := &http.Server{
-		Addr:    codexauth.CallbackAddr,
-		Handler: mux,
-	}
-	go func() {
-		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			select {
-			case resultCh <- fmt.Errorf("codex callback server: %w", err):
-			default:
-			}
-		}
-	}()
-	return srv, nil
 }
 
 func newAuthCodexStatusCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
@@ -262,8 +172,8 @@ func newAuthCodexStatusCmd(loadCfg func() (*config.Config, error)) *cobra.Comman
 			if err != nil {
 				return err
 			}
-			return outputCommand(cmd, status, func(s codexauth.Status) {
-				renderCodexAuthStatus(cmd.OutOrStdout(), s)
+			return outputCommand(cmd, status, func(s codexauth.Status) error {
+				return renderCodexAuthStatus(cmd.OutOrStdout(), s)
 			})
 		},
 	}
@@ -280,50 +190,54 @@ func newAuthCodexLogoutCmd(loadCfg func() (*config.Config, error)) *cobra.Comman
 				return err
 			}
 			mgr := newCodexTokenManager(cfg)
-			wasLoggedIn, err := mgr.Logout()
+			wasLoggedIn, err := mgr.Logout(cmd.Context())
 			if err != nil {
 				return err
 			}
-			return outputCommand(cmd, authLogoutOutput{WasLoggedIn: wasLoggedIn}, func(r authLogoutOutput) {
-				renderAuthLogout(cmd.OutOrStdout(), r)
+			return outputCommand(cmd, authLogoutOutput{WasLoggedIn: wasLoggedIn}, func(r authLogoutOutput) error {
+				return renderAuthLogout(cmd.OutOrStdout(), r)
 			})
 		},
 	}
 }
 
-func renderCodexAuthLogin(w io.Writer, s codexauth.Status) {
-	_, _ = fmt.Fprintln(w, "✓ Logged in to Codex OAuth")
-	renderCodexAuthDetails(w, s)
+func renderCodexAuthLogin(w io.Writer, s codexauth.Status) error {
+	ew := &errWriter{w: w}
+	ew.writeln("✓ Logged in to Codex OAuth")
+	renderCodexAuthDetails(ew, s)
+	return ew.err
 }
 
-func renderCodexAuthStatus(w io.Writer, s codexauth.Status) {
+func renderCodexAuthStatus(w io.Writer, s codexauth.Status) error {
+	ew := &errWriter{w: w}
 	if !s.Authenticated {
-		_, _ = fmt.Fprintln(w, "○ Not logged in to Codex OAuth")
-		_, _ = fmt.Fprintln(w, "  Action  thimble auth codex login")
-		return
+		ew.writeln("○ Not logged in to Codex OAuth")
+		ew.writeln("  Action  thimble auth codex login")
+		return ew.err
 	}
 	if s.Expired {
-		_, _ = fmt.Fprintln(w, "! Codex access token expired (will auto-refresh on next request)")
+		ew.writeln("! Codex access token expired (will auto-refresh on next request)")
 	} else {
-		_, _ = fmt.Fprintln(w, "✓ Authenticated with Codex OAuth")
+		ew.writeln("✓ Authenticated with Codex OAuth")
 	}
-	renderCodexAuthDetails(w, s)
+	renderCodexAuthDetails(ew, s)
+	return ew.err
 }
 
-func renderCodexAuthDetails(w io.Writer, s codexauth.Status) {
+func renderCodexAuthDetails(ew *errWriter, s codexauth.Status) {
 	if s.Email != "" {
-		_, _ = fmt.Fprintf(w, "  Email    %s\n", s.Email)
+		ew.writef("  Email    %s\n", s.Email)
 	}
 	if s.Plan != "" {
-		_, _ = fmt.Fprintf(w, "  Plan     %s\n", s.Plan)
+		ew.writef("  Plan     %s\n", s.Plan)
 	}
 	if s.AccountID != "" {
-		_, _ = fmt.Fprintf(w, "  Account  %s\n", s.AccountID)
+		ew.writef("  Account  %s\n", s.AccountID)
 	}
 	if s.Source != "" {
-		_, _ = fmt.Fprintf(w, "  Source   %s\n", s.Source)
+		ew.writef("  Source   %s\n", s.Source)
 	}
 	if !s.ExpiresAt.IsZero() {
-		_, _ = fmt.Fprintf(w, "  Expires  %s\n", s.ExpiresAt.Format(time.RFC3339))
+		ew.writef("  Expires  %s\n", s.ExpiresAt.Format(time.RFC3339))
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/daemon"
 	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/llm"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
@@ -104,6 +106,11 @@ type storedKnotRecord struct {
 	Value map[string]any
 }
 
+type recordVersion struct {
+	EditorDID string
+	CID       string
+}
+
 type patchEntry struct {
 	URI        string
 	CID        string
@@ -129,7 +136,6 @@ type tangledEnv struct {
 	t *testing.T
 
 	gitHostDir string
-	targetDir  string
 	forkDir    string
 	baseOID    string
 	head1OID   string
@@ -141,15 +147,15 @@ type tangledEnv struct {
 
 	failAttest atomic.Bool
 
-	mu            sync.Mutex
-	patches       []patchEntry
-	comments      []commentEntry
-	knotRecords   map[string]storedKnotRecord
-	recordEditors map[string]string
-	posted        []postedKnotRecord
-	attestations  []string
-	awaitedURIs   []string
-	commentSeq    int
+	mu             sync.Mutex
+	patches        []patchEntry
+	comments       []commentEntry
+	knotRecords    map[string]storedKnotRecord
+	recordVersions map[string]recordVersion
+	posted         []postedKnotRecord
+	attestations   []string
+	awaitedURIs    []string
+	commentSeq     int
 }
 
 func newTangledEnv(t *testing.T) *tangledEnv {
@@ -182,14 +188,13 @@ func newTangledEnv(t *testing.T) *tangledEnv {
 	head1OID := gitRun(t, forkDir, "rev-parse", "HEAD")
 
 	env := &tangledEnv{
-		t:             t,
-		gitHostDir:    gitHostDir,
-		targetDir:     targetDir,
-		forkDir:       forkDir,
-		baseOID:       baseOID,
-		head1OID:      head1OID,
-		knotRecords:   make(map[string]storedKnotRecord),
-		recordEditors: make(map[string]string),
+		t:              t,
+		gitHostDir:     gitHostDir,
+		forkDir:        forkDir,
+		baseOID:        baseOID,
+		head1OID:       head1OID,
+		knotRecords:    make(map[string]storedKnotRecord),
+		recordVersions: make(map[string]recordVersion),
 	}
 	env.patches = []patchEntry{{
 		URI:        fmt.Sprintf("at://%s/%s/3lf4patch1111", repoDID, lex.CollectionPatch),
@@ -200,14 +205,17 @@ func newTangledEnv(t *testing.T) *tangledEnv {
 		Branch:     "add-safe-ratio",
 		CreatedAt:  "2026-12-05T09:00:01Z",
 	}}
-	env.recordEditors[env.patches[0].URI] = authorDID
+	env.recordVersions[env.patches[0].URI] = recordVersion{EditorDID: authorDID, CID: cidPatch1}
+	env.recordVersions[env.ticketURI()] = recordVersion{EditorDID: authorDID, CID: cidTicket}
 
-	env.startServers()
+	env.startKnotServer()
+	env.startPDSServer()
+	env.startBobbinServer()
+	env.buildDirectory()
 	return env
 }
 
-func (e *tangledEnv) startServers() {
-	// Origin Knot server enforcing Tangled Knot's getRecord and putRecord contract.
+func (e *tangledEnv) startKnotServer() {
 	knotMux := http.NewServeMux()
 	knotMux.HandleFunc("/xrpc/org.tangled.knot.describeKnot", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": []string{"knot-social-writes"}})
@@ -234,10 +242,15 @@ func (e *tangledEnv) startServers() {
 		var body struct {
 			Repo       string         `json:"repo"`
 			Collection string         `json:"collection"`
+			Rkey       string         `json:"rkey"`
 			Record     map[string]any `json:"record"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body.Repo == "" || body.Collection == "" || body.Record == nil {
+			http.Error(w, `{"error":"InvalidRequest","message":"missing repo, collection, or record"}`, http.StatusBadRequest)
 			return
 		}
 		subj, _ := body.Record["subject"].(map[string]any)
@@ -251,7 +264,11 @@ func (e *tangledEnv) startServers() {
 		e.commentSeq++
 		seq := e.commentSeq
 		rcid := receiptCIDs[(seq-1)%len(receiptCIDs)]
-		ruri := fmt.Sprintf("at://%s/%s/3lf4botcomm%02d", body.Repo, body.Collection, seq)
+		rkey := strings.TrimSpace(body.Rkey)
+		if rkey == "" {
+			rkey = fmt.Sprintf("3lf4botcomm%02d", seq)
+		}
+		ruri := fmt.Sprintf("at://%s/%s/%s", body.Repo, body.Collection, rkey)
 		e.posted = append(e.posted, postedKnotRecord{
 			Bearer:     r.Header.Get("Authorization"),
 			Repo:       body.Repo,
@@ -267,6 +284,7 @@ func (e *tangledEnv) startServers() {
 			CID:   rcid,
 			Value: body.Record,
 		}
+		e.recordVersions[ruri] = recordVersion{EditorDID: botDID, CID: rcid}
 		e.comments = append(e.comments, commentEntry{
 			URI:       ruri,
 			CID:       rcid,
@@ -277,9 +295,9 @@ func (e *tangledEnv) startServers() {
 		e.mu.Unlock()
 
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"uri":    ruri,
-			"cid":    rcid,
-			"change": fmt.Sprintf("rev-%d", seq),
+			"uri":           ruri,
+			"cid":           rcid,
+			"x-tngl-change": fmt.Sprintf("rev-%d", seq),
 		})
 	})
 	knotMux.HandleFunc("/xrpc/com.atproto.repo.putRecord", func(w http.ResponseWriter, r *http.Request) {
@@ -333,6 +351,7 @@ func (e *tangledEnv) startServers() {
 			CID:   rcid,
 			Value: body.Record,
 		}
+		e.recordVersions[ruri] = recordVersion{EditorDID: botDID, CID: rcid}
 		e.posted = append(e.posted, postedKnotRecord{
 			Bearer:     r.Header.Get("Authorization"),
 			Repo:       body.Repo,
@@ -354,22 +373,31 @@ func (e *tangledEnv) startServers() {
 		e.mu.Unlock()
 
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"uri":    ruri,
-			"cid":    rcid,
-			"change": fmt.Sprintf("rev-%d", seq),
+			"uri":           ruri,
+			"cid":           rcid,
+			"x-tngl-change": fmt.Sprintf("rev-%d", seq),
 		})
 	})
 	e.knotSrv = httptest.NewServer(knotMux)
+	e.t.Cleanup(e.knotSrv.Close)
+}
 
-	// ATProto PDS server (shared by owner declaration checks and bot auth/attestations).
+func (e *tangledEnv) startPDSServer() {
 	pdsMux := http.NewServeMux()
 	pdsMux.HandleFunc("/xrpc/com.atproto.repo.getRecord", func(w http.ResponseWriter, r *http.Request) {
 		repo := r.URL.Query().Get("repo")
 		collection := r.URL.Query().Get("collection")
-		if collection == lex.CollectionRepoDeclaration {
-			declTarget := repoDID
-			if repo == authorDID {
+		rkey := r.URL.Query().Get("rkey")
+		if collection == lex.CollectionRepoDeclaration && rkey == repoSlug {
+			var declTarget string
+			switch repo {
+			case ownerDID:
+				declTarget = repoDID
+			case authorDID:
 				declTarget = forkRepoDID
+			default:
+				http.NotFound(w, r)
+				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"uri":   fmt.Sprintf("at://%s/%s/%s", repo, collection, repoSlug),
@@ -380,7 +408,19 @@ func (e *tangledEnv) startServers() {
 		}
 		http.NotFound(w, r)
 	})
-	pdsMux.HandleFunc("/xrpc/com.atproto.server.createSession", func(w http.ResponseWriter, _ *http.Request) {
+	pdsMux.HandleFunc("/xrpc/com.atproto.server.createSession", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Identifier string `json:"identifier"`
+			Password   string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if (req.Identifier != botDID && req.Identifier != botHandle) || req.Password != "e2e-app-password" {
+			http.Error(w, `{"error":"AuthenticationRequired","message":"invalid identifier or password"}`, http.StatusUnauthorized)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"did":        botDID,
 			"handle":     botHandle,
@@ -402,9 +442,16 @@ func (e *tangledEnv) startServers() {
 			Rkey   string         `json:"rkey"`
 			Record map[string]any `json:"record"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		subj, _ := body.Record["subject"].(map[string]any)
 		uri, _ := subj["uri"].(string)
+		if body.Rkey == "" || uri == "" {
+			http.Error(w, `{"error":"InvalidRequest","message":"missing rkey or subject.uri"}`, http.StatusBadRequest)
+			return
+		}
 		e.mu.Lock()
 		e.attestations = append(e.attestations, uri)
 		e.mu.Unlock()
@@ -414,31 +461,56 @@ func (e *tangledEnv) startServers() {
 		})
 	})
 	e.pdsSrv = httptest.NewServer(pdsMux)
+	e.t.Cleanup(e.pdsSrv.Close)
+}
 
-	// Bobbin AppView server.
+func (e *tangledEnv) startBobbinServer() {
 	bobbinMux := http.NewServeMux()
 	bobbinMux.HandleFunc("/xrpc/org.tangled.temp.repo.getRepoByName", func(w http.ResponseWriter, r *http.Request) {
 		owner := r.URL.Query().Get("owner")
-		did := repoDID
-		if owner == authorDID {
-			did = forkRepoDID
+		name := r.URL.Query().Get("name")
+		if name != repoSlug {
+			http.NotFound(w, r)
+			return
 		}
-		_ = json.NewEncoder(w).Encode(e.wireRepoJSON(did, owner))
+		switch owner {
+		case ownerDID:
+			_ = json.NewEncoder(w).Encode(e.wireRepoJSON(repoDID, ownerDID))
+		case authorDID:
+			_ = json.NewEncoder(w).Encode(e.wireRepoJSON(forkRepoDID, authorDID))
+		default:
+			http.NotFound(w, r)
+		}
 	})
 	bobbinMux.HandleFunc("/xrpc/org.tangled.repo.getRepoByRepoDid", func(w http.ResponseWriter, r *http.Request) {
-		did := r.URL.Query().Get("repoDid")
-		owner := ownerDID
-		if did == forkRepoDID {
-			owner = authorDID
+		switch r.URL.Query().Get("repoDid") {
+		case repoDID:
+			_ = json.NewEncoder(w).Encode(e.wireRepoJSON(repoDID, ownerDID))
+		case forkRepoDID:
+			_ = json.NewEncoder(w).Encode(e.wireRepoJSON(forkRepoDID, authorDID))
+		default:
+			http.NotFound(w, r)
 		}
-		_ = json.NewEncoder(w).Encode(e.wireRepoJSON(did, owner))
 	})
 	bobbinMux.HandleFunc("/xrpc/com.atproto.repo.getRecord", func(w http.ResponseWriter, r *http.Request) {
 		repo := r.URL.Query().Get("repo")
-		if r.URL.Query().Get("collection") == lex.CollectionRepoManifest {
-			owner := ownerDID
-			if repo == forkRepoDID {
+		collection := r.URL.Query().Get("collection")
+		rkey := r.URL.Query().Get("rkey")
+		switch collection {
+		case lex.CollectionRepoManifest:
+			if rkey != "self" {
+				http.NotFound(w, r)
+				return
+			}
+			var owner string
+			switch repo {
+			case repoDID:
+				owner = ownerDID
+			case forkRepoDID:
 				owner = authorDID
+			default:
+				http.NotFound(w, r)
+				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"uri": fmt.Sprintf("at://%s/%s/self", repo, lex.CollectionRepoManifest),
@@ -452,11 +524,29 @@ func (e *tangledEnv) startServers() {
 					"createdAt": "2026-12-01T00:00:00Z",
 				},
 			})
+		case lex.CollectionComment:
+			uri := fmt.Sprintf("at://%s/%s/%s", repo, collection, rkey)
+			e.mu.Lock()
+			rec, ok := e.knotRecords[uri]
+			e.mu.Unlock()
+			if !ok {
+				http.Error(w, `{"error":"RecordNotFound","message":"record not found"}`, http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"uri":   rec.URI,
+				"cid":   rec.CID,
+				"value": rec.Value,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	bobbinMux.HandleFunc("/xrpc/org.tangled.track.getTicketView", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("uri") != e.ticketURI() {
+			http.NotFound(w, r)
 			return
 		}
-		http.NotFound(w, r)
-	})
-	bobbinMux.HandleFunc("/xrpc/org.tangled.track.getTicketView", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"uri": e.ticketURI(),
 			"cid": cidTicket,
@@ -486,7 +576,11 @@ func (e *tangledEnv) startServers() {
 			"createdAt":    "2026-12-05T09:00:00Z",
 		})
 	})
-	bobbinMux.HandleFunc("/xrpc/org.tangled.temp.review.listPatches", func(w http.ResponseWriter, _ *http.Request) {
+	bobbinMux.HandleFunc("/xrpc/org.tangled.temp.review.listPatches", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ticket") != e.ticketURI() {
+			http.NotFound(w, r)
+			return
+		}
 		e.mu.Lock()
 		items := make([]map[string]any, 0, len(e.patches))
 		// Return newest-first, matching Bobbin's desc ordering.
@@ -505,28 +599,48 @@ func (e *tangledEnv) startServers() {
 				},
 			})
 		}
+		total := len(e.patches)
 		e.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": total})
 	})
-	bobbinMux.HandleFunc("/xrpc/org.tangled.feed.listComments", func(w http.ResponseWriter, _ *http.Request) {
+	bobbinMux.HandleFunc("/xrpc/org.tangled.feed.listComments", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("subject") != e.ticketURI() {
+			http.NotFound(w, r)
+			return
+		}
+		desc := r.URL.Query().Get("order") == "desc"
 		e.mu.Lock()
 		items := make([]map[string]any, 0, len(e.comments))
-		for _, c := range e.comments {
-			items = append(items, map[string]any{
-				"uri":    c.URI,
-				"cid":    c.CID,
-				"editor": c.EditorDID,
-				"body": map[string]any{
-					"$type": "org.tangled.markup.markdown",
-					"text":  c.Body,
-				},
-				"createdAt": c.CreatedAt,
-			})
+		if desc {
+			for i := len(e.comments) - 1; i >= 0; i-- {
+				c := e.comments[i]
+				items = append(items, map[string]any{
+					"uri":       c.URI,
+					"cid":       c.CID,
+					"editor":    c.EditorDID,
+					"body":      map[string]any{"$type": "org.tangled.markup.markdown", "text": c.Body},
+					"createdAt": c.CreatedAt,
+				})
+			}
+		} else {
+			for _, c := range e.comments {
+				items = append(items, map[string]any{
+					"uri":       c.URI,
+					"cid":       c.CID,
+					"editor":    c.EditorDID,
+					"body":      map[string]any{"$type": "org.tangled.markup.markdown", "text": c.Body},
+					"createdAt": c.CreatedAt,
+				})
+			}
 		}
 		e.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
 	})
-	bobbinMux.HandleFunc("/xrpc/org.tangled.repo.listCollaborators", func(w http.ResponseWriter, _ *http.Request) {
+	bobbinMux.HandleFunc("/xrpc/org.tangled.repo.listCollaborators", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("subject") != repoDID {
+			http.NotFound(w, r)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"items": []map[string]any{{"subject": collabDID}},
 		})
@@ -534,14 +648,14 @@ func (e *tangledEnv) startServers() {
 	bobbinMux.HandleFunc("/xrpc/org.tangled.repo.listRecordVersions", func(w http.ResponseWriter, r *http.Request) {
 		uri := r.URL.Query().Get("uri")
 		e.mu.Lock()
-		editor := e.recordEditors[uri]
+		ver, ok := e.recordVersions[uri]
 		e.mu.Unlock()
-		if editor == "" {
+		if !ok || ver.EditorDID == "" {
 			http.Error(w, `{"error":"NotFound"}`, http.StatusNotFound)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"versions": []map[string]any{{"editor": editor}},
+			"versions": []map[string]any{{"editor": ver.EditorDID, "cid": ver.CID}},
 		})
 	})
 	bobbinMux.HandleFunc("/xrpc/org.tangled.bobbin.awaitRecord", func(w http.ResponseWriter, r *http.Request) {
@@ -557,9 +671,11 @@ func (e *tangledEnv) startServers() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"count": 42})
 	})
 	e.bobbinSrv = httptest.NewServer(bobbinMux)
+	e.t.Cleanup(e.bobbinSrv.Close)
+}
 
-	// In-memory ATProto identity directory mapping all test handles & DIDs to local PDS/Knot.
-	mkID := func(did, handle string) *identity.Identity {
+func (e *tangledEnv) buildDirectory() {
+	mkUser := func(did, handle string) *identity.Identity {
 		return &identity.Identity{
 			DID:    syntax.DID(did),
 			Handle: syntax.Handle(handle),
@@ -568,27 +684,36 @@ func (e *tangledEnv) startServers() {
 			},
 		}
 	}
-	identities := []*identity.Identity{
-		mkID(ownerDID, ownerHandle),
-		mkID(authorDID, authorHandle),
-		mkID(collabDID, collabHandle),
-		mkID(strangerDID, strangerHandle),
-		mkID(botDID, botHandle),
+	mkRepo := func(did string) *identity.Identity {
+		return &identity.Identity{
+			DID: syntax.DID(did),
+			Services: map[string]identity.ServiceEndpoint{
+				"tangled_knot": {Type: "TangledKnot", URL: e.knotSrv.URL},
+			},
+		}
+	}
+	users := []*identity.Identity{
+		mkUser(ownerDID, ownerHandle),
+		mkUser(authorDID, authorHandle),
+		mkUser(collabDID, collabHandle),
+		mkUser(strangerDID, strangerHandle),
+		mkUser(botDID, botHandle),
+	}
+	repos := []*identity.Identity{
+		mkRepo(repoDID),
+		mkRepo(forkRepoDID),
 	}
 	e.dir = &fakeDirectory{
-		byHandle: make(map[string]*identity.Identity, len(identities)),
-		byDID:    make(map[string]*identity.Identity, len(identities)),
+		byHandle: make(map[string]*identity.Identity, len(users)),
+		byDID:    make(map[string]*identity.Identity, len(users)+len(repos)),
 	}
-	for _, id := range identities {
+	for _, id := range users {
 		e.dir.byHandle[id.Handle.String()] = id
 		e.dir.byDID[id.DID.String()] = id
 	}
-}
-
-func (e *tangledEnv) close() {
-	e.bobbinSrv.Close()
-	e.knotSrv.Close()
-	e.pdsSrv.Close()
+	for _, id := range repos {
+		e.dir.byDID[id.DID.String()] = id
+	}
 }
 
 func (e *tangledEnv) wireRepoJSON(did, owner string) map[string]any {
@@ -616,6 +741,24 @@ func (e *tangledEnv) gitHostURL() string {
 	return "file://" + e.gitHostDir
 }
 
+// gitHTTPURL serves the local gitHostDir over Smart HTTP via git-http-backend
+// so CLI startup tests pass config.Validate()'s http(s) git_host check.
+func (e *tangledEnv) gitHTTPURL() string {
+	e.t.Helper()
+	execPath := gitRun(e.t, e.gitHostDir, "--exec-path")
+	backend := filepath.Join(execPath, "git-http-backend")
+	srv := httptest.NewServer(&cgi.Handler{
+		Path: backend,
+		Dir:  e.gitHostDir,
+		Env: []string{
+			"GIT_PROJECT_ROOT=" + e.gitHostDir,
+			"GIT_HTTP_EXPORT_ALL=1",
+		},
+	})
+	e.t.Cleanup(srv.Close)
+	return srv.URL
+}
+
 func (e *tangledEnv) commitToFork(relPath, content, msg string) string {
 	e.t.Helper()
 	writeFile(e.t, filepath.Join(e.forkDir, relPath), content)
@@ -636,16 +779,41 @@ func (e *tangledEnv) addPatchRound(rkey, cid, headOID string) patchEntry {
 	}
 	e.mu.Lock()
 	e.patches = append(e.patches, p)
-	e.recordEditors[p.URI] = authorDID
+	e.recordVersions[p.URI] = recordVersion{EditorDID: authorDID, CID: cid}
 	e.mu.Unlock()
 	return p
 }
 
-func (e *tangledEnv) recordCommentEditor(rkey, editorDID string) {
+// addMentionComment registers a live comment record on the fake Knot/Bobbin
+// server together with its CID-bound editor version so both Jetstream
+// admission and live revalidation before execution see the authoritative comment.
+func (e *tangledEnv) addMentionComment(rkey, cid, editorDID, text, createdAt string) map[string]any {
 	uri := fmt.Sprintf("at://%s/%s/%s", repoDID, lex.CollectionComment, rkey)
+	record := map[string]any{
+		"$type": lex.CollectionComment,
+		"subject": map[string]any{
+			"$type": "com.atproto.repo.strongRef",
+			"uri":   e.ticketURI(),
+			"cid":   cidTicket,
+		},
+		"body": map[string]any{
+			"$type": "org.tangled.markup.markdown",
+			"text":  text,
+		},
+		"createdAt": createdAt,
+	}
 	e.mu.Lock()
-	e.recordEditors[uri] = editorDID
+	e.knotRecords[uri] = storedKnotRecord{URI: uri, CID: cid, Value: record}
+	e.recordVersions[uri] = recordVersion{EditorDID: editorDID, CID: cid}
+	e.comments = append(e.comments, commentEntry{
+		URI:       uri,
+		CID:       cid,
+		EditorDID: editorDID,
+		Body:      text,
+		CreatedAt: createdAt,
+	})
 	e.mu.Unlock()
+	return record
 }
 
 func (e *tangledEnv) snapshotPosted() []postedKnotRecord {
@@ -664,7 +832,15 @@ func (e *tangledEnv) snapshotAttestations() []string {
 	return out
 }
 
-func (e *tangledEnv) buildStack(ctx context.Context, dataDir string, agentCfg config.AgentConfig, provider agent.Provider, mutate ...func(*config.Config)) (*daemon.Daemon, *store.Store, *tangledclient.Client) {
+func (e *tangledEnv) snapshotAwaitedURIs() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, len(e.awaitedURIs))
+	copy(out, e.awaitedURIs)
+	return out
+}
+
+func (e *tangledEnv) buildStack(ctx context.Context, dataDir string, agentCfg config.AgentConfig, provider llm.Provider, mutate ...func(*config.Config)) (*daemon.Daemon, *store.Store, *tangledclient.Client) {
 	e.t.Helper()
 
 	cfg := config.DefaultConfig()
@@ -675,11 +851,11 @@ func (e *tangledEnv) buildStack(ctx context.Context, dataDir string, agentCfg co
 	cfg.Daemon.ReviewTimeout = 2 * time.Minute
 	cfg.Tangled.AppViewURL = e.bobbinSrv.URL
 	cfg.Tangled.GitHost = e.gitHostURL()
-	cfg.Scope.Owners = []string{ownerHandle}
+	cfg.Scope.Owners = []string{ownerDID}
 	cfg.Triggers.OnNewPR = true
 	cfg.Triggers.OnNewPatch = true
 	cfg.Mentions.Enabled = true
-	cfg.Mentions.Accounts = []string{botHandle}
+	cfg.Mentions.Accounts = []string{botDID}
 	cfg.Mentions.Scope = config.MentionScopeConfigured
 	cfg.Mentions.AllowedCallers = config.CallersCollaborators
 	cfg.Agent = agentCfg
@@ -691,28 +867,30 @@ func (e *tangledEnv) buildStack(ctx context.Context, dataDir string, agentCfg co
 	if err != nil {
 		e.t.Fatalf("store.Open: %v", err)
 	}
+	e.t.Cleanup(func() { _ = st.Close() })
 
+	// Configure headless auth via handle (not raw DID) so handle -> DID
+	// resolution is exercised end-to-end across writes and attestation replay.
 	authMgr, err := atpauth.NewSessionManager(atpauth.Options{
-		DID:              botDID,
+		Account:          botHandle,
 		PasswordProvider: func() (string, error) { return "e2e-app-password", nil },
 		StateDir:         filepath.Join(dataDir, "auth"),
 		HTTPClient:       e.pdsSrv.Client(),
 		Directory:        e.dir,
 	})
 	if err != nil {
-		_ = st.Close()
 		e.t.Fatalf("atpauth.NewSessionManager: %v", err)
 	}
 
 	tclient, err := tangledclient.New(tangledclient.Options{
-		AppViewURL:   cfg.Tangled.AppViewURL,
-		HTTPClient:   e.bobbinSrv.Client(),
-		Directory:    e.dir,
-		Auth:         authMgr,
-		Attestations: atpauth.NewAttestationQueue(filepath.Join(dataDir, "attestations"), nil),
+		AppViewURL:            cfg.Tangled.AppViewURL,
+		HTTPClient:            e.bobbinSrv.Client(),
+		Directory:             e.dir,
+		Auth:                  authMgr,
+		Attestations:          tangledclient.NewAttestationQueue(filepath.Join(dataDir, "attestations"), nil),
+		AllowInsecureLoopback: true,
 	})
 	if err != nil {
-		_ = st.Close()
 		e.t.Fatalf("tangledclient.New: %v", err)
 	}
 
@@ -721,22 +899,24 @@ func (e *tangledEnv) buildStack(ctx context.Context, dataDir string, agentCfg co
 		Provider: provider,
 		Tangled:  tclient,
 		Store:    st,
-		Version:  "0.2.0-e2e",
 	})
 	if err != nil {
-		_ = st.Close()
 		e.t.Fatalf("agent.NewRunner: %v", err)
 	}
 
+	ws := workspace.NewManager(cfg.Daemon.WorkspacesDir)
 	d, err := daemon.New(ctx, daemon.Dependencies{
-		Config:    cfg,
-		Store:     st,
-		Tangled:   tclient,
-		Workspace: workspace.NewManager(cfg.Daemon.WorkspacesDir),
-		Runner:    runner,
+		Config:          cfg,
+		Store:           st,
+		Tangled:         tclient,
+		SpindleOpener:   tclient,
+		Attestations:    tclient,
+		Workspace:       ws,
+		WorktreeCleaner: ws,
+		WorkspacePruner: ws,
+		Runner:          runner,
 	})
 	if err != nil {
-		_ = st.Close()
 		e.t.Fatalf("daemon.New: %v", err)
 	}
 	return d, st, tclient

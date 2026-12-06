@@ -14,33 +14,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 )
 
-func TestExtractIssueRefs(t *testing.T) {
-	body := `
-Fixes #12 #13 and relates to https://tangled.org/other.example/lib/issues/99.
-Also see https://tangled.org/owner.example/repo/pulls/7).
-Self ref #4 should be skipped.
-Ignore other host https://github.com/foo/bar/issues/55.
-Ignore code ` + "`#404`" + ` and fenced block:
-` + "```go\n// #505\n```" + `
-And TID #3lf4abc234567 works too.
-`
-	refs := daemon.ExtractIssueRefs(body, "owner.example/repo", "https://tangled.org", "4")
-	got := make([]string, 0, len(refs))
-	for _, r := range refs {
-		got = append(got, r.Repo+"#"+r.Rkey)
-	}
-	want := []string{
-		"other.example/lib#99",
-		"owner.example/repo#7",
-		"owner.example/repo#12",
-		"owner.example/repo#13",
-		"owner.example/repo#3lf4abc234567",
-	}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("ExtractIssueRefs = %v, want %v", got, want)
-	}
-}
-
 func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, ":memory:")
@@ -92,12 +65,12 @@ func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 		},
 	}
 
-	cfg := config.DefaultConfig()
-	cfg.Scope.Authors = []string{"bob.example.com"}
+	cfg := testConfig(t)
+	cfg.Scope.Authors = []string{testAuthorDID}
 	cfg.Triggers.OnNewPR = true
 	cfg.Triggers.OnNewPatch = true
 	cfg.Mentions.Enabled = true
-	cfg.Mentions.Accounts = []string{"thimble.example.com"}
+	cfg.Mentions.Accounts = []string{testBotDID}
 	cfg.Mentions.Scope = config.MentionScopeConfigured
 	cfg.Mentions.AllowedCallers = config.CallersCollaborators
 
@@ -142,8 +115,7 @@ func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 	}
 
 	// 2. `@thimble pause` sets paused, replies threaded to the comment, and does NOT invoke the LLM runner.
-	pauseCommentURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4pause1"
-	api.editors[pauseCommentURI] = testOwnerDID
+	pauseCommentURI := api.setComment(ticketURI, "3lf4pause1", "bafypause1", testOwnerDID, "@thimble.example.com pause")
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4pause1", "bafypause1", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -178,7 +150,6 @@ func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 	}
 	api.patches[ticketURI] = append([]tangledclient.PatchInfo{{
 		URI: "at://" + testRepoDID + "/" + lex.CollectionPatch + "/3lf4patch2",
-		CID: "bafypatch2",
 		Patch: &tangled.ReviewPatch{
 			Ticket: ticketRkey,
 			Base:   &tangled.GitOid{Oid: testBaseOID},
@@ -192,8 +163,7 @@ func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 	}
 
 	// 4. `@thimble review` while paused still runs a fresh (non-resumed) review threaded to the comment.
-	reviewCommentURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4rev1"
-	api.editors[reviewCommentURI] = testOwnerDID
+	reviewCommentURI := api.setComment(ticketURI, "3lf4rev1", "bafyrev1", testOwnerDID, "@thimble.example.com review")
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4rev1", "bafyrev1", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -219,8 +189,7 @@ func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 	}
 
 	// 5. `@thimble resume` unpauses, then a subsequent new patch updates the original summary comment in place.
-	resumeCommentURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4res1"
-	api.editors[resumeCommentURI] = testOwnerDID
+	api.setComment(ticketURI, "3lf4res1", "bafyres1", testOwnerDID, "@thimble.example.com resume")
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4res1", "bafyres1", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -249,7 +218,6 @@ func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 	}
 	api.patches[ticketURI] = append([]tangledclient.PatchInfo{{
 		URI: "at://" + testRepoDID + "/" + lex.CollectionPatch + "/3lf4patch3",
-		CID: "bafypatch3",
 		Patch: &tangled.ReviewPatch{
 			Ticket: ticketRkey,
 			Base:   &tangled.GitOid{Oid: testBaseOID},
@@ -266,27 +234,6 @@ func TestPauseResumeThreadingInPlaceUpdateAndEnrichment(t *testing.T) {
 	}
 }
 
-func TestExtractIssueRefsMarkdownEmphasisAndURLFragments(t *testing.T) {
-	body := `
-Fixes **#123** and _#124_.
-Do not match URL fragment https://example.org/#456 or [docs](https://example.org/#789).
-Do match link text [related #125](https://example.org/docs#999).
-`
-	refs := daemon.ExtractIssueRefs(body, "owner.example/repo", "https://tangled.org", "4")
-	got := make([]string, 0, len(refs))
-	for _, r := range refs {
-		got = append(got, r.Repo+"#"+r.Rkey)
-	}
-	want := []string{
-		"owner.example/repo#123",
-		"owner.example/repo#124",
-		"owner.example/repo#125",
-	}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("ExtractIssueRefs = %v, want %v", got, want)
-	}
-}
-
 func TestDaemonSolRegressions(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, ":memory:")
@@ -297,8 +244,6 @@ func TestDaemonSolRegressions(t *testing.T) {
 
 	ticketRkey := "77"
 	api, ticketURI := newFixtureAPI(ticketRkey, testAuthorDID, "bob.example.com")
-	// Include a push-triggered passing pipeline BEFORE a PR-triggered failing pipeline
-	// for the same SHA, with distinct workflow ID vs display name.
 	api.pipelines = map[string]*tangledclient.PipelineListView{
 		"alice.example.com/widget": {
 			Repo: testRepoDID,
@@ -334,13 +279,13 @@ func TestDaemonSolRegressions(t *testing.T) {
 		},
 	}
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Daemon.Concurrency = 4
-	cfg.Scope.Authors = []string{"bob.example.com"}
+	cfg.Scope.Authors = []string{testAuthorDID}
 	cfg.Triggers.OnNewPR = true
 	cfg.Triggers.OnNewPatch = true
 	cfg.Mentions.Enabled = true
-	cfg.Mentions.Accounts = []string{"thimble.example.com"}
+	cfg.Mentions.Accounts = []string{testBotDID}
 	cfg.Mentions.Scope = config.MentionScopeConfigured
 	cfg.Mentions.AllowedCallers = config.CallersCollaborators
 
@@ -378,8 +323,7 @@ func TestDaemonSolRegressions(t *testing.T) {
 	}
 
 	// 2. Walkthrough on head1 must NOT suppress the subsequent automatic new_pr review on head1.
-	wtURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4wt1"
-	api.editors[wtURI] = testOwnerDID
+	api.setComment(ticketURI, "3lf4wt1", "bafywt1", testOwnerDID, "@thimble.example.com walkthrough")
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4wt1", "bafywt1", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -397,7 +341,6 @@ func TestDaemonSolRegressions(t *testing.T) {
 	if len(runner.reviews) != 1 {
 		t.Fatalf("expected walkthrough to run, got %d reviews", len(runner.reviews))
 	}
-	// Verify CI enrichment selected PR pipeline and subscribed by workflow ID ("unit.yml"), not display name ("Unit tests").
 	if !strings.Contains(runner.reviews[0].prompt, "FAIL: TestPRPipeline") {
 		t.Fatalf("expected PR-triggered CI failure in prompt, got:\n%s", runner.reviews[0].prompt)
 	}
@@ -423,10 +366,8 @@ func TestDaemonSolRegressions(t *testing.T) {
 
 	// 3. Queue pause then resume WITHOUT calling Wait() between them; strict per-PR FIFO
 	// guarantees pause executes first and resume second, leaving Paused == false.
-	pauseURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4fifo1"
-	resumeURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4fifo2"
-	api.editors[pauseURI] = testOwnerDID
-	api.editors[resumeURI] = testOwnerDID
+	api.setComment(ticketURI, "3lf4fifo1", "bafyfifo1", testOwnerDID, "@thimble.example.com pause")
+	api.setComment(ticketURI, "3lf4fifo2", "bafyfifo2", testOwnerDID, "@thimble.example.com resume")
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4fifo1", "bafyfifo1", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -465,15 +406,13 @@ func TestDaemonSolRegressions(t *testing.T) {
 
 	// 4. Superseded comment edit: a queued pause command whose live comment was edited
 	// to remove the command before execution must not pause the PR.
-	editedURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4edit1"
-	api.editors[editedURI] = testOwnerDID
-	api.comments = map[string][]tangledclient.CommentInfo{
-		ticketURI: {{
-			URI:       editedURI,
-			CID:       "bafyedit-live-v2",
-			EditorDID: testOwnerDID,
-			Body:      "Never mind, edited out the command.",
-		}},
+	editedURI := api.setComment(ticketURI, "3lf4edit1", "bafyedit-old-v1", testOwnerDID, "@thimble.example.com pause")
+	// Simulate live record already updated to v2 removing the command when GetCommentByURI runs.
+	api.liveComments[editedURI] = &tangledclient.CommentInfo{
+		URI:       editedURI,
+		CID:       "bafyedit-live-v2",
+		EditorDID: testOwnerDID,
+		Body:      "Never mind, edited out the command.",
 	}
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4edit1", "bafyedit-old-v1", map[string]any{
 		"$type": lex.CollectionComment,
@@ -495,5 +434,36 @@ func TestDaemonSolRegressions(t *testing.T) {
 	}
 	if sess.Paused {
 		t.Fatalf("superseded edited pause command unexpectedly paused the PR")
+	}
+
+	// 5. Comment edited by an unauthorized actor before execution must be rejected
+	// even if the command text remains present.
+	hijackURI := api.setComment(ticketURI, "3lf4hijack1", "bafyhijack-v1", testOwnerDID, "@thimble.example.com pause")
+	api.liveComments[hijackURI] = &tangledclient.CommentInfo{
+		URI:       hijackURI,
+		CID:       "bafyhijack-v2",
+		EditorDID: "did:plc:unauthorized999999999999",
+		Body:      "@thimble.example.com pause",
+	}
+	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4hijack1", "bafyhijack-v1", map[string]any{
+		"$type": lex.CollectionComment,
+		"subject": map[string]any{
+			"$type": "com.atproto.repo.strongRef",
+			"uri":   ticketURI,
+			"cid":   "bafyticket1",
+		},
+		"body": map[string]any{
+			"$type": "org.tangled.markup.markdown",
+			"text":  "@thimble.example.com pause",
+		},
+		"createdAt": "2026-12-05T12:03:00Z",
+	}))
+	d.Wait()
+	sess, err = st.GetPRSession(ctx, ticketURI)
+	if err != nil {
+		t.Fatalf("GetPRSession: %v", err)
+	}
+	if sess.Paused {
+		t.Fatalf("comment re-edited by unauthorized actor unexpectedly paused the PR")
 	}
 }

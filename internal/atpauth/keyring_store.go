@@ -13,17 +13,18 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/zalando/go-keyring"
 )
 
 const (
 	compressedSecretPrefix = "gzip:"
 	// Reverse-DNS namespace dedicated to thimble so sessions never collide with tg.
-	keyringService  = "io.github.alyraffauf.thimble"
-	accountIndexKey = "accounts:index"
+	keyringService             = "io.github.alyraffauf.thimble"
+	accountIndexKey            = "accounts:index"
+	maxDecompressedSecretBytes = 512 * 1024
 )
 
 const (
@@ -37,26 +38,9 @@ const (
 	SessionStatusUnknown = "unknown"
 )
 
-// SecretBackend abstracts OS keyring storage so tests can inject an in-memory store.
-type SecretBackend interface {
-	Get(service, user string) (string, error)
-	Set(service, user, password string) error
-	Delete(service, user string) error
-}
-
-type goKeyringBackend struct{}
-
-func (goKeyringBackend) Get(service, user string) (string, error) {
-	return keyring.Get(service, user)
-}
-
-func (goKeyringBackend) Set(service, user, password string) error {
-	return keyring.Set(service, user, password)
-}
-
-func (goKeyringBackend) Delete(service, user string) error {
-	return keyring.Delete(service, user)
-}
+// SecretBackend aliases the shared secret store interface so tests can inject
+// an in-memory backend.
+type SecretBackend = secretstore.Backend
 
 // Account describes one stored ATProto account in the keyring or insecure file store.
 type Account struct {
@@ -79,28 +63,27 @@ type accountIndex struct {
 // KeyringStore implements oauth.ClientAuthStore and app-password session
 // persistence on top of the OS keyring (mirroring tg/atproto/keyring_store.go).
 type KeyringStore struct {
-	backend SecretBackend
-	service string
+	backend     SecretBackend
+	isOSBackend bool
+	service     string
 
-	mu           sync.Mutex
-	pendingState string
+	mu sync.Mutex
 }
 
 var _ oauth.ClientAuthStore = (*KeyringStore)(nil)
 
 // NewKeyringStore returns a KeyringStore backed by the OS keyring (or backend if non-nil).
 func NewKeyringStore(backend SecretBackend) *KeyringStore {
+	isOS := false
 	if backend == nil {
-		backend = goKeyringBackend{}
+		backend = secretstore.OSBackend{}
+		isOS = true
 	}
-	return &KeyringStore{backend: backend, service: keyringService}
+	return &KeyringStore{backend: backend, isOSBackend: isOS, service: keyringService}
 }
 
 func sessionKey(did string) string  { return "oauth:" + did }
 func passwordKey(did string) string { return "password:" + did }
-func requestKey(state string) string {
-	return "request:" + state
-}
 
 func (s *KeyringStore) getSecret(key string, target any) error {
 	data, err := s.backend.Get(s.service, key)
@@ -117,13 +100,16 @@ func (s *KeyringStore) getSecret(key string, target any) error {
 		if err != nil {
 			return fmt.Errorf("open compressed secret %q: %w", key, err)
 		}
-		decoded, err = io.ReadAll(reader)
+		decoded, err = io.ReadAll(io.LimitReader(reader, maxDecompressedSecretBytes+1))
 		closeErr := reader.Close()
 		if err != nil {
 			return fmt.Errorf("read compressed secret %q: %w", key, err)
 		}
 		if closeErr != nil {
 			return fmt.Errorf("close compressed secret %q: %w", key, closeErr)
+		}
+		if len(decoded) > maxDecompressedSecretBytes {
+			return fmt.Errorf("decompressed secret %q exceeds %d bytes", key, maxDecompressedSecretBytes)
 		}
 	}
 	if err := json.Unmarshal(decoded, target); err != nil {
@@ -153,7 +139,7 @@ func (s *KeyringStore) saveSecret(key string, value any) error {
 
 func (s *KeyringStore) deleteSecret(key string) error {
 	err := s.backend.Delete(s.service, key)
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+	if err != nil && !errors.Is(err, secretstore.ErrNotFound) {
 		return err
 	}
 	return nil
@@ -165,7 +151,7 @@ func (s *KeyringStore) loadIndexLocked() (accountIndex, error) {
 	if err == nil {
 		return index, nil
 	}
-	if errors.Is(err, keyring.ErrNotFound) {
+	if errors.Is(err, secretstore.ErrNotFound) {
 		return accountIndex{Accounts: []Account{}}, nil
 	}
 	return accountIndex{}, err
@@ -217,7 +203,7 @@ func findAccount(index accountIndex, selector string) (Account, error) {
 			return account, nil
 		}
 	}
-	return Account{}, keyring.ErrNotFound
+	return Account{}, secretstore.ErrNotFound
 }
 
 func (s *KeyringStore) Accounts() ([]Account, string, error) {
@@ -282,7 +268,7 @@ func (s *KeyringStore) SetAccountHandle(did, handle string) error {
 			return s.saveIndexLocked(index)
 		}
 	}
-	return keyring.ErrNotFound
+	return secretstore.ErrNotFound
 }
 
 func (s *KeyringStore) SetAccountOAuthClient(did, callbackURL, clientID string) error {
@@ -299,7 +285,58 @@ func (s *KeyringStore) SetAccountOAuthClient(did, callbackURL, clientID string) 
 			return s.saveIndexLocked(index)
 		}
 	}
-	return keyring.ErrNotFound
+	return secretstore.ErrNotFound
+}
+
+// SaveOAuthLogin atomically commits a validated OAuth session alongside its
+// handle, loopback client identity, and active selection.
+func (s *KeyringStore) SaveOAuthLogin(_ context.Context, session oauth.ClientSessionData, handle, callbackURL, clientID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index, err := s.loadIndexLocked()
+	if err != nil {
+		return err
+	}
+	did := session.AccountDID.String()
+	if err := s.saveSecret(sessionKey(did), session); err != nil {
+		return err
+	}
+	s.upsertAccountLocked(&index, Account{
+		DID:         did,
+		Handle:      handle,
+		Method:      AuthMethodOAuth,
+		CallbackURL: callbackURL,
+		ClientID:    clientID,
+	})
+	index.ActiveDID = did
+	if err := s.saveIndexLocked(index); err != nil {
+		return err
+	}
+	return s.deleteSecret(passwordKey(did))
+}
+
+// SavePasswordLogin commits an app-password session with its handle and marks it active.
+func (s *KeyringStore) SavePasswordLogin(_ context.Context, session atclient.PasswordSessionData, handle string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index, err := s.loadIndexLocked()
+	if err != nil {
+		return err
+	}
+	did := session.AccountDID.String()
+	if err := s.saveSecret(passwordKey(did), session); err != nil {
+		return err
+	}
+	s.upsertAccountLocked(&index, Account{
+		DID:    did,
+		Handle: handle,
+		Method: AuthMethodPassword,
+	})
+	index.ActiveDID = did
+	if err := s.saveIndexLocked(index); err != nil {
+		return err
+	}
+	return s.deleteSecret(sessionKey(did))
 }
 
 func (s *KeyringStore) GetSession(_ context.Context, did syntax.DID, _ string) (*oauth.ClientSessionData, error) {
@@ -311,7 +348,7 @@ func (s *KeyringStore) GetSession(_ context.Context, did syntax.DID, _ string) (
 	}
 	account, err := findAccount(index, did.String())
 	if err != nil || account.Method != AuthMethodOAuth {
-		return nil, keyring.ErrNotFound
+		return nil, secretstore.ErrNotFound
 	}
 	var session oauth.ClientSessionData
 	if err := s.getSecret(sessionKey(account.DID), &session); err != nil {
@@ -336,6 +373,32 @@ func (s *KeyringStore) SaveSession(_ context.Context, session oauth.ClientSessio
 		return err
 	}
 	return s.deleteSecret(passwordKey(did))
+}
+
+// RefreshSession updates an existing OAuth session only if the stored account
+// is still OAuth for the same DID and still matches expectedRefreshToken.
+func (s *KeyringStore) RefreshSession(expectedRefreshToken string, updated oauth.ClientSessionData) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index, err := s.loadIndexLocked()
+	if err != nil {
+		return err
+	}
+	did := updated.AccountDID.String()
+	account, err := findAccount(index, did)
+	if err != nil || account.Method != AuthMethodOAuth {
+		return nil
+	}
+	if expectedRefreshToken != "" {
+		var current oauth.ClientSessionData
+		if err := s.getSecret(sessionKey(did), &current); err != nil {
+			return nil
+		}
+		if current.RefreshToken != expectedRefreshToken {
+			return nil
+		}
+	}
+	return s.saveSecret(sessionKey(did), updated)
 }
 
 func (s *KeyringStore) DeleteSession(_ context.Context, did syntax.DID, _ string) error {
@@ -365,7 +428,7 @@ func (s *KeyringStore) GetPasswordSession(_ context.Context, did syntax.DID) (*a
 	}
 	account, err := findAccount(index, did.String())
 	if err != nil || account.Method != AuthMethodPassword {
-		return nil, keyring.ErrNotFound
+		return nil, secretstore.ErrNotFound
 	}
 	var session atclient.PasswordSessionData
 	if err := s.getSecret(passwordKey(account.DID), &session); err != nil {
@@ -392,6 +455,33 @@ func (s *KeyringStore) SavePasswordSession(_ context.Context, session atclient.P
 	return s.deleteSecret(sessionKey(did))
 }
 
+// RefreshPasswordSession updates a stored password session only if the stored
+// account is still password-authenticated for the same DID and matches
+// expectedRefreshToken.
+func (s *KeyringStore) RefreshPasswordSession(expectedRefreshToken string, updated atclient.PasswordSessionData) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index, err := s.loadIndexLocked()
+	if err != nil {
+		return err
+	}
+	did := updated.AccountDID.String()
+	account, err := findAccount(index, did)
+	if err != nil || account.Method != AuthMethodPassword {
+		return nil
+	}
+	if expectedRefreshToken != "" {
+		var current atclient.PasswordSessionData
+		if err := s.getSecret(passwordKey(did), &current); err != nil {
+			return nil
+		}
+		if current.RefreshToken != expectedRefreshToken {
+			return nil
+		}
+	}
+	return s.saveSecret(passwordKey(did), updated)
+}
+
 func (s *KeyringStore) DeletePasswordSession(_ context.Context, did syntax.DID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -410,48 +500,14 @@ func (s *KeyringStore) DeletePasswordSession(_ context.Context, did syntax.DID) 
 	return s.saveIndexLocked(index)
 }
 
-func (s *KeyringStore) GetAuthRequestInfo(_ context.Context, state string) (*oauth.AuthRequestData, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var info oauth.AuthRequestData
-	if err := s.getSecret(requestKey(state), &info); err != nil {
-		return nil, err
-	}
-	return &info, nil
+func (s *KeyringStore) GetAuthRequestInfo(_ context.Context, _ string) (*oauth.AuthRequestData, error) {
+	return nil, secretstore.ErrNotFound
 }
 
-func (s *KeyringStore) SaveAuthRequestInfo(_ context.Context, info oauth.AuthRequestData) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pendingState = info.State
-	return s.saveSecret(requestKey(info.State), info)
+func (s *KeyringStore) SaveAuthRequestInfo(_ context.Context, _ oauth.AuthRequestData) error {
+	return errors.New("KeyringStore does not persist in-flight OAuth auth requests")
 }
 
-// verifyPendingAuthRequest verifies persistence because indigo ignores
-// SaveAuthRequestInfo errors.
-func (s *KeyringStore) verifyPendingAuthRequest() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var info oauth.AuthRequestData
-	return s.getSecret(requestKey(s.pendingState), &info)
-}
-
-func (s *KeyringStore) DeleteAuthRequestInfo(_ context.Context, state string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pendingState == state {
-		s.pendingState = ""
-	}
-	return s.deleteSecret(requestKey(state))
-}
-
-func (s *KeyringStore) DeletePendingAuthRequest() error {
-	s.mu.Lock()
-	state := s.pendingState
-	s.pendingState = ""
-	s.mu.Unlock()
-	if state == "" {
-		return nil
-	}
-	return s.deleteSecret(requestKey(state))
+func (s *KeyringStore) DeleteAuthRequestInfo(_ context.Context, _ string) error {
+	return nil
 }

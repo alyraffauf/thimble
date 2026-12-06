@@ -6,22 +6,28 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/zalando/go-keyring"
 )
 
 type sessionSource int
 
 const (
-	sessionSourceKeyring sessionSource = iota
+	sessionSourceAny sessionSource = iota
+	sessionSourceKeyring
 	sessionSourceInsecureFile
 )
 
 // SetAccount selects a specific account DID or handle for subsequent operations.
 func (m *SessionManager) SetAccount(selector string) {
+	m.setSelection(selector, sessionSourceAny)
+}
+
+func (m *SessionManager) setSelection(selector string, source sessionSource) {
 	m.mu.Lock()
 	m.selector = strings.TrimSpace(selector)
+	m.selectorSource = source
 	m.mu.Unlock()
 }
 
@@ -35,25 +41,30 @@ func (m *SessionManager) Accounts() ([]Account, string, error) {
 	if m.store != nil {
 		accounts, activeDID, keyringErr = m.store.Accounts()
 	}
-	fileAccount, hasFileAccount, err := m.findInsecureFileAccount()
+	fileAccount, hasFileAccount, fileActive, err := m.findInsecureFileAccount()
 	if err != nil {
 		return nil, "", err
 	}
 	if hasFileAccount {
 		accounts = append(accounts, fileAccount)
-		fileActiveDID := m.insecureStore.activeDID()
-		if activeDID == "" || fileActiveDID != "" {
+		if activeDID == "" || fileActive {
 			activeDID = fileAccount.DID
 		}
 	}
-	if keyringErr != nil && !errors.Is(keyringErr, keyring.ErrNotFound) && !hasFileAccount {
+	if keyringErr != nil && !errors.Is(keyringErr, secretstore.ErrNotFound) && !hasFileAccount {
 		return nil, "", keyringErr
 	}
 	return accounts, activeDID, nil
 }
 
 // SelectAccount marks the stored account matching selector (DID or handle) active.
-func (m *SessionManager) SelectAccount(selector string) (Account, error) {
+func (m *SessionManager) SelectAccount(ctx context.Context, selector string) (Account, error) {
+	unlock, err := acquireResourceLocks(ctx, m.allStoreLockKeys()...)
+	if err != nil {
+		return Account{}, err
+	}
+	defer unlock()
+
 	var keyringErr error
 	if m.store != nil {
 		account, err := m.store.SelectAccount(selector)
@@ -63,12 +74,12 @@ func (m *SessionManager) SelectAccount(selector string) (Account, error) {
 					return Account{}, err
 				}
 			}
-			m.SetAccount(account.DID)
+			m.setSelection(account.DID, sessionSourceKeyring)
 			return account, nil
 		}
 		keyringErr = err
 	}
-	fileAccount, hasFileAccount, fileErr := m.findInsecureFileAccount()
+	fileAccount, hasFileAccount, _, fileErr := m.findInsecureFileAccount()
 	if fileErr != nil {
 		return Account{}, fileErr
 	}
@@ -76,10 +87,10 @@ func (m *SessionManager) SelectAccount(selector string) (Account, error) {
 		if err := m.insecureStore.setActive(true); err != nil {
 			return Account{}, err
 		}
-		m.SetAccount(fileAccount.DID)
+		m.setSelection(fileAccount.DID, sessionSourceInsecureFile)
 		return fileAccount, nil
 	}
-	if keyringErr != nil {
+	if keyringErr != nil && !errors.Is(keyringErr, secretstore.ErrNotFound) {
 		return Account{}, keyringErr
 	}
 	return Account{}, ErrNotAuthenticated
@@ -87,19 +98,20 @@ func (m *SessionManager) SelectAccount(selector string) (Account, error) {
 
 // Logout revokes (best-effort) and deletes credentials for the active stored account.
 func (m *SessionManager) Logout(ctx context.Context) error {
-	unlock, err := acquireAuthLock(ctx, m.authLockPath())
+	unlock, err := acquireResourceLocks(ctx, m.allStoreLockKeys()...)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return m.logoutLocked(ctx)
-}
 
-func (m *SessionManager) logoutLocked(ctx context.Context) error {
 	account, source, err := m.activeAccount()
 	if err != nil {
 		return err
 	}
+	return m.logoutAccountLocked(ctx, account, source)
+}
+
+func (m *SessionManager) logoutAccountLocked(ctx context.Context, account Account, source sessionSource) error {
 	if source == sessionSourceInsecureFile {
 		return m.logoutFileLocked(ctx)
 	}
@@ -109,7 +121,7 @@ func (m *SessionManager) logoutLocked(ctx context.Context) error {
 	}
 	switch account.Method {
 	case AuthMethodOAuth:
-		if app, err := m.oauthAppForAccount(account, source); err == nil {
+		if app, err := m.oauthAppForAccount(account, m.store); err == nil {
 			_ = app.Logout(ctx, did, "")
 		}
 		if err := m.store.DeleteSession(ctx, did, ""); err != nil {
@@ -117,7 +129,7 @@ func (m *SessionManager) logoutLocked(ctx context.Context) error {
 		}
 	case AuthMethodPassword:
 		passwordSession, err := m.store.GetPasswordSession(ctx, did)
-		if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+		if err != nil && !errors.Is(err, secretstore.ErrNotFound) {
 			return err
 		}
 		if passwordSession != nil {
@@ -136,44 +148,42 @@ func (m *SessionManager) logoutLocked(ctx context.Context) error {
 	return nil
 }
 
-// LogoutAll revokes (best-effort) and clears all stored accounts across both stores.
+// LogoutAll revokes (best-effort) and clears all stored accounts across both
+// stores independently without mutating the manager's selector. Returns
+// ErrNotAuthenticated only when both stores are confirmed empty with no errors.
 func (m *SessionManager) LogoutAll(ctx context.Context) error {
-	unlock, err := acquireAuthLock(ctx, m.authLockPath())
+	unlock, err := acquireResourceLocks(ctx, m.allStoreLockKeys()...)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
 	var (
-		accounts   []Account
-		keyringErr error
+		keyringAccounts []Account
+		keyringErr      error
 	)
 	if m.store != nil {
-		accounts, _, keyringErr = m.store.Accounts()
-	}
-	_, hasFileAccount, err := m.findInsecureFileAccount()
-	if err != nil {
-		return err
-	}
-	if keyringErr != nil && !errors.Is(keyringErr, keyring.ErrNotFound) {
-		if !hasFileAccount {
-			return keyringErr
+		keyringAccounts, _, keyringErr = m.store.Accounts()
+		if errors.Is(keyringErr, secretstore.ErrNotFound) {
+			keyringErr = nil
 		}
-		accounts = nil
 	}
-	if len(accounts) == 0 && !hasFileAccount {
+
+	_, hasFileAccount, _, fileErr := m.findInsecureFileAccount()
+
+	if len(keyringAccounts) == 0 && !hasFileAccount && keyringErr == nil && fileErr == nil {
 		return ErrNotAuthenticated
 	}
 
-	m.mu.Lock()
-	originalSelector := m.selector
-	m.mu.Unlock()
-	defer m.SetAccount(originalSelector)
-
 	var errs []error
-	for _, account := range accounts {
-		m.SetAccount(account.DID)
-		if err := m.logoutLocked(ctx); err != nil {
+	if keyringErr != nil {
+		errs = append(errs, fmt.Errorf("list keyring accounts: %w", keyringErr))
+	}
+	if fileErr != nil {
+		errs = append(errs, fmt.Errorf("read credentials file: %w", fileErr))
+	}
+	for _, account := range keyringAccounts {
+		if err := m.logoutAccountLocked(ctx, account, sessionSourceKeyring); err != nil {
 			errs = append(errs, fmt.Errorf("logout %s: %w", account.DID, err))
 		}
 	}
@@ -186,12 +196,12 @@ func (m *SessionManager) LogoutAll(ctx context.Context) error {
 }
 
 func (m *SessionManager) logoutFileLocked(ctx context.Context) error {
-	account, found, err := m.insecureStore.FindAccount()
+	account, found, _, err := m.insecureStore.FindAccount()
 	if err != nil {
 		return err
 	}
 	if found && account.Method == AuthMethodOAuth {
-		if app, appErr := m.oauthAppForAccount(account, sessionSourceInsecureFile); appErr == nil {
+		if app, appErr := m.oauthAppForAccount(account, m.insecureStore); appErr == nil {
 			_ = app.Logout(ctx, syntax.DID(account.DID), "")
 		}
 		return m.insecureStore.DeleteSession(ctx, syntax.DID(account.DID), "")
@@ -213,10 +223,25 @@ func (m *SessionManager) logoutFileLocked(ctx context.Context) error {
 func (m *SessionManager) activeAccount() (Account, sessionSource, error) {
 	m.mu.Lock()
 	selector := m.selector
+	preferredSource := m.selectorSource
 	m.mu.Unlock()
 
-	if selector == "" && m.insecureStore != nil {
-		selector = m.insecureStore.activeDID()
+	fileAccount, hasFileAccount, fileActive, fileErr := m.findInsecureFileAccount()
+	if fileErr != nil {
+		return Account{}, sessionSourceAny, fileErr
+	}
+
+	// If the caller explicitly selected the insecure file store, or if the
+	// insecure file store is persisted as active and matches the selector,
+	// prefer the file store over any keyring account with the same DID.
+	if preferredSource == sessionSourceInsecureFile ||
+		(preferredSource == sessionSourceAny && hasFileAccount && fileActive && selectorMatches(selector, fileAccount)) {
+		if hasFileAccount && selectorMatches(selector, fileAccount) {
+			return fileAccount, sessionSourceInsecureFile, nil
+		}
+		if preferredSource == sessionSourceInsecureFile {
+			return Account{}, sessionSourceInsecureFile, ErrNotAuthenticated
+		}
 	}
 
 	var keyringErr error
@@ -227,22 +252,19 @@ func (m *SessionManager) activeAccount() (Account, sessionSource, error) {
 		}
 		keyringErr = err
 	}
-	fileAccount, hasFileAccount, fileErr := m.findInsecureFileAccount()
-	if fileErr != nil {
-		return Account{}, sessionSourceKeyring, fileErr
-	}
-	if hasFileAccount && selectorMatches(selector, fileAccount) {
+
+	if preferredSource != sessionSourceKeyring && hasFileAccount && selectorMatches(selector, fileAccount) {
 		return fileAccount, sessionSourceInsecureFile, nil
 	}
-	if keyringErr != nil && !errors.Is(keyringErr, keyring.ErrNotFound) {
+	if keyringErr != nil && !errors.Is(keyringErr, secretstore.ErrNotFound) {
 		return Account{}, sessionSourceKeyring, keyringErr
 	}
-	return Account{}, sessionSourceKeyring, ErrNotAuthenticated
+	return Account{}, sessionSourceAny, ErrNotAuthenticated
 }
 
-func (m *SessionManager) findInsecureFileAccount() (Account, bool, error) {
+func (m *SessionManager) findInsecureFileAccount() (Account, bool, bool, error) {
 	if m.insecureStore == nil {
-		return Account{}, false, nil
+		return Account{}, false, false, nil
 	}
 	return m.insecureStore.FindAccount()
 }

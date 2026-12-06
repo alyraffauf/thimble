@@ -1,25 +1,21 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-)
 
-const (
-	maxGitStdoutBytes = maxToolOutputBytes + 1
-	maxGitStderrBytes = 8 * 1024
+	"github.com/alyraffauf/thimble/internal/gitcmd"
+	"github.com/alyraffauf/thimble/internal/llm"
 )
 
 func (tb *localToolbox) gitTools() []Tool {
 	return []Tool{
 		{
-			Def: ToolDef{
+			Def: llm.ToolDef{
 				Name:        "git_diff",
 				Description: "Run read-only git diff in the PR worktree. Defaults to base..head of the pull request.",
 				InputSchema: map[string]any{
@@ -34,7 +30,7 @@ func (tb *localToolbox) gitTools() []Tool {
 			Handler: tb.gitDiff,
 		},
 		{
-			Def: ToolDef{
+			Def: llm.ToolDef{
 				Name:        "git_log",
 				Description: "Show compact commit history in the PR worktree.",
 				InputSchema: map[string]any{
@@ -49,7 +45,7 @@ func (tb *localToolbox) gitTools() []Tool {
 			Handler: tb.gitLog,
 		},
 		{
-			Def: ToolDef{
+			Def: llm.ToolDef{
 				Name:        "git_show",
 				Description: "Show a commit patch or a file at a specific git revision.",
 				InputSchema: map[string]any{
@@ -71,10 +67,8 @@ func (tb *localToolbox) gitDiff(ctx context.Context, raw json.RawMessage) (strin
 		Head string `json:"head"`
 		Path string `json:"path"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return "", fmt.Errorf("invalid git_diff arguments: %w", err)
-		}
+	if err := decodeToolArgs(raw, &in, false); err != nil {
+		return "", fmt.Errorf("invalid git_diff arguments: %w", err)
 	}
 
 	base := strings.TrimSpace(in.Base)
@@ -117,7 +111,7 @@ func (tb *localToolbox) gitDiff(ctx context.Context, raw json.RawMessage) (strin
 	}
 	args = append(args, "--")
 	if p := strings.TrimSpace(in.Path); p != "" {
-		relPath, err := tb.validateRelativePathForGit(p)
+		relPath, err := validateRelativePathForGit(p)
 		if err != nil {
 			return "", err
 		}
@@ -144,10 +138,8 @@ func (tb *localToolbox) gitLog(ctx context.Context, raw json.RawMessage) (string
 		Limit int    `json:"limit"`
 		Path  string `json:"path"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return "", fmt.Errorf("invalid git_log arguments: %w", err)
-		}
+	if err := decodeToolArgs(raw, &in, false); err != nil {
+		return "", fmt.Errorf("invalid git_log arguments: %w", err)
 	}
 	rev := strings.TrimSpace(in.Rev)
 	if err := validateGitRef(rev); err != nil {
@@ -160,7 +152,7 @@ func (tb *localToolbox) gitLog(ctx context.Context, raw json.RawMessage) (string
 		args = append(args, rev)
 	}
 	if p := strings.TrimSpace(in.Path); p != "" {
-		relPath, err := tb.validateRelativePathForGit(p)
+		relPath, err := validateRelativePathForGit(p)
 		if err != nil {
 			return "", err
 		}
@@ -174,10 +166,8 @@ func (tb *localToolbox) gitShow(ctx context.Context, raw json.RawMessage) (strin
 		Rev  string `json:"rev"`
 		Path string `json:"path"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return "", fmt.Errorf("invalid git_show arguments: %w", err)
-		}
+	if err := decodeToolArgs(raw, &in, false); err != nil {
+		return "", fmt.Errorf("invalid git_show arguments: %w", err)
 	}
 	rev := strings.TrimSpace(in.Rev)
 	if rev == "" {
@@ -189,7 +179,7 @@ func (tb *localToolbox) gitShow(ctx context.Context, raw json.RawMessage) (strin
 
 	target := rev
 	if p := strings.TrimSpace(in.Path); p != "" {
-		relPath, err := tb.validateRelativePathForGit(p)
+		relPath, err := validateRelativePathForGit(p)
 		if err != nil {
 			return "", err
 		}
@@ -198,16 +188,10 @@ func (tb *localToolbox) gitShow(ctx context.Context, raw json.RawMessage) (strin
 	return tb.runGit(ctx, "show", "--no-ext-diff", "--no-textconv", target)
 }
 
-func (tb *localToolbox) validateRelativePathForGit(rel string) (string, error) {
-	cleaned := filepath.Clean(strings.TrimSpace(rel))
-	if cleaned == "" || cleaned == "." {
-		return ".", nil
-	}
-	if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path %q escapes workspace", rel)
-	}
-	if isGitInternalPath(cleaned) {
-		return "", fmt.Errorf("access to .git internals (%q) is not allowed", rel)
+func validateRelativePathForGit(rel string) (string, error) {
+	cleaned, err := validateWorkspaceRelPath(rel)
+	if err != nil {
+		return "", err
 	}
 	return filepath.ToSlash(cleaned), nil
 }
@@ -225,59 +209,25 @@ func validateGitRef(ref string) error {
 	return nil
 }
 
-// limitedBuffer caps memory captured from git subprocesses while draining any
-// excess bytes so the child process does not block on a full pipe.
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	origLen := len(p)
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return origLen, nil
-	}
-	if len(p) > remaining {
-		p = p[:remaining]
-		b.truncated = true
-	}
-	_, _ = b.buf.Write(p)
-	return origLen, nil
-}
-
-func (b *limitedBuffer) String() string {
-	return b.buf.String()
-}
-
 func (tb *localToolbox) runGit(ctx context.Context, args ...string) (string, error) {
-	fullArgs := append([]string{"-C", tb.root}, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = []string{
+	fullArgs := append([]string{"--literal-pathspecs"}, args...)
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 	}
-	stdout := &limitedBuffer{limit: maxGitStdoutBytes}
-	stderr := &limitedBuffer{limit: maxGitStderrBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return "", fmt.Errorf("git %s: %s", args[0], truncateText(msg, 1024))
+	rawOut, truncated, err := gitcmd.RunCapped(ctx, tb.root, env, maxToolOutputBytes, fullArgs...)
+	if err != nil {
+		return "", fmt.Errorf("%s", truncateText(err.Error(), 1024))
 	}
-	out := stdout.String()
+	out := string(rawOut)
 	if strings.TrimSpace(out) == "" {
 		return "(no output)", nil
 	}
-	if stdout.truncated {
-		return truncateText(out, maxToolOutputBytes), nil
+	if truncated {
+		return gitcmd.AppendTruncationNotice(out, maxToolOutputBytes, "\n... (truncated)"), nil
 	}
-	return truncateText(out, maxToolOutputBytes), nil
+	return out, nil
 }

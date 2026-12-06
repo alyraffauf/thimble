@@ -2,93 +2,30 @@ package e2e_test
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/llm"
+	"github.com/alyraffauf/thimble/internal/tangledclient"
+	"github.com/coder/websocket"
 )
 
 type errRecordPutter struct{}
 
 func (errRecordPutter) PutRecord(context.Context, atpauth.PutRecordInput) error {
 	return errors.New("simulated pre-restart PDS outage")
-}
-
-const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-// writeWSTextFrame writes a single unmasked server-to-client RFC 6455 text frame.
-func writeWSTextFrame(w io.Writer, payload []byte) error {
-	header := []byte{0x81} // FIN=1, opcode=text
-	n := len(payload)
-	switch {
-	case n < 126:
-		header = append(header, byte(n))
-	case n <= 0xffff:
-		header = append(header, 126, byte(n>>8), byte(n))
-	default:
-		var ext [8]byte
-		binary.BigEndian.PutUint64(ext[:], uint64(n))
-		header = append(header, 127)
-		header = append(header, ext[:]...)
-	}
-	if _, err := w.Write(header); err != nil {
-		return err
-	}
-	_, err := w.Write(payload)
-	return err
-}
-
-func acceptWebSocket(w http.ResponseWriter, r *http.Request) (io.ReadWriteCloser, error) {
-	key := r.Header.Get("Sec-WebSocket-Key")
-	sum := sha1.Sum([]byte(key + wsGUID))
-	accept := base64.StdEncoding.EncodeToString(sum[:])
-
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		return nil, io.ErrUnexpectedEOF
-	}
-	conn, buf, err := hj.Hijack()
-	if err != nil {
-		return nil, err
-	}
-
-	var resp strings.Builder
-	resp.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
-	resp.WriteString("Upgrade: websocket\r\n")
-	resp.WriteString("Connection: Upgrade\r\n")
-	resp.WriteString("Sec-WebSocket-Accept: " + accept + "\r\n")
-	if protos := r.Header.Get("Sec-WebSocket-Protocol"); protos != "" {
-		first := strings.TrimSpace(strings.Split(protos, ",")[0])
-		if first != "" {
-			resp.WriteString("Sec-WebSocket-Protocol: " + first + "\r\n")
-		}
-	}
-	resp.WriteString("\r\n")
-
-	if _, err := buf.WriteString(resp.String()); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := buf.Flush(); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return conn, nil
 }
 
 func makeJetstreamLiveCommitFrame(t *testing.T, seq uint64, did, collection, rkey, cid string, record map[string]any) []byte {
@@ -124,16 +61,16 @@ func makeJetstreamLiveCommitFrame(t *testing.T, seq uint64, did, collection, rke
 //  4. After closing SQLite and restarting Daemon.Run, the daemon reconnects
 //     with ?cursor=<savedSeq> in the WebSocket request URL.
 func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
-	ctx := context.Background()
-	env := newTangledEnv(t)
-	defer env.close()
+	ctx, cancelTest := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancelTest)
 
+	env := newTangledEnv(t)
 	dataDir := t.TempDir()
 
 	// Seed a pending attestation on disk before Daemon.Run starts to verify
 	// startup retry drains it automatically.
 	const staleAttestURI = "at://did:web:repo.alice.example.com/org.tangled.feed.comment/3lf4prequeued"
-	q := atpauth.NewAttestationQueue(filepath.Join(dataDir, "attestations"), nil)
+	q := tangledclient.NewAttestationQueue(filepath.Join(dataDir, "attestations"), nil)
 	if err := q.QueueAndSubmit(ctx, errRecordPutter{}, botDID, staleAttestURI, cidTicket, "create"); err == nil {
 		t.Fatal("expected initial QueueAndSubmit with failing putter to return error and leave pending file on disk")
 	}
@@ -149,53 +86,58 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 	})
 
 	var (
-		jsMu          sync.Mutex
-		jsQueries     []url.Values
-		reconnectSeen = make(chan url.Values, 2)
-		activeConns   []io.Closer
+		expectRestart atomic.Bool
+		sentInitial   atomic.Bool
+		reconnectSeen = make(chan url.Values, 1)
+		wsErrs        = make(chan error, 4)
+
+		connsMu     sync.Mutex
+		activeConns []*websocket.Conn
 	)
 	jsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/xrpc/network.bsky.jetstream.subscribeEvents" {
 			http.NotFound(w, r)
 			return
 		}
-		conn, err := acceptWebSocket(w, r)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+		})
 		if err != nil {
+			wsErrs <- err
 			return
 		}
-		jsMu.Lock()
-		callNum := len(jsQueries) + 1
-		qCopy := r.URL.Query()
-		jsQueries = append(jsQueries, qCopy)
+		connsMu.Lock()
 		activeConns = append(activeConns, conn)
-		jsMu.Unlock()
+		connsMu.Unlock()
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
-		if callNum == 1 {
-			_ = writeWSTextFrame(conn, ticketFrame)
-		} else {
+		if expectRestart.Load() {
 			select {
-			case reconnectSeen <- qCopy:
+			case reconnectSeen <- r.URL.Query():
 			default:
+			}
+		} else if sentInitial.CompareAndSwap(false, true) {
+			if err := conn.Write(r.Context(), websocket.MessageText, ticketFrame); err != nil {
+				wsErrs <- err
+				return
 			}
 		}
 
-		// Hold the socket open until the client closes or test finishes.
-		var sink [256]byte
+		// Hold the socket open until the client closes or the test ends.
 		for {
-			if _, err := conn.Read(sink[:]); err != nil {
-				_ = conn.Close()
+			if _, _, err := conn.Read(r.Context()); err != nil {
 				return
 			}
 		}
 	}))
-	defer func() {
-		jsMu.Lock()
+	t.Cleanup(func() {
+		connsMu.Lock()
 		for _, c := range activeConns {
-			_ = c.Close()
+			_ = c.Close(websocket.StatusGoingAway, "test cleanup")
 		}
-		jsMu.Unlock()
+		connsMu.Unlock()
 		jsSrv.Close()
-	}()
+	})
 
 	var (
 		llmMu   sync.Mutex
@@ -241,7 +183,7 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 			"content":     []map[string]any{{"type": "text", "text": "Done."}},
 		})
 	}))
-	defer llmSrv.Close()
+	t.Cleanup(llmSrv.Close)
 
 	agentCfg := config.AgentConfig{
 		Provider:       config.ProviderAnthropic,
@@ -251,7 +193,7 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 		MaxTokens:      1024,
 		ResumeSessions: true,
 	}
-	provider := agent.NewAnthropicProvider("sk-ant-ws", llmSrv.URL, llmSrv.Client())
+	provider := llm.NewAnthropicProvider("sk-ant-ws", llmSrv.URL, llmSrv.Client())
 	withLocalJS := func(cfg *config.Config) {
 		cfg.Jetstream.Host = jsSrv.URL
 		cfg.Jetstream.FailoverHosts = nil
@@ -260,17 +202,28 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 
 	// --- Run 1: Startup attestation retry + live WebSocket event + cursor save ---
 	d1, st1, _ := env.buildStack(ctx, dataDir, agentCfg, provider, withLocalJS)
-	run1Ctx, cancel1 := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel1()
-	run1Done := make(chan error, 1)
+	run1Ctx, cancel1 := context.WithCancel(ctx)
+	run1Done := make(chan struct{})
+	var run1Err error
 	go func() {
-		run1Done <- d1.Run(run1Ctx)
+		defer close(run1Done)
+		run1Err = d1.Run(run1Ctx)
 	}()
+	t.Cleanup(func() {
+		cancel1()
+		<-run1Done
+	})
 
 	// Wait until the live event review, PDS attestation, and SQLite cursor save all complete.
 	streamKey := "jetstream-v2-seq:" + jsSrv.URL
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	for {
+		select {
+		case err := <-wsErrs:
+			t.Fatalf("local Jetstream WebSocket error: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for run 1 review, attestation, and cursor save")
+		default:
+		}
 		if len(env.snapshotPosted()) >= 1 && len(env.snapshotAttestations()) >= 2 {
 			if saved, err := st1.GetCursor(ctx, streamKey); err == nil && saved.Seq == ticketSeq {
 				break
@@ -279,8 +232,9 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	cancel1()
-	if err := <-run1Done; err != nil {
-		t.Fatalf("d1.Run() returned unexpected error: %v", err)
+	<-run1Done
+	if run1Err != nil {
+		t.Fatalf("d1.Run() returned unexpected error: %v", run1Err)
 	}
 
 	posted := env.snapshotPosted()
@@ -299,21 +253,28 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 		t.Fatalf("close store after run 1: %v", err)
 	}
 
-	// --- Run 2: Restart daemon and verify WebSocket reconnects with saved cursor ---
-	d2, st2, _ := env.buildStack(ctx, dataDir, agentCfg, provider, withLocalJS)
-	defer func() { _ = st2.Close() }()
+	// Only start capturing the restart connection AFTER run 1 has fully exited,
+	// so a run-1 reconnect can never falsely satisfy the run-2 cursor assertion.
+	expectRestart.Store(true)
 
-	run2Ctx, cancel2 := context.WithTimeout(ctx, 10*time.Second)
-	run2Done := make(chan error, 1)
+	// --- Run 2: Restart daemon and verify WebSocket reconnects with saved cursor ---
+	d2, _, _ := env.buildStack(ctx, dataDir, agentCfg, provider, withLocalJS)
+
+	run2Ctx, cancel2 := context.WithCancel(ctx)
+	run2Done := make(chan struct{})
+	var run2Err error
 	go func() {
-		run2Done <- d2.Run(run2Ctx)
+		defer close(run2Done)
+		run2Err = d2.Run(run2Ctx)
 	}()
-	defer func() {
+	t.Cleanup(func() {
 		cancel2()
 		<-run2Done
-	}()
+	})
 
 	select {
+	case err := <-wsErrs:
+		t.Fatalf("local Jetstream WebSocket error during restart: %v", err)
 	case q := <-reconnectSeen:
 		if got := q.Get("cursor"); got != "42001" {
 			t.Fatalf("reconnect Jetstream cursor query = %q, want 42001 (query=%v)", got, q)
@@ -324,14 +285,12 @@ func TestEndToEndDaemonRunLiveJetstreamWebSocketAndCursorResume(t *testing.T) {
 		if got := q.Get("kinds"); got != "commit" {
 			t.Fatalf("reconnect Jetstream kinds query = %q, want commit (query=%v)", got, q)
 		}
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
 		t.Fatalf("timed out waiting for d2.Run() to reconnect to local Jetstream server")
 	}
 	cancel2()
-	if err := <-run2Done; err != nil {
-		t.Fatalf("d2.Run() returned unexpected error: %v", err)
+	<-run2Done
+	if run2Err != nil {
+		t.Fatalf("d2.Run() returned unexpected error: %v", run2Err)
 	}
-	// Avoid double-receive in deferred cleanup.
-	run2Done = make(chan error, 1)
-	run2Done <- nil
 }

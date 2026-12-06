@@ -15,19 +15,26 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/alyraffauf/thimble/internal/gitcmd"
+	"github.com/alyraffauf/thimble/internal/llm"
 )
 
 const (
-	maxToolOutputBytes = 32 * 1024
-	maxReadFileLines   = 300
-	maxSearchFileBytes = 1024 * 1024
-	maxSearchLineBytes = 400
-	defaultListEntries = 150
-	maxListEntries     = 400
-	defaultSearchHits  = 50
-	maxSearchHits      = 150
-	defaultLogCommits  = 20
-	maxLogCommits      = 50
+	maxToolOutputBytes     = 32 * 1024
+	maxReadFileLines       = 300
+	maxReadLineBytes       = 16 * 1024
+	maxSearchFileBytes     = 1024 * 1024
+	maxSearchLineBytes     = 400
+	maxSearchScanLineBytes = 64 * 1024
+	maxSubprocessStderr    = 8 * 1024
+	listReadDirBatchSize   = 64
+	defaultListEntries     = 150
+	maxListEntries         = 400
+	defaultSearchHits      = 50
+	maxSearchHits          = 150
+	defaultLogCommits      = 20
+	maxLogCommits          = 50
 )
 
 type localToolbox struct {
@@ -53,7 +60,7 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 
 	fsTools := []Tool{
 		{
-			Def: ToolDef{
+			Def: llm.ToolDef{
 				Name:        "read_file",
 				Description: "Read a text file inside the PR worktree with 1-based line numbers. Use start_line and end_line to paginate large files.",
 				InputSchema: map[string]any{
@@ -69,7 +76,7 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 			Handler: tb.readFile,
 		},
 		{
-			Def: ToolDef{
+			Def: llm.ToolDef{
 				Name:        "list_files",
 				Description: "List files in the PR worktree (excluding .git), optionally restricted to a subdirectory.",
 				InputSchema: map[string]any{
@@ -83,7 +90,7 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 			Handler: tb.listFiles,
 		},
 		{
-			Def: ToolDef{
+			Def: llm.ToolDef{
 				Name:        "search_files",
 				Description: "Search text files in the PR worktree by regular expression (uses ripgrep when available, respecting .gitignore). Returns path:line: text matches.",
 				InputSchema: map[string]any{
@@ -103,16 +110,33 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 	return append(fsTools, tb.gitTools()...), nil
 }
 
-func (tb *localToolbox) resolvePath(rel string) (string, string, error) {
-	cleaned := filepath.Clean(strings.TrimSpace(rel))
+// validateWorkspaceRelPath performs shared lexical validation for both live
+// filesystem tools and Git path filters.
+func validateWorkspaceRelPath(rel string) (string, error) {
+	trimmed := strings.TrimSpace(rel)
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("path %q contains NUL byte", rel)
+	}
+	cleaned := filepath.Clean(trimmed)
 	if cleaned == "" || cleaned == "." {
-		return tb.root, ".", nil
+		return ".", nil
 	}
 	if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", "", fmt.Errorf("path %q escapes workspace", rel)
+		return "", fmt.Errorf("path %q escapes workspace", rel)
 	}
 	if isGitInternalPath(cleaned) {
-		return "", "", fmt.Errorf("access to .git internals (%q) is not allowed", rel)
+		return "", fmt.Errorf("access to .git internals (%q) is not allowed", rel)
+	}
+	return cleaned, nil
+}
+
+func (tb *localToolbox) resolvePath(rel string) (string, string, error) {
+	cleaned, err := validateWorkspaceRelPath(rel)
+	if err != nil {
+		return "", "", err
+	}
+	if cleaned == "." {
+		return tb.root, ".", nil
 	}
 
 	candidate := filepath.Join(tb.root, cleaned)
@@ -141,7 +165,7 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 		StartLine int    `json:"start_line"`
 		EndLine   int    `json:"end_line"`
 	}
-	if err := json.Unmarshal(raw, &in); err != nil {
+	if err := decodeToolArgs(raw, &in, false); err != nil {
 		return "", fmt.Errorf("invalid read_file arguments: %w", err)
 	}
 	if strings.TrimSpace(in.Path) == "" {
@@ -195,16 +219,22 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 	}
 
 	var out strings.Builder
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	br := bufio.NewReaderSize(f, 32*1024)
 	lineNo := 0
 	lastIncluded := 0
 	hasMoreLines := false
 	truncatedByBytes := false
 
-	for scanner.Scan() {
+	for {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
+		}
+		text, clipped, hasLine, rerr := readBoundedLine(br, maxReadLineBytes)
+		if rerr != nil {
+			return "", fmt.Errorf("read %q: %w", relSlash, rerr)
+		}
+		if !hasLine {
+			break
 		}
 		lineNo++
 		if lineNo < startLine {
@@ -214,16 +244,34 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 			hasMoreLines = true
 			break
 		}
-		line := fmt.Sprintf("%d: %s\n", lineNo, scanner.Text())
-		if out.Len()+len(line) > maxToolOutputBytes {
+
+		prefix := fmt.Sprintf("%d: ", lineNo)
+		suffix := "\n"
+		if clipped {
+			suffix = " ... [line clipped]\n"
+		}
+		entryLen := len(prefix) + len(text) + len(suffix)
+		if out.Len()+entryLen > maxToolOutputBytes {
+			if out.Len() == 0 {
+				// Always emit a bounded preview of the first requested line instead
+				// of returning a misleading "File has N lines" message.
+				avail := maxToolOutputBytes - len(prefix) - len(" ... [line clipped]\n")
+				if avail < 0 {
+					avail = 0
+				}
+				preview, _ := gitcmd.ClipUTF8(text, avail)
+				out.WriteString(prefix)
+				out.WriteString(preview)
+				out.WriteString(" ... [line clipped]\n")
+				lastIncluded = lineNo
+			}
 			truncatedByBytes = true
 			break
 		}
-		out.WriteString(line)
+		out.WriteString(prefix)
+		out.WriteString(text)
+		out.WriteString(suffix)
 		lastIncluded = lineNo
-	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("scan %q: %w", relSlash, err)
 	}
 
 	if out.Len() == 0 {
@@ -231,7 +279,7 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 	}
 
 	var header string
-	if hasMoreLines {
+	if hasMoreLines || truncatedByBytes {
 		header = fmt.Sprintf("File: %s (lines %d-%d, more lines follow)\n", relSlash, startLine, lastIncluded)
 	} else {
 		header = fmt.Sprintf("File: %s (lines %d-%d of %d)\n", relSlash, startLine, lastIncluded, lineNo)
@@ -242,15 +290,55 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 	return header + out.String(), nil
 }
 
-func (tb *localToolbox) listFiles(_ context.Context, raw json.RawMessage) (string, error) {
+// readBoundedLine reads one logical line from br, keeping at most maxBytes of
+// its content while draining the remainder up to '\n' or EOF so line numbering
+// remains exact even when files contain multi-megabyte minified lines.
+func readBoundedLine(br *bufio.Reader, maxBytes int) (line string, clipped bool, hasLine bool, err error) {
+	var buf bytes.Buffer
+	for {
+		frag, rerr := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			hasLine = true
+			if !clipped {
+				remaining := maxBytes - buf.Len()
+				if len(frag) <= remaining {
+					buf.Write(frag)
+				} else {
+					if remaining > 0 {
+						buf.Write(frag[:remaining])
+					}
+					clipped = true
+				}
+			}
+		}
+		if rerr == nil {
+			break
+		}
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		return "", false, false, rerr
+	}
+	if !hasLine {
+		return "", false, false, nil
+	}
+	s := strings.TrimRight(buf.String(), "\r\n")
+	if clipped {
+		s, _ = gitcmd.ClipUTF8(s, maxBytes)
+	}
+	return s, clipped, true, nil
+}
+
+func (tb *localToolbox) listFiles(ctx context.Context, raw json.RawMessage) (string, error) {
 	var in struct {
 		Path       string `json:"path"`
 		MaxEntries int    `json:"max_entries"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return "", fmt.Errorf("invalid list_files arguments: %w", err)
-		}
+	if err := decodeToolArgs(raw, &in, false); err != nil {
+		return "", fmt.Errorf("invalid list_files arguments: %w", err)
 	}
 
 	target, _, err := tb.resolvePath(in.Path)
@@ -259,49 +347,78 @@ func (tb *localToolbox) listFiles(_ context.Context, raw json.RawMessage) (strin
 	}
 	limit := clampInt(in.MaxEntries, defaultListEntries, maxListEntries)
 
+	info, err := os.Stat(target)
+	if err != nil {
+		return "", fmt.Errorf("stat %q: %w", in.Path, err)
+	}
+	if !info.IsDir() {
+		rel, err := filepath.Rel(tb.root, target)
+		if err != nil {
+			return "", fmt.Errorf("list files: %w", err)
+		}
+		return filepath.ToSlash(rel), nil
+	}
+
 	var entries []string
 	truncated := false
-	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
+	queue := []string{target}
+
+	for len(queue) > 0 && !truncated {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-		if p == target {
-			return nil
-		}
-		if d.Name() == ".git" {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			// Skip symlinks pointing outside the worktree.
-			realP, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				return nil
-			}
-			relCheck, err := filepath.Rel(tb.root, realP)
-			if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-				return nil
-			}
-		}
-		if d.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(tb.root, p)
+		dir := queue[0]
+		queue = queue[1:]
+
+		f, err := os.Open(dir)
 		if err != nil {
-			return nil
+			continue
 		}
-		if len(entries) >= limit {
-			truncated = true
-			return fs.SkipAll
+		for !truncated {
+			if ctx.Err() != nil {
+				_ = f.Close()
+				return "", ctx.Err()
+			}
+			batch, rerr := f.ReadDir(listReadDirBatchSize)
+			for _, d := range batch {
+				if d.Name() == ".git" {
+					continue
+				}
+				fullPath := filepath.Join(dir, d.Name())
+				if d.Type()&os.ModeSymlink != 0 {
+					realP, serr := filepath.EvalSymlinks(fullPath)
+					if serr != nil {
+						continue
+					}
+					relCheck, serr := filepath.Rel(tb.root, realP)
+					if serr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || isGitInternalPath(relCheck) {
+						continue
+					}
+				}
+				if d.IsDir() {
+					queue = append(queue, fullPath)
+					continue
+				}
+				rel, serr := filepath.Rel(tb.root, fullPath)
+				if serr != nil {
+					continue
+				}
+				if len(entries) >= limit {
+					truncated = true
+					break
+				}
+				entries = append(entries, filepath.ToSlash(rel))
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				break
+			}
 		}
-		entries = append(entries, filepath.ToSlash(rel))
-		return nil
-	})
-	if err != nil {
-		return "", fmt.Errorf("list files: %w", err)
+		_ = f.Close()
 	}
+
 	sort.Strings(entries)
 	if len(entries) == 0 {
 		return "(no files found)", nil
@@ -320,7 +437,7 @@ func (tb *localToolbox) searchFiles(ctx context.Context, raw json.RawMessage) (s
 		Glob       string `json:"glob"`
 		MaxMatches int    `json:"max_matches"`
 	}
-	if err := json.Unmarshal(raw, &in); err != nil {
+	if err := decodeToolArgs(raw, &in, false); err != nil {
 		return "", fmt.Errorf("invalid search_files arguments: %w", err)
 	}
 	if strings.TrimSpace(in.Pattern) == "" {
@@ -340,6 +457,31 @@ func (tb *localToolbox) searchFiles(ctx context.Context, raw json.RawMessage) (s
 		return tb.searchFilesRG(ctx, rgPath, in.Pattern, relTarget, in.Glob, limit)
 	}
 	return tb.searchFilesGo(ctx, in.Pattern, target, in.Glob, limit)
+}
+
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return origLen, nil
+	}
+	if len(p) > remaining {
+		p = p[:remaining]
+		b.truncated = true
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+func (b *cappedBuffer) String() string {
+	return b.buf.String()
 }
 
 func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relTarget, glob string, limit int) (string, error) {
@@ -362,12 +504,13 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 		"--max-filesize=1M",
 		fmt.Sprintf("--max-columns=%d", maxSearchLineBytes),
 		"--max-columns-preview",
-		"--glob=!.git/**",
 	}
 	if glob != "" {
 		args = append(args, "--glob="+glob)
 	}
-	args = append(args, "--", pattern, searchArg)
+	// Place mandatory .git exclusions last so user globs (e.g. "*") cannot
+	// re-include .git metadata or worktree .git files.
+	args = append(args, "--glob=!.git", "--glob=!.git/**", "--", pattern, searchArg)
 
 	cmd := exec.CommandContext(rgCtx, rgPath, args...)
 	cmd.Dir = tb.root
@@ -377,7 +520,7 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 	if err != nil {
 		return "", fmt.Errorf("rg stdout pipe: %w", err)
 	}
-	stderr := &limitedBuffer{limit: maxGitStderrBytes}
+	stderr := &cappedBuffer{limit: maxSubprocessStderr}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
@@ -386,10 +529,22 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 
 	var matches []string
 	truncated := false
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 16*1024), 512*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
+	br := bufio.NewReaderSize(stdout, 16*1024)
+	for {
+		line, _, hasLine, rerr := readBoundedLine(br, maxSearchScanLineBytes)
+		if rerr != nil {
+			if truncated {
+				break
+			}
+			_ = cmd.Wait()
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", fmt.Errorf("read rg output: %w", rerr)
+		}
+		if !hasLine {
+			break
+		}
 		pathPart, rest, ok := strings.Cut(line, "\x00")
 		if !ok {
 			continue
@@ -406,17 +561,13 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 			break
 		}
 	}
-	scanErr := scanner.Err()
 	waitErr := cmd.Wait()
 
 	if truncated {
-		return formatSearchMatches(matches, limit, true), nil
+		return formatSearchMatches(matches, limit, true, 0), nil
 	}
 	if ctx.Err() != nil {
 		return "", ctx.Err()
-	}
-	if scanErr != nil {
-		return "", fmt.Errorf("read rg output: %w", scanErr)
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
@@ -429,7 +580,7 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 		}
 		return "", fmt.Errorf("search_files (rg): %w", waitErr)
 	}
-	return formatSearchMatches(matches, limit, false), nil
+	return formatSearchMatches(matches, limit, false, 0), nil
 }
 
 func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob string, limit int) (string, error) {
@@ -440,12 +591,14 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob
 
 	var matches []string
 	truncated := false
+	skippedFiles := 0
 
 	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if walkErr != nil {
+			skippedFiles++
 			return nil
 		}
 		if d.Name() == ".git" {
@@ -468,26 +621,57 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob
 		}
 		info, err := d.Info()
 		if err != nil || info.Size() > maxSearchFileBytes {
+			skippedFiles++
 			return nil
 		}
-		data, err := os.ReadFile(p)
-		if err != nil || bytes.IndexByte(data, 0) >= 0 {
+		f, err := os.Open(p)
+		if err != nil {
+			skippedFiles++
 			return nil
 		}
+		defer func() { _ = f.Close() }()
+
+		probe := make([]byte, 8192)
+		n, perr := f.Read(probe)
+		if perr != nil && !errors.Is(perr, io.EOF) {
+			skippedFiles++
+			return nil
+		}
+		if bytes.IndexByte(probe[:n], 0) >= 0 {
+			return nil
+		}
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			skippedFiles++
+			return nil
+		}
+
 		rel, err := filepath.Rel(tb.root, p)
 		if err != nil {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
 
-		scanner := bufio.NewScanner(bytes.NewReader(data))
-		scanner.Buffer(make([]byte, 16*1024), 512*1024)
+		br := bufio.NewReaderSize(f, 32*1024)
 		lineNo := 0
-		for scanner.Scan() {
+		for {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			line, clipped, hasLine, rerr := readBoundedLine(br, maxSearchScanLineBytes)
+			if rerr != nil {
+				skippedFiles++
+				break
+			}
+			if !hasLine {
+				break
+			}
 			lineNo++
-			line := scanner.Text()
 			if re.MatchString(line) {
-				matches = append(matches, fmt.Sprintf("%s:%d: %s", relSlash, lineNo, truncateText(line, maxSearchLineBytes)))
+				preview := truncateText(line, maxSearchLineBytes)
+				if clipped && !strings.Contains(preview, "truncated") {
+					preview += " [line clipped]"
+				}
+				matches = append(matches, fmt.Sprintf("%s:%d: %s", relSlash, lineNo, preview))
 				if len(matches) >= limit {
 					truncated = true
 					return fs.SkipAll
@@ -499,16 +683,21 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob
 	if err != nil {
 		return "", fmt.Errorf("search files: %w", err)
 	}
-	return formatSearchMatches(matches, limit, truncated), nil
+	return formatSearchMatches(matches, limit, truncated, skippedFiles), nil
 }
 
-func formatSearchMatches(matches []string, limit int, truncated bool) string {
+func formatSearchMatches(matches []string, limit int, truncated bool, skippedFiles int) string {
+	var out string
 	if len(matches) == 0 {
-		return "(no matches)"
+		out = "(no matches)"
+	} else {
+		out = strings.Join(matches, "\n")
 	}
-	out := strings.Join(matches, "\n")
 	if truncated {
 		out += fmt.Sprintf("\n... (truncated at %d matches)", limit)
+	}
+	if skippedFiles > 0 {
+		out += fmt.Sprintf("\n(note: skipped %d file(s) due to read error or >1 MiB size limit)", skippedFiles)
 	}
 	return truncateText(out, maxToolOutputBytes)
 }

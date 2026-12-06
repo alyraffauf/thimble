@@ -1,25 +1,24 @@
 package agent
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/alyraffauf/thimble/internal/config"
+	"github.com/alyraffauf/thimble/internal/gitcmd"
+	"github.com/alyraffauf/thimble/internal/llm"
+	"github.com/alyraffauf/thimble/internal/metrics"
 	"github.com/alyraffauf/thimble/internal/store"
+	"github.com/alyraffauf/thimble/internal/tangledclient"
 )
 
-const (
-	// maxHistoryBytes caps the serialized conversation history persisted per PR
-	// session so long-lived PRs never get wedged at a provider's context limit.
-	maxHistoryBytes = 128 * 1024
-
-	baseSystemPrompt = `You are thimble, an automated code reviewer for Tangled pull requests.
+const baseSystemPrompt = `You are thimble, an automated code reviewer for Tangled pull requests.
 
 You have read-only tools scoped to the checked-out PR worktree (read_file, list_files, search_files, git_diff, git_log, git_show) and in-process Tangled tools (view_pull_request, diff_pull_request, list_issues, view_issue, view_repo, list_pipelines, view_pipeline, pipeline_status, pipeline_logs, comment_on_pull_request).
 
@@ -44,32 +43,49 @@ Writing style:
 - Address the author directly as "you" in present tense and active voice. Put conditions before actions ("If b == 0, return an error").
 - Keep sentences short and clear, with one thought per sentence. Use periods instead of semicolons or em dashes.
 - Avoid filler, hedging, canned praise, status narration, slashes like "and/or", and vague pronouns like "this" referring to a whole clause. Name each concept consistently and wrap code identifiers in backticks.`
+
+type submissionStatus int
+
+const (
+	submissionNone submissionStatus = iota
+	submissionPosted
+	submissionAmbiguous
 )
 
-// ErrMaxTurnsWithoutReview is returned when the agent loop exhausts max_turns
-// without posting any comment on the pull request.
-var ErrMaxTurnsWithoutReview = errors.New("review exhausted max_turns without posting a comment")
+type submissionState struct {
+	status     submissionStatus
+	createRkey string
+	receipt    *CommentReceipt
+	ambiguous  error
+}
+
+func (s *submissionState) receipts() []CommentReceipt {
+	if s.receipt == nil {
+		return nil
+	}
+	return []CommentReceipt{*s.receipt}
+}
 
 // RunnerOptions wires dependencies into the review Runner.
 type RunnerOptions struct {
 	Config   config.AgentConfig
-	Provider Provider
+	Provider llm.Provider
 	Tangled  TangledService
 	Store    *store.Store
-	Version  string
 	Logger   *slog.Logger
+	Metrics  *metrics.Metrics
 }
 
 // Runner executes PR reviews in-process using a direct LLM provider, jailed
 // read-only workspace tools, in-process Tangled tools, and SQLite conversation
-// persistence. It implements daemon.ReviewRunner.
+// persistence.
 type Runner struct {
 	cfg      config.AgentConfig
-	provider Provider
+	provider llm.Provider
 	tangled  TangledService
 	store    *store.Store
-	version  string
 	logger   *slog.Logger
+	metrics  *metrics.Metrics
 }
 
 // NewRunner constructs a review Runner.
@@ -84,17 +100,13 @@ func NewRunner(opts RunnerOptions) (*Runner, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	version := strings.TrimSpace(opts.Version)
-	if version == "" {
-		version = "dev"
-	}
 	return &Runner{
 		cfg:      opts.Config,
 		provider: opts.Provider,
 		tangled:  opts.Tangled,
 		store:    opts.Store,
-		version:  version,
 		logger:   logger,
+		metrics:  opts.Metrics,
 	}, nil
 }
 
@@ -113,15 +125,28 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 	agentName := "thimble/" + r.provider.Name()
 	meta := req.ReviewMeta
 	meta.AgentName = agentName
-	meta.AgentVersion = r.version
 	if meta.ModelID == "" {
 		meta.ModelID = r.cfg.Model
 	}
-	if meta.ThoughtLevel == "" {
-		meta.ThoughtLevel = r.cfg.ReasoningEffort
+	// Only Codex applies reasoning_effort on the wire; omit it for other
+	// providers so public comment headers match actual model settings.
+	if r.provider.Name() == config.ProviderCodex {
+		if meta.ThoughtLevel == "" {
+			meta.ThoughtLevel = r.cfg.ReasoningEffort
+		}
+	} else {
+		meta.ThoughtLevel = ""
 	}
 
-	tangledBox := newTangledToolbox(r.tangled, SessionContext{
+	createRkey := strings.TrimSpace(req.CreateRkey)
+	if createRkey == "" {
+		createRkey, _ = tangledclient.NewRecordKey(nil)
+	}
+	sub := &submissionState{
+		createRkey: createRkey,
+	}
+
+	sessionCtx := SessionContext{
 		Meta:              meta,
 		AllowedRepoDID:    req.AllowedRepoDID,
 		AllowedRepos:      req.AllowedRepos,
@@ -138,10 +163,20 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		ReplyToURI:        req.ReplyToURI,
 		ReplyToCID:        req.ReplyToCID,
 		UpdateSummaryRkey: req.UpdateSummaryRkey,
+	}
+
+	resolvedModel := r.cfg.Model
+	browseBox := newTangledBrowseToolbox(r.tangled, sessionCtx)
+	submitBox := newTangledSubmitToolbox(r.tangled, sessionCtx, sub, func() string {
+		return resolvedModel
 	})
 
-	allTools := append(localTools, tangledBox.tools()...)
-	toolDefs := make([]ToolDef, 0, len(allTools))
+	allTools := make([]Tool, 0, len(localTools)+10)
+	allTools = append(allTools, localTools...)
+	allTools = append(allTools, browseBox.tools()...)
+	allTools = append(allTools, submitBox.tool())
+
+	toolDefs := make([]llm.ToolDef, 0, len(allTools))
 	toolMap := make(map[string]ToolHandler, len(allTools))
 	for _, t := range allTools {
 		toolDefs = append(toolDefs, t.Def)
@@ -150,9 +185,9 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 
 	sessionID, messages, resumed := r.loadOrStartSession(ctx, req.ResumeSessionID)
 	promptText := req.BuildPrompt(resumed)
-	messages = append(messages, Message{
-		Role:    RoleUser,
-		Content: []ContentBlock{{Type: BlockText, Text: promptText}},
+	messages = append(messages, llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: promptText}},
 	})
 
 	systemPrompt := r.buildSystemPrompt()
@@ -166,31 +201,31 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 	}
 
 	var (
-		totalUsage    Usage
-		resolvedModel = r.cfg.Model
-		lastText      strings.Builder
-		stopReason    = StopMaxTurns
-		nudged        bool
-		turnsUsed     int
+		totalUsage llm.Usage
+		stopReason = llm.StopMaxTurns
+		nudged     bool
+		turnsUsed  int
 	)
 
 	buildResult := func() ReviewResult {
 		return ReviewResult{
-			SessionID:  sessionID,
-			Resumed:    resumed,
-			StopReason: stopReason,
-			OutputText: lastText.String(),
+			SessionID:       sessionID,
+			Resumed:         resumed,
+			StopReason:      stopReason,
+			Provider:        r.provider.Name(),
+			Turns:           turnsUsed,
+			Usage:           totalUsage,
+			MetricsRecorded: r.metrics != nil,
 			Metadata: SessionMetadata{
-				AgentName:    agentName,
-				AgentVersion: r.version,
-				ModelID:      resolvedModel,
+				AgentName: agentName,
+				ModelID:   resolvedModel,
 			},
-			PostedComments: tangledBox.receipts,
+			PostedComments: sub.receipts(),
 		}
 	}
 
 	persistSession := func() {
-		if req.ReadOnlySession {
+		if req.SkipConversationSave {
 			return
 		}
 		r.saveSession(sessionID, req.TicketURI, messages)
@@ -198,81 +233,117 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 
 	for turn := 0; turn < maxTurns; turn++ {
 		turnsUsed = turn + 1
-		resp, err := r.provider.Chat(ctx, ChatRequest{
+		reqMessages := boundMessagesForRequest(messages, maxRequestHistoryBytes)
+		chatStart := time.Now()
+		resp, err := r.provider.Chat(ctx, llm.ChatRequest{
 			Model:           r.cfg.Model,
 			System:          systemPrompt,
-			Messages:        messages,
+			Messages:        reqMessages,
 			Tools:           toolDefs,
 			MaxTokens:       maxTokens,
 			SessionID:       sessionID,
 			ReasoningEffort: r.cfg.ReasoningEffort,
 		})
 		if err != nil {
+			r.metrics.ObserveLLMRequest(r.provider.Name(), resolvedModel, time.Since(chatStart), false)
 			// If comment_on_pull_request already succeeded on an earlier turn,
-			// preserve the receipts and return success so replay never posts a
+			// preserve the receipt and return success so replay never posts a
 			// duplicate review.
-			if len(tangledBox.receipts) > 0 {
+			if sub.status == submissionPosted {
 				r.logger.Warn("agent turn failed after comment was already posted; completing review to avoid duplicate posts",
 					"turn", turnsUsed,
 					"provider", r.provider.Name(),
-					"comments_posted", len(tangledBox.receipts),
+					"comments_posted", len(sub.receipts()),
 					"err", err,
 				)
 				persistSession()
 				return buildResult(), nil
 			}
-			return ReviewResult{}, fmt.Errorf("agent turn %d (%s): %w", turnsUsed, r.provider.Name(), err)
+			if sub.status == submissionAmbiguous {
+				persistSession()
+				return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
+			}
+			return buildResult(), fmt.Errorf("agent turn %d (%s): %w", turnsUsed, r.provider.Name(), err)
 		}
+
+		if strings.TrimSpace(resp.Model) != "" {
+			resolvedModel = strings.TrimSpace(resp.Model)
+		}
+		r.metrics.ObserveLLMRequest(r.provider.Name(), resolvedModel, time.Since(chatStart), true)
+		r.metrics.AddLLMTokens(
+			r.provider.Name(),
+			resolvedModel,
+			resp.Usage.InputTokens,
+			resp.Usage.OutputTokens,
+			resp.Usage.CacheReadTokens,
+			resp.Usage.CacheCreateTokens,
+		)
 
 		totalUsage.InputTokens += resp.Usage.InputTokens
 		totalUsage.OutputTokens += resp.Usage.OutputTokens
 		totalUsage.CacheReadTokens += resp.Usage.CacheReadTokens
 		totalUsage.CacheCreateTokens += resp.Usage.CacheCreateTokens
 
-		if strings.TrimSpace(resp.Model) != "" {
-			resolvedModel = resp.Model
-			tangledBox.setModelID(resolvedModel)
+		// Preserve incomplete max_tokens outcomes BEFORE dispatching tool calls so
+		// truncated tool calls are never executed.
+		if resp.StopReason == llm.StopMaxTokens {
+			stopReason = llm.StopMaxTokens
+			break
 		}
 
 		if len(resp.Content) > 0 {
-			messages = append(messages, Message{
-				Role:    RoleAssistant,
+			messages = append(messages, llm.Message{
+				Role:    llm.RoleAssistant,
 				Content: resp.Content,
 			})
 		}
 
-		var toolUses []ContentBlock
+		var toolUses []llm.ContentBlock
 		for _, block := range resp.Content {
-			switch block.Type {
-			case BlockText:
-				if block.Text != "" {
-					if lastText.Len() > 0 {
-						lastText.WriteString("\n")
-					}
-					lastText.WriteString(block.Text)
-				}
-			case BlockToolUse:
+			if block.Type == llm.BlockToolUse {
 				toolUses = append(toolUses, block)
 			}
 		}
 
 		if len(toolUses) > 0 {
-			results := make([]ContentBlock, 0, len(toolUses))
-			for _, call := range toolUses {
+			results := make([]llm.ContentBlock, 0, len(toolUses))
+			turnResultBytes := 0
+			for idx, call := range toolUses {
 				if ctx.Err() != nil {
-					if len(tangledBox.receipts) > 0 {
+					if sub.status == submissionPosted {
 						r.logger.Warn("review context cancelled after comment was already posted; completing review to avoid duplicate posts",
-							"comments_posted", len(tangledBox.receipts),
+							"comments_posted", len(sub.receipts()),
 							"err", ctx.Err(),
 						)
 						persistSession()
 						return buildResult(), nil
 					}
-					return ReviewResult{}, ctx.Err()
+					if sub.status == submissionAmbiguous {
+						persistSession()
+						return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
+					}
+					return buildResult(), ctx.Err()
 				}
-				out, toolErr := executeTool(ctx, toolMap, call)
-				block := ContentBlock{
-					Type:      BlockToolResult,
+
+				metricToolName := "unknown"
+				if _, known := toolMap[call.Name]; known {
+					metricToolName = call.Name
+				}
+
+				if idx >= maxToolCallsPerTurn {
+					r.metrics.IncToolCall(metricToolName, false)
+					results = append(results, llm.ContentBlock{
+						Type:      llm.BlockToolResult,
+						ToolUseID: call.ID,
+						IsError:   true,
+						Content:   fmt.Sprintf("Error: too many tool calls in a single turn (max %d)", maxToolCallsPerTurn),
+					})
+					continue
+				}
+
+				out, toolErr := executeValidatedTool(ctx, toolMap, call)
+				block := llm.ContentBlock{
+					Type:      llm.BlockToolResult,
 					ToolUseID: call.ID,
 					Content:   out,
 				}
@@ -283,33 +354,50 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 						"tool", call.Name,
 						"err", toolErr,
 					)
+				} else if call.Name != "comment_on_pull_request" {
+					remaining := maxTurnToolResultBytes - turnResultBytes
+					if remaining <= 0 {
+						block.IsError = true
+						block.Content = "Error: per-turn tool result byte budget exceeded; call fewer or narrower tools per turn"
+					} else if len(block.Content) > remaining {
+						clipped, _ := gitcmd.ClipUTF8WithNotice(block.Content, remaining, "\n... (turn result budget reached)")
+						block.Content = clipped
+					}
 				}
+				r.metrics.IncToolCall(metricToolName, !block.IsError)
+				turnResultBytes += len(block.Content)
 				results = append(results, block)
+
+				if sub.status == submissionAmbiguous {
+					break
+				}
 			}
-			messages = append(messages, Message{
-				Role:    RoleUser,
+
+			if sub.status == submissionAmbiguous {
+				persistSession()
+				return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
+			}
+
+			messages = append(messages, llm.Message{
+				Role:    llm.RoleUser,
 				Content: results,
 			})
 			continue
 		}
 
-		if len(tangledBox.receipts) == 0 && !nudged && turn+1 < maxTurns {
+		if sub.status == submissionNone && !nudged && turn+1 < maxTurns {
 			nudged = true
-			messages = append(messages, Message{
-				Role: RoleUser,
-				Content: []ContentBlock{{
-					Type: BlockText,
-					Text: "You have not posted your review yet. Call `comment_on_pull_request` now to post your review (or a brief confirmation if no substantive issues were found).",
+			messages = append(messages, llm.Message{
+				Role: llm.RoleUser,
+				Content: []llm.ContentBlock{{
+					Type: llm.BlockText,
+					Text: reviewNudgeText,
 				}},
 			})
 			continue
 		}
 
-		if resp.StopReason == StopMaxTokens {
-			stopReason = StopMaxTokens
-		} else {
-			stopReason = StopEndTurn
-		}
+		stopReason = llm.StopEndTurn
 		break
 	}
 
@@ -328,15 +416,16 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 	)
 
 	res := buildResult()
-	if stopReason == StopMaxTurns && len(res.PostedComments) == 0 {
-		return res, fmt.Errorf("%w (turns=%d)", ErrMaxTurnsWithoutReview, turnsUsed)
-	}
-	return res, nil
-}
-
-func (tb *tangledToolbox) setModelID(modelID string) {
-	if strings.TrimSpace(modelID) != "" {
-		tb.sessionCtx.Meta.ModelID = strings.TrimSpace(modelID)
+	switch sub.status {
+	case submissionPosted:
+		return res, nil
+	case submissionAmbiguous:
+		return res, fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
+	default:
+		return res, &NoSubmissionError{
+			StopReason: stopReason,
+			Turns:      turnsUsed,
+		}
 	}
 }
 
@@ -348,144 +437,28 @@ func (r *Runner) buildSystemPrompt() string {
 	return baseSystemPrompt + "\n\nAdditional repository/reviewer instructions:\n" + extra
 }
 
-func (r *Runner) loadOrStartSession(ctx context.Context, resumeID string) (string, []Message, bool) {
-	if r.store != nil && r.cfg.ResumeSessions && strings.TrimSpace(resumeID) != "" {
-		conv, err := r.store.GetAgentConversation(ctx, resumeID)
-		if err == nil && conv.Provider == r.provider.Name() && conv.Model == r.cfg.Model {
-			var history []Message
-			if uerr := json.Unmarshal([]byte(conv.MessagesJSON), &history); uerr == nil && len(history) > 0 {
-				history = boundHistoryForPersistence(history, maxHistoryBytes)
-				if len(history) > 0 {
-					return resumeID, history, true
-				}
-			} else if uerr != nil {
-				r.logger.Warn("corrupt saved agent conversation; starting fresh session",
-					"session_id", resumeID,
-					"err", uerr,
-				)
-			}
-		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-			r.logger.Warn("failed to load agent conversation; starting fresh session",
-				"session_id", resumeID,
-				"err", err,
-			)
-		}
+func executeValidatedTool(ctx context.Context, toolMap map[string]ToolHandler, call llm.ContentBlock) (string, error) {
+	if strings.TrimSpace(call.ID) == "" {
+		return "", errors.New("malformed tool call: missing call id")
 	}
-	return newSessionID(), nil, false
-}
-
-func (r *Runner) saveSession(sessionID, ticketURI string, messages []Message) {
-	if r.store == nil || !r.cfg.ResumeSessions || sessionID == "" {
-		return
+	name := strings.TrimSpace(call.Name)
+	if name == "" {
+		return "", errors.New("malformed tool call: missing tool name")
 	}
-	clean := boundHistoryForPersistence(messages, maxHistoryBytes)
-	if len(clean) == 0 {
-		return
+	if strings.TrimSpace(call.InputError) != "" {
+		return "", errors.New(call.InputError)
 	}
-	data, err := json.Marshal(clean)
-	if err != nil {
-		r.logger.Warn("failed to marshal agent conversation", "session_id", sessionID, "err", err)
-		return
-	}
-	if err := r.store.UpsertAgentConversation(context.Background(), store.AgentConversation{
-		SessionID:    sessionID,
-		TicketURI:    ticketURI,
-		Provider:     r.provider.Name(),
-		Model:        r.cfg.Model,
-		MessagesJSON: string(data),
-	}); err != nil {
-		r.logger.Warn("failed to persist agent conversation", "session_id", sessionID, "err", err)
-	}
-}
-
-// sanitizeHistoryForPersistence trims any incomplete trailing turn so saved
-// histories always end with an assistant message that has no pending tool_use
-// blocks. This ensures resumed turns alternate user/assistant roles cleanly.
-func sanitizeHistoryForPersistence(messages []Message) []Message {
-	end := len(messages)
-	for end > 0 {
-		last := messages[end-1]
-		if last.Role == RoleAssistant && !hasToolUse(last) {
-			break
-		}
-		end--
-	}
-	if end == 0 {
-		return nil
-	}
-	out := make([]Message, end)
-	copy(out, messages[:end])
-	return out
-}
-
-// boundHistoryForPersistence sanitizes messages and drops oldest complete
-// exchanges (on clean user prompt boundaries) until the serialized JSON fits
-// within maxBytes, preventing resumed PR sessions from hitting provider context
-// limits permanently.
-func boundHistoryForPersistence(messages []Message, maxBytes int) []Message {
-	clean := sanitizeHistoryForPersistence(messages)
-	if len(clean) == 0 || maxBytes <= 0 {
-		return clean
-	}
-
-	fits := func(slice []Message) bool {
-		raw, err := json.Marshal(slice)
-		return err == nil && len(raw) <= maxBytes
-	}
-	if fits(clean) {
-		return clean
-	}
-
-	// Collect indices of user prompt turns (not tool_result continuations).
-	var turnStarts []int
-	for i, msg := range clean {
-		if msg.Role == RoleUser && !hasToolResult(msg) {
-			turnStarts = append(turnStarts, i)
-		}
-	}
-	for _, start := range turnStarts[1:] {
-		candidate := clean[start:]
-		if fits(candidate) {
-			out := make([]Message, len(candidate))
-			copy(out, candidate)
-			return out
-		}
-	}
-	return nil
-}
-
-func hasToolUse(m Message) bool {
-	for _, b := range m.Content {
-		if b.Type == BlockToolUse {
-			return true
-		}
-	}
-	return false
-}
-
-func hasToolResult(m Message) bool {
-	for _, b := range m.Content {
-		if b.Type == BlockToolResult {
-			return true
-		}
-	}
-	return false
-}
-
-func executeTool(ctx context.Context, toolMap map[string]ToolHandler, call ContentBlock) (string, error) {
-	handler, ok := toolMap[call.Name]
+	handler, ok := toolMap[name]
 	if !ok {
-		return "", fmt.Errorf("unknown tool %q", call.Name)
+		return "", fmt.Errorf("unknown tool %q", name)
 	}
-	input := call.Input
+	input := bytes.TrimSpace(call.Input)
 	if len(input) == 0 {
 		input = json.RawMessage(`{}`)
 	}
+	var obj map[string]any
+	if err := json.Unmarshal(input, &obj); err != nil || obj == nil {
+		return "", errors.New("malformed tool call: arguments must be a valid JSON object")
+	}
 	return handler(ctx, input)
-}
-
-func newSessionID() string {
-	var buf [16]byte
-	_, _ = rand.Read(buf[:])
-	return "thimble-" + hex.EncodeToString(buf[:])
 }

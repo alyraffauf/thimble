@@ -139,9 +139,38 @@ func TestDecodeLogEventSecurityAndProtocolErrors(t *testing.T) {
 		t.Fatalf("op=-1 error frame err = %v, want FutureCursor", err)
 	}
 
+	// Empty frame must be rejected.
+	if _, err := spindle.DecodeLogEvent(nil); err == nil {
+		t.Fatalf("empty frame unexpectedly succeeded")
+	}
+
+	// Header without body (including error header) must be rejected.
+	if _, err := spindle.DecodeLogEvent(encodeCBORMap(t, map[string]any{"op": int64(1), "t": "#data"})); err == nil || !strings.Contains(err.Error(), "missing body") {
+		t.Fatalf("missing body err = %v, want missing body", err)
+	}
+	if _, err := spindle.DecodeLogEvent(encodeCBORMap(t, map[string]any{"op": int64(-1)})); err == nil || !strings.Contains(err.Error(), "missing body") {
+		t.Fatalf("missing error body err = %v, want missing body", err)
+	}
+
+	// Missing or unsupported op must be rejected.
+	missingOp := append(
+		encodeCBORMap(t, map[string]any{"t": "#data"}),
+		encodeCBORMap(t, map[string]any{"content": "ok"})...,
+	)
+	if _, err := spindle.DecodeLogEvent(missingOp); err == nil || !strings.Contains(err.Error(), "missing op") {
+		t.Fatalf("missing op err = %v, want missing op", err)
+	}
+	badOp := append(
+		encodeCBORMap(t, map[string]any{"op": int64(2), "t": "#data"}),
+		encodeCBORMap(t, map[string]any{"content": "ok"})...,
+	)
+	if _, err := spindle.DecodeLogEvent(badOp); err == nil || !strings.Contains(err.Error(), "unsupported op") {
+		t.Fatalf("unsupported op err = %v, want unsupported op", err)
+	}
+
 	// Trailing bytes after the 2 CBOR maps must be rejected.
 	trailing := append(
-		encodeCBORMap(t, map[string]any{"t": "#data"}),
+		encodeCBORMap(t, map[string]any{"op": int64(1), "t": "#data"}),
 		encodeCBORMap(t, map[string]any{"content": "ok"})...,
 	)
 	trailing = append(trailing, 0xa0)
@@ -160,8 +189,15 @@ func TestDecodeLogEventSecurityAndProtocolErrors(t *testing.T) {
 		t.Fatalf("indefinite-length map unexpectedly succeeded")
 	}
 
-	// Unknown header type with malformed body must still fail.
-	badUnknownBody := append(encodeCBORMap(t, map[string]any{"t": "#unknown"}), 0x80)
+	// Unknown op=1 header type with well-formed body returns (nil, nil), malformed body fails.
+	goodUnknownBody := append(
+		encodeCBORMap(t, map[string]any{"op": int64(1), "t": "#unknown"}),
+		encodeCBORMap(t, map[string]any{"ignored": true})...,
+	)
+	if ev, err := spindle.DecodeLogEvent(goodUnknownBody); err != nil || ev != nil {
+		t.Fatalf("well-formed unknown event = (%+v, %v), want (nil, nil)", ev, err)
+	}
+	badUnknownBody := append(encodeCBORMap(t, map[string]any{"op": int64(1), "t": "#unknown"}), 0x80)
 	if _, err := spindle.DecodeLogEvent(badUnknownBody); err == nil || !strings.Contains(err.Error(), "expected CBOR map") {
 		t.Fatalf("non-map body for unknown header err = %v, want expected CBOR map", err)
 	}

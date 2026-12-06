@@ -2,9 +2,10 @@ package reviewformat
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
-	"github.com/alyraffauf/thimble/internal/scope"
+	"github.com/alyraffauf/thimble/internal/markdown"
 )
 
 const projectURL = "https://tangled.org/aly.codes/thimble"
@@ -20,41 +21,43 @@ const (
 	VerdictMergeableAsIs      Verdict = "Mergeable as-is"
 )
 
-// ValidVerdicts lists the allowed review verdicts in descending severity order.
-var ValidVerdicts = []string{
+var validVerdicts = []string{
 	string(VerdictDoNotMerge),
 	string(VerdictNeedsChanges),
 	string(VerdictMergeableWithFixes),
 	string(VerdictMergeableAsIs),
 }
 
+// ValidVerdicts returns a fresh copy of the allowed review verdicts in
+// descending severity order.
+func ValidVerdicts() []string {
+	return slices.Clone(validVerdicts)
+}
+
 // ParseVerdict validates a verdict string against ValidVerdicts.
 func ParseVerdict(raw string) (Verdict, error) {
 	v := strings.TrimSpace(raw)
-	for _, allowed := range ValidVerdicts {
+	for _, allowed := range validVerdicts {
 		if v == allowed {
 			return Verdict(allowed), nil
 		}
 	}
-	return "", fmt.Errorf("invalid verdict %q: must be one of %s", raw, strings.Join(ValidVerdicts, ", "))
+	return "", fmt.Errorf("invalid verdict %q: must be one of %s", raw, strings.Join(validVerdicts, ", "))
 }
 
 // Meta carries deterministic bot, model, and commit provenance attached to
 // every review comment posted by thimble.
 type Meta struct {
-	Trigger      scope.TriggerKind
-	TriggerActor string
 	ModelID      string
 	ModelName    string
 	ThoughtLevel string
 	AgentName    string
-	AgentVersion string
 	HeadOID      string
 	Verdict      Verdict
 }
 
-// Format wraps an agent-generated Markdown review body with a single note
-// callout header containing bot disclosure, model, and commit provenance.
+// Format wraps an agent-generated Markdown review body with a blockquote
+// advisory header containing bot disclosure, model, and commit provenance.
 // When meta.Verdict is set to a valid Verdict, Format renders it outside all
 // collapsible sections at the bottom as "**Verdict:** <choice>".
 func Format(body string, meta Meta) string {
@@ -68,10 +71,20 @@ func Format(body string, meta Meta) string {
 	if verdict != "" {
 		trimmed = stripTrailingVerdictLine(trimmed)
 	}
-	if trimmed == "" {
-		trimmed = "_No review findings reported._"
+	return formatWithHeader(trimmed, meta, verdict)
+}
+
+// FormatStructured wraps a body already validated and rendered by RenderReview
+// or RenderWalkthrough without reparsing the verdict or stripping legacy trailers.
+func FormatStructured(renderedBody string, meta Meta) string {
+	return formatWithHeader(strings.TrimSpace(renderedBody), meta, meta.Verdict)
+}
+
+func formatWithHeader(body string, meta Meta, verdict Verdict) string {
+	if body == "" {
+		body = "_No review findings reported._"
 	}
-	out := buildHeader(meta) + "\n\n" + trimmed
+	out := buildHeader(meta) + "\n\n" + body
 	if verdict != "" {
 		out += "\n\n**Verdict:** " + string(verdict)
 	}
@@ -142,9 +155,5 @@ func sanitizeInline(s string) string {
 }
 
 func inlineCode(s string) string {
-	s = sanitizeInline(s)
-	if !strings.Contains(s, "`") {
-		return "`" + s + "`"
-	}
-	return "`` " + strings.ReplaceAll(s, "``", "` `") + " ``"
+	return markdown.InlineCodeSpan(sanitizeInline(s))
 }

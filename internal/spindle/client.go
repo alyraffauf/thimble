@@ -45,6 +45,13 @@ type QueryPipelinesOutput struct {
 	Total     int        `json:"total"`
 }
 
+// Options configures a spindle Client.
+type Options struct {
+	HTTPClient               *http.Client
+	AllowPrivateDestinations bool
+	MaxResponseBytes         int64
+}
+
 // Client queries read-only CI pipeline state and log streams from a Tangled spindle.
 type Client struct {
 	host       string
@@ -52,15 +59,15 @@ type Client struct {
 	api        *atclient.APIClient
 }
 
-// New creates a spindle Client for host (either a bare hostname or http(s) URL).
-func New(host string, httpClient *http.Client) (*Client, error) {
-	normalized, err := normalizeSpindleHost(host)
+// New creates a spindle Client for host (either a bare hostname or URL).
+// Unless opts.AllowPrivateDestinations is set, host must use https and resolve
+// exclusively to public IP addresses for both HTTP and WebSocket connections.
+func New(host string, opts Options) (*Client, error) {
+	normalized, err := normalizeSpindleHost(host, opts.AllowPrivateDestinations)
 	if err != nil {
 		return nil, err
 	}
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
+	httpClient := buildHTTPClient(opts)
 	return &Client{
 		host:       normalized,
 		httpClient: httpClient,
@@ -71,9 +78,12 @@ func New(host string, httpClient *http.Client) (*Client, error) {
 	}, nil
 }
 
-// QueryPipelines returns a page of pipelines for repoDID.
-func (c *Client) QueryPipelines(ctx context.Context, repoDID, cursor string) (*QueryPipelinesOutput, error) {
-	params := map[string]any{"repo": repoDID, "limit": 250}
+// QueryPipelines returns a bounded page of pipelines for repoDID.
+func (c *Client) QueryPipelines(ctx context.Context, repoDID, cursor string, limit int) (*QueryPipelinesOutput, error) {
+	if limit <= 0 || limit > 250 {
+		limit = 250
+	}
+	params := map[string]any{"repo": repoDID, "limit": limit}
 	if cursor != "" {
 		params["cursor"] = cursor
 	}
@@ -126,7 +136,7 @@ func (c *Client) GetPipeline(ctx context.Context, repoDID, pipelineID string) (*
 	return &pipeline, nil
 }
 
-func normalizeSpindleHost(raw string) (string, error) {
+func normalizeSpindleHost(raw string, allowPrivate bool) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return "", fmt.Errorf("spindle host must not be empty")
@@ -138,12 +148,24 @@ func normalizeSpindleHost(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse spindle host %q: %w", raw, err)
 	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return "", fmt.Errorf("spindle host must use http or https, got %q", parsed.Scheme)
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("spindle host %q must not contain credentials, query, or fragment", raw)
 	}
-	if parsed.Host == "" {
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		if !allowPrivate {
+			return "", fmt.Errorf("%w: spindle host %q must use https", ErrDestinationBlocked, raw)
+		}
+	default:
+		return "", fmt.Errorf("spindle host must use https, got %q", parsed.Scheme)
+	}
+	if parsed.Host == "" || parsed.Hostname() == "" {
 		return "", fmt.Errorf("spindle host %q is missing hostname", raw)
+	}
+	if !allowPrivate && isDisallowedHostname(parsed.Hostname()) {
+		return "", fmt.Errorf("%w: spindle host %q is not a public host", ErrDestinationBlocked, parsed.Hostname())
 	}
 	return strings.TrimRight(parsed.String(), "/"), nil
 }

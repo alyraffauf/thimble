@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alyraffauf/thimble/internal/llm"
 	"github.com/alyraffauf/thimble/internal/spindle"
+	"github.com/alyraffauf/thimble/internal/tangledclient"
 )
 
 func initTestGitRepo(t *testing.T) (string, string, string) {
@@ -294,5 +296,146 @@ func TestTrimPipelineLogsPreservesTailAndValidJSON(t *testing.T) {
 	}
 	if !trimmed.Truncated || !strings.Contains(string(raw), "TestFinalFailure sentinel") {
 		t.Fatalf("expected truncated logs preserving failure tail, got:\n%s", string(raw))
+	}
+}
+
+func TestReadFileAndSearchHandleMultiMegabyteLinesAndSkippedFiles(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseOID, headOID := initTestGitRepo(t)
+
+	// Write a file with a 1.5 MiB line 1 followed by normal lines 2 and 3.
+	hugeLine := strings.Repeat("A", 1500*1024)
+	content := hugeLine + "\nsecond line\nTHIRD_NEEDLE line\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "minified.js"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Write a smaller file with a 70 KiB line followed by a matching line to test pure-Go search.
+	longSearchFile := strings.Repeat("B", 70*1024) + "\nFIND_ME_AFTER_LONG_LINE\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "long.txt"), []byte(longSearchFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tools, err := newLocalTools(repoDir, baseOID, headOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handlers := toolMapByName(t, tools)
+
+	// Reading line 1 clips the huge line cleanly instead of failing or claiming "File has N lines".
+	out1, err := handlers["read_file"](ctx, json.RawMessage(`{"path":"minified.js","start_line":1,"end_line":2}`))
+	if err != nil {
+		t.Fatalf("read_file(minified line 1) error = %v", err)
+	}
+	if !strings.Contains(out1, "1: AAAA") || !strings.Contains(out1, "[line clipped]") {
+		t.Fatalf("expected clipped line 1 preview, got:\n%s", out1)
+	}
+
+	// Reading line 3 skips past the 1.5 MiB line 1 with exact line numbering.
+	out3, err := handlers["read_file"](ctx, json.RawMessage(`{"path":"minified.js","start_line":3,"end_line":3}`))
+	if err != nil {
+		t.Fatalf("read_file(minified line 3) error = %v", err)
+	}
+	if !strings.Contains(out3, "3: THIRD_NEEDLE line") {
+		t.Fatalf("expected line 3 after multi-MB line 1, got:\n%s", out3)
+	}
+
+	// Pure-Go search fallback finds matches after a 70 KiB line and reports skipped >1 MiB file.
+	t.Setenv("PATH", "")
+	found, err := handlers["search_files"](ctx, json.RawMessage(`{"pattern":"FIND_ME_AFTER_LONG_LINE"}`))
+	if err != nil {
+		t.Fatalf("search_files(fallback) error = %v", err)
+	}
+	if !strings.Contains(found, "long.txt:2: FIND_ME_AFTER_LONG_LINE") {
+		t.Fatalf("search_files(fallback) missed line after long line:\n%s", found)
+	}
+	if !strings.Contains(found, "skipped 1 file(s)") {
+		t.Fatalf("search_files(fallback) did not report skipped oversized file:\n%s", found)
+	}
+}
+
+func TestListFilesHonorsCancellationAndGitUsesLiteralPathspecs(t *testing.T) {
+	repoDir, baseOID, headOID := initTestGitRepo(t)
+	tools, err := newLocalTools(repoDir, baseOID, headOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handlers := toolMapByName(t, tools)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := handlers["list_files"](canceledCtx, json.RawMessage(`{}`)); err == nil {
+		t.Fatal("list_files() ignored cancelled context")
+	}
+
+	// Git pathspec magic like :(glob)*.go must be treated literally and not match pkg/math.go.
+	out, err := handlers["git_diff"](context.Background(), json.RawMessage(`{"path":":(glob)*.go"}`))
+	if err != nil {
+		t.Fatalf("git_diff(literal pathspec) error = %v", err)
+	}
+	if out != "(no output)" {
+		t.Fatalf("expected :(glob)*.go to be treated literally with no matches, got:\n%s", out)
+	}
+}
+
+func TestTrimPullDiffAndMarshalToolResultAlwaysReturnValidJSON(t *testing.T) {
+	// Heavy JSON escaping (quotes & newlines) previously broke naive raw-string truncation.
+	patch := strings.Repeat(`+"quoted \"value\" \n"`+"\n", 4000)
+	trimmed := trimPullDiffForTool(&tangledclient.PullDiffView{
+		URI:   "at://did:plc:repo1/org.tangled.track.ticket/r1",
+		Rkey:  "r1",
+		Patch: patch,
+	}, maxToolOutputBytes)
+	raw, err := marshalToolResult(trimmed, nil)
+	if err != nil {
+		t.Fatalf("marshalToolResult() error = %v", err)
+	}
+	if len(raw) > maxToolOutputBytes {
+		t.Fatalf("marshaled diff length = %d > %d", len(raw), maxToolOutputBytes)
+	}
+	if !json.Valid([]byte(raw)) {
+		t.Fatalf("marshalToolResult() produced invalid JSON")
+	}
+	if !trimmed.Truncated {
+		t.Fatal("expected Truncated=true on oversized diff")
+	}
+
+	// Generic oversized object also produces valid JSON truncation envelope.
+	bigMap := map[string]string{"payload": strings.Repeat(`"x"`, 40000)}
+	rawBig, err := marshalToolResult(bigMap, nil)
+	if err != nil {
+		t.Fatalf("marshalToolResult(bigMap) error = %v", err)
+	}
+	if len(rawBig) > maxToolOutputBytes || !json.Valid([]byte(rawBig)) {
+		t.Fatalf("marshalToolResult(bigMap) invalid or oversized: len=%d valid=%v", len(rawBig), json.Valid([]byte(rawBig)))
+	}
+}
+
+func TestConversationBoundingNoPanicAndPreservesToolPairs(t *testing.T) {
+	// Malformed history with no prompt boundary must not panic.
+	noPrompt := []llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: strings.Repeat("a", 500)}}},
+	}
+	if got := boundHistoryForPersistence(noPrompt, 100); got != nil {
+		t.Fatalf("expected nil for history without prompt boundary, got %+v", got)
+	}
+
+	// Live request budget keeps current prompt and newest complete tool_use/tool_result group.
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "old prompt " + strings.Repeat("o", 200)}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "old reply"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "current prompt"}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "tu1", Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "tu1", Content: strings.Repeat("x", 400)}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "tu2", Name: "read_file", Input: json.RawMessage(`{"path":"b.go"}`)}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "tu2", Content: "latest result"}}},
+	}
+	bounded := boundMessagesForRequest(msgs, 500)
+	if len(bounded) != 3 {
+		t.Fatalf("expected [current prompt, tu2, tr2], got %d messages: %+v", len(bounded), bounded)
+	}
+	if bounded[0].Content[0].Text != "current prompt" ||
+		bounded[1].Content[0].ID != "tu2" ||
+		bounded[2].Content[0].ToolUseID != "tu2" {
+		t.Fatalf("boundMessagesForRequest did not preserve prompt and complete tool pair: %+v", bounded)
 	}
 }

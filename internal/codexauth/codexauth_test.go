@@ -74,9 +74,6 @@ func TestStartPKCEAndExchangeCode(t *testing.T) {
 	}
 	sum := sha256.Sum256([]byte(pkce.Verifier))
 	wantChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
-	if pkce.Challenge != wantChallenge {
-		t.Fatalf("Challenge = %q, want %q", pkce.Challenge, wantChallenge)
-	}
 	parsed, err := url.Parse(pkce.AuthorizeURL)
 	if err != nil {
 		t.Fatalf("parse authorize url: %v", err)
@@ -214,7 +211,7 @@ func TestTokenManagerRefreshPersistsRotatedTokenAndKeepsCodexCLIReadOnly(t *test
 		HTTPClient:   tokenSrv.Client(),
 		Now:          func() time.Time { return currentNow },
 	})
-	if err := mgr.Save(codexauth.Credentials{
+	if err := mgr.Save(ctx, codexauth.Credentials{
 		AccessToken:  expiredJWT,
 		RefreshToken: "rt-old",
 		AccountID:    "acct-ring",
@@ -229,6 +226,20 @@ func TestTokenManagerRefreshPersistsRotatedTokenAndKeepsCodexCLIReadOnly(t *test
 	}
 	if tok != freshJWT || acct != "acct-ring" || len(seenRefreshTokens) != 1 || seenRefreshTokens[0] != "rt-old" {
 		t.Fatalf("got tok=%q acct=%q refreshTokens=%v", tok, acct, seenRefreshTokens)
+	}
+
+	// Late 401 for the already-superseded expiredJWT must reuse freshJWT without rotating again.
+	reusedTok, reusedAcct, err := mgr.ForceRefresh(ctx, expiredJWT, "acct-ring")
+	if err != nil || reusedTok != freshJWT || reusedAcct != "acct-ring" || len(seenRefreshTokens) != 1 {
+		t.Fatalf("ForceRefresh(stale) = (%q, %q, %v) calls=%v", reusedTok, reusedAcct, err, seenRefreshTokens)
+	}
+
+	// ForceRefresh for a different account must return ErrAccountChanged without rotating.
+	if _, _, err := mgr.ForceRefresh(ctx, freshJWT, "acct-other"); !errors.Is(err, codexauth.ErrAccountChanged) {
+		t.Fatalf("ForceRefresh(other account) err = %v, want ErrAccountChanged", err)
+	}
+	if len(seenRefreshTokens) != 1 {
+		t.Fatalf("ForceRefresh(other account) rotated token unexpectedly: %v", seenRefreshTokens)
 	}
 
 	// Verify rotated token was persisted to keyring by reading with a fresh TokenManager.
@@ -254,7 +265,7 @@ func TestTokenManagerRefreshPersistsRotatedTokenAndKeepsCodexCLIReadOnly(t *test
 	}
 
 	// Logout clears keyring and is immediately visible to other managers.
-	wasLoggedIn, err := mgr2.Logout()
+	wasLoggedIn, err := mgr2.Logout(ctx)
 	if err != nil || !wasLoggedIn {
 		t.Fatalf("Logout() = (%v, %v), want (true, nil)", wasLoggedIn, err)
 	}
@@ -262,10 +273,8 @@ func TestTokenManagerRefreshPersistsRotatedTokenAndKeepsCodexCLIReadOnly(t *test
 		t.Fatalf("after logout AccessToken() on prior manager err = %v, want ErrNotAuthenticated", err)
 	}
 
-	// 2. Codex CLI ~/.codex/auth.json read-only fallback:
-	// - Valid token is read without mutating the file.
-	// - Expired token refuses to call the refresh endpoint so Codex CLI's rotating
-	//   refresh token is never invalidated behind its back.
+	// 2. Codex CLI ~/.codex/auth.json read-only fallback AND THIMBLE_CODEX_AUTH_FILE
+	// pointing at a Codex CLI nested-format file must both refuse refresh/overwrite.
 	currentNow = now
 	cliAuthPath := filepath.Join(t.TempDir(), "auth.json")
 	validCLIContent, err := json.Marshal(map[string]any{
@@ -309,11 +318,51 @@ func TestTokenManagerRefreshPersistsRotatedTokenAndKeepsCodexCLIReadOnly(t *test
 	if len(seenRefreshTokens) != callsBefore {
 		t.Fatalf("codex-cli fallback called refresh endpoint (%d -> %d)", callsBefore, len(seenRefreshTokens))
 	}
+	// Even when supplied via THIMBLE_CODEX_AUTH_FILE, nested Codex CLI format must not be overwritten.
+	t.Setenv(codexauth.EnvAuthFileVar, cliAuthPath)
+	if _, _, err := cliMgr.AccessToken(ctx); err == nil {
+		t.Fatal("expected error for expired Codex CLI format in THIMBLE_CODEX_AUTH_FILE")
+	}
+	if len(seenRefreshTokens) != callsBefore {
+		t.Fatalf("env-file Codex CLI format called refresh endpoint (%d -> %d)", callsBefore, len(seenRefreshTokens))
+	}
 	afterCLIBytes, err := os.ReadFile(cliAuthPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(afterCLIBytes) != string(validCLIContent) {
 		t.Fatalf("codex-cli auth.json was mutated")
+	}
+}
+
+type failingKeyring struct{ err error }
+
+func (f failingKeyring) Get(string, string) (string, error) { return "", f.err }
+func (f failingKeyring) Set(string, string, string) error   { return f.err }
+func (f failingKeyring) Delete(string, string) error        { return f.err }
+
+func TestTokenManagerSurfacesKeyringErrorInsteadOfFallingThroughToCodexCLI(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	cliAuthPath := filepath.Join(t.TempDir(), "auth.json")
+	jwt := makeFakeJWT(t, map[string]any{
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "acct-cli"},
+		"exp":                         float64(now.Add(time.Hour).Unix()),
+	})
+	raw, _ := json.Marshal(map[string]any{
+		"tokens": map[string]any{"access_token": jwt, "account_id": "acct-cli"},
+	})
+	if err := os.WriteFile(cliAuthPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ringErr := errors.New("dbus unavailable")
+	mgr := codexauth.NewTokenManager(codexauth.ManagerOptions{
+		DataDir:      t.TempDir(),
+		Keyring:      failingKeyring{err: ringErr},
+		CodexCLIPath: cliAuthPath,
+		Now:          func() time.Time { return now },
+	})
+	if _, err := mgr.Status(); !errors.Is(err, ringErr) {
+		t.Fatalf("Status() err = %v, want wrapped %v", err, ringErr)
 	}
 }

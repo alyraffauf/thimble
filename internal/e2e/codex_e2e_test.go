@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/codexauth"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/llm"
 )
 
 func makeCodexTestJWT(t *testing.T, accountID, email, plan string, exp time.Time) string {
@@ -48,7 +48,6 @@ func codexSSE(payload any) string {
 func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	ctx := context.Background()
 	env := newTangledEnv(t)
-	defer env.close()
 
 	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
 	expiredJWT := makeCodexTestJWT(t, "acct-e2e-codex", "bot@example.com", "plus", now.Add(-10*time.Minute))
@@ -79,17 +78,14 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 			"expires_in":    7200,
 		})
 	}))
-	defer tokenSrv.Close()
+	t.Cleanup(tokenSrv.Close)
 
-	// 2. Write an expired Codex CLI-style auth.json and pass via THIMBLE_CODEX_AUTH_FILE.
+	// 2. Write an expired Thimble-format codex-auth.json and pass via THIMBLE_CODEX_AUTH_FILE.
 	authFile := filepath.Join(t.TempDir(), "codex-auth.json")
-	rawAuth, err := json.Marshal(map[string]any{
-		"auth_mode": "chatgpt",
-		"tokens": map[string]any{
-			"access_token":  expiredJWT,
-			"refresh_token": "rt-e2e-old",
-			"account_id":    "acct-e2e-codex",
-		},
+	rawAuth, err := json.Marshal(codexauth.Credentials{
+		AccessToken:  expiredJWT,
+		RefreshToken: "rt-e2e-old",
+		AccountID:    "acct-e2e-codex",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +219,7 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 			}))
 		}
 	}))
-	defer codexSrv.Close()
+	t.Cleanup(codexSrv.Close)
 
 	// 4. Wire daemon stack with Codex OAuth TokenManager against the real git PR fixture.
 	dataDir := t.TempDir()
@@ -244,16 +240,15 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 		MaxTokens:       4096,
 		ResumeSessions:  true,
 	}
-	provider, err := agent.NewProvider(agentCfg, agent.ProviderOptions{
+	provider, err := llm.NewProvider(agentCfg, llm.ProviderOptions{
 		HTTPClient:  codexSrv.Client(),
 		CodexTokens: tokenMgr,
 	})
 	if err != nil {
-		t.Fatalf("agent.NewProvider(codex): %v", err)
+		t.Fatalf("llm.NewProvider(codex): %v", err)
 	}
 
-	d, st, _ := env.buildStack(ctx, dataDir, agentCfg, provider)
-	defer func() { _ = st.Close() }()
+	d, _, _ := env.buildStack(ctx, dataDir, agentCfg, provider)
 
 	if err := d.ReviewOnce(ctx, ownerHandle+"/"+repoSlug, ticketRkey); err != nil {
 		t.Fatalf("ReviewOnce(codex) error = %v", err)
@@ -261,20 +256,8 @@ func TestEndToEndCodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 
 	// Follow-up @mention resumes the saved SQLite conversation.
 	mentionRkey := "3e2ecodexmen1"
-	env.recordCommentEditor(mentionRkey, collabDID)
-	d.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, mentionRkey, cidMention, map[string]any{
-		"$type": lex.CollectionComment,
-		"subject": map[string]any{
-			"$type": "com.atproto.repo.strongRef",
-			"uri":   env.ticketURI(),
-			"cid":   cidTicket,
-		},
-		"body": map[string]any{
-			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " walkthrough",
-		},
-		"createdAt": "2026-12-05T14:05:00Z",
-	}))
+	mentionRec := env.addMentionComment(mentionRkey, cidMention, collabDID, "@"+botHandle+" walkthrough", "2026-12-05T14:05:00Z")
+	d.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, mentionRkey, cidMention, mentionRec))
 	d.Wait()
 
 	refreshMu.Lock()

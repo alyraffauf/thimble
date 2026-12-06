@@ -180,7 +180,7 @@ func TestKeyringAndInsecureFilePasswordLoginSwitchAndLogout(t *testing.T) {
 	}
 
 	// Switch back to keyring account (did1).
-	if _, err := mgr.SelectAccount(handle1); err != nil {
+	if _, err := mgr.SelectAccount(ctx, handle1); err != nil {
 		t.Fatalf("SelectAccount(handle1): %v", err)
 	}
 	gotDID, err := mgr.CurrentDID(ctx)
@@ -188,15 +188,35 @@ func TestKeyringAndInsecureFilePasswordLoginSwitchAndLogout(t *testing.T) {
 		t.Fatalf("CurrentDID = (%q, %v), want %s", gotDID, err, did1)
 	}
 
-	// LogoutAll clears both keyring and insecure credentials.json.
+	// Re-logging the SAME DID with --insecure must make the file store win over keyring.
+	if err := mgr.LoginWithPassword(ctx, handle1, "pw1", true); err != nil {
+		t.Fatalf("LoginWithPassword(same DID --insecure): %v", err)
+	}
+	if _, err := os.Stat(credPath); err != nil {
+		t.Fatalf("expected credentials.json to exist after --insecure relogin: %v", err)
+	}
+	if err := mgr.Logout(ctx); err != nil {
+		t.Fatalf("Logout(insecure same DID): %v", err)
+	}
+	if _, err := os.Stat(credPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected Logout to target active --insecure credentials.json, stat err = %v", err)
+	}
+
+	// LogoutAll clears remaining keyring account cleanly.
 	if err := mgr.LogoutAll(ctx); err != nil {
 		t.Fatalf("LogoutAll: %v", err)
 	}
-	if _, err := os.Stat(credPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected credentials.json to be removed after LogoutAll, stat err = %v", err)
-	}
 	if mgr.Configured() {
 		t.Fatal("expected unconfigured manager after LogoutAll")
+	}
+
+	// Corrupt credentials.json must surface an explicit error from Status rather
+	// than looking like a logged-out account.
+	if err := os.WriteFile(credPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt credentials: %v", err)
+	}
+	if _, err := mgr.Status(ctx); err == nil {
+		t.Fatal("expected Status() to return an error for corrupt credentials.json")
 	}
 }
 
@@ -221,7 +241,7 @@ func TestKeyringOAuthSessionResumeScopeValidationAndCompression(t *testing.T) {
 		HostURL:                 "https://pds.example.com",
 		AccessToken:             bigToken,
 		DPoPPrivateKeyMultibase: dpopKey.Multibase(),
-		Scopes:                  atpauth.DefaultScopes,
+		Scopes:                  atpauth.DefaultScopes(),
 	}
 	if err := store.SaveSession(ctx, baseSession); err != nil {
 		t.Fatalf("SaveSession: %v", err)
@@ -243,13 +263,13 @@ func TestKeyringOAuthSessionResumeScopeValidationAndCompression(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSessionManager: %v", err)
 	}
-	if _, _, err := mgr.APIClient(ctx); err == nil || !strings.Contains(err.Error(), "missing the login client identity") {
-		t.Fatalf("APIClient without client identity err = %v", err)
+	if _, err := mgr.AccessToken(ctx); err == nil || !strings.Contains(err.Error(), "missing the login client identity") {
+		t.Fatalf("AccessToken without client identity err = %v", err)
 	}
 
 	// Persist loopback client identity; now resume succeeds.
 	callbackURL := "http://127.0.0.1:43210/callback"
-	cfg := oauth.NewLocalhostConfig(callbackURL, atpauth.DefaultScopes)
+	cfg := oauth.NewLocalhostConfig(callbackURL, atpauth.DefaultScopes())
 	if err := store.SetAccountOAuthClient(did, callbackURL, cfg.ClientID); err != nil {
 		t.Fatalf("SetAccountOAuthClient: %v", err)
 	}
@@ -258,18 +278,29 @@ func TestKeyringOAuthSessionResumeScopeValidationAndCompression(t *testing.T) {
 		t.Fatalf("CurrentDID with persisted client identity = (%q, %v)", gotDID, err)
 	}
 
-	// Replace session with missing required scopes; resuming must sign out with ErrOAuthScopeMismatch.
+	// Replace session with missing required scopes.
 	stale := baseSession
 	stale.Scopes = []string{"atproto"}
 	if err := store.SaveSession(ctx, stale); err != nil {
 		t.Fatalf("SaveSession(stale): %v", err)
 	}
+	// Read-only OAuthSessionHasScope and CurrentDID must NOT delete stored credentials.
+	if has, isOAuth, err := mgr.OAuthSessionHasScope(ctx, atpauth.ScopePutRecord); err != nil || !isOAuth || has {
+		t.Fatalf("OAuthSessionHasScope(stale) = (%v, %v, %v), want (false, true, nil)", has, isOAuth, err)
+	}
 	if _, err := mgr.CurrentDID(ctx); !errors.Is(err, atpauth.ErrOAuthScopeMismatch) {
 		t.Fatalf("CurrentDID(stale scopes) err = %v, want ErrOAuthScopeMismatch", err)
 	}
-	// Session should have been deleted on scope mismatch.
+	if _, err := store.GetSession(ctx, syntax.DID(did), ""); err != nil {
+		t.Fatalf("read-only CurrentDID unexpectedly deleted session: %v", err)
+	}
+
+	// Locked AccessToken path invalidates the stale session under the write lock.
+	if _, err := mgr.AccessToken(ctx); !errors.Is(err, atpauth.ErrOAuthScopeMismatch) {
+		t.Fatalf("AccessToken(stale scopes) err = %v, want ErrOAuthScopeMismatch", err)
+	}
 	if _, err := store.GetSession(ctx, syntax.DID(did), ""); !errors.Is(err, keyring.ErrNotFound) {
-		t.Fatalf("expected stale OAuth session to be deleted, got err = %v", err)
+		t.Fatalf("expected stale OAuth session to be deleted by locked AccessToken, got err = %v", err)
 	}
 }
 
@@ -297,7 +328,7 @@ func TestKeyringStoreAccountStateMachineProperty(t *testing.T) {
 					AccountDID:  syntax.DID(did),
 					HostURL:     "https://pds.example.com",
 					AccessToken: "tok",
-					Scopes:      atpauth.DefaultScopes,
+					Scopes:      atpauth.DefaultScopes(),
 				})
 				if err != nil {
 					t.Fatalf("SaveSession: %v", err)
@@ -392,7 +423,7 @@ func TestOAuthPreUpgradeScopesPreserveSession(t *testing.T) {
 		HostURL:                 "https://pds.example.com",
 		AuthServerURL:           "https://pds.example.com",
 		AuthServerTokenEndpoint: "https://pds.example.com/oauth/token",
-		Scopes:                  append([]string(nil), atpauth.RequiredScopes...),
+		Scopes:                  atpauth.RequiredScopes(),
 		AccessToken:             "acc-pre-upgrade",
 		RefreshToken:            "ref-pre-upgrade",
 		DPoPPrivateKeyMultibase: dpopKey.Multibase(),
@@ -400,7 +431,7 @@ func TestOAuthPreUpgradeScopesPreserveSession(t *testing.T) {
 		t.Fatalf("SaveSession: %v", err)
 	}
 	callbackURL := "http://127.0.0.1:43211/callback"
-	oauthCfg := oauth.NewLocalhostConfig(callbackURL, atpauth.RequiredScopes)
+	oauthCfg := oauth.NewLocalhostConfig(callbackURL, atpauth.RequiredScopes())
 	if err := store.SetAccountOAuthClient(did, callbackURL, oauthCfg.ClientID); err != nil {
 		t.Fatalf("SetAccountOAuthClient: %v", err)
 	}

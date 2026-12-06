@@ -75,7 +75,6 @@ func (c Credentials) IsExpired(now time.Time, skew time.Duration) bool {
 // PKCEChallenge holds the state, verifier, and authorize URL for one login attempt.
 type PKCEChallenge struct {
 	Verifier     string
-	Challenge    string
 	State        string
 	RedirectURI  string
 	AuthorizeURL string
@@ -118,7 +117,6 @@ func StartPKCE(ep Endpoints) (PKCEChallenge, error) {
 
 	return PKCEChallenge{
 		Verifier:     verifier,
-		Challenge:    challenge,
 		State:        state,
 		RedirectURI:  ep.RedirectURI,
 		AuthorizeURL: u.String(),
@@ -150,16 +148,6 @@ func ExchangeCode(
 		"redirect_uri":  {ep.RedirectURI},
 	}
 	return postTokenFormAt(ctx, client, ep.TokenURL, form, "", "", time.Now().UTC())
-}
-
-// Refresh exchanges a Codex refresh token for a fresh access token.
-func Refresh(
-	ctx context.Context,
-	client *http.Client,
-	ep Endpoints,
-	refreshToken, fallbackAccountID string,
-) (Credentials, error) {
-	return refreshAt(ctx, client, ep, refreshToken, fallbackAccountID, time.Now().UTC())
 }
 
 func refreshAt(

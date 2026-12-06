@@ -6,9 +6,11 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/alyraffauf/thimble/internal/markdown"
 	"github.com/alyraffauf/thimble/internal/prompt"
 	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
@@ -22,9 +24,9 @@ const (
 	enrichmentTimeout     = 8 * time.Second
 )
 
-// IssueRef identifies a candidate Tangled issue or pull request reference
+// issueRef identifies a candidate Tangled issue or pull request reference
 // extracted from PR text.
-type IssueRef struct {
+type issueRef struct {
 	Repo string // "owner/slug"
 	Rkey string
 }
@@ -45,14 +47,8 @@ var (
 	mdLinkDestRe = regexp.MustCompile(`\]\([^)\n]*\)`)
 )
 
-// ExtractIssueRefs parses deduplicated issue/PR references from Markdown text
-// while skipping fenced code blocks and inline code spans.
-func ExtractIssueRefs(text, defaultRepo, gitHost, selfRkey string) []IssueRef {
-	return extractIssueCandidates(text, defaultRepo, gitHost, selfRkey, maxLinkedIssues)
-}
-
-func extractIssueCandidates(text, defaultRepo, gitHost, selfRkey string, limit int) []IssueRef {
-	cleaned := stripMarkdownCode(text)
+func extractIssueCandidates(text, defaultRepo, gitHost, selfRkey string, limit int) []issueRef {
+	cleaned := markdown.StripCode(text)
 	wantHost := hostFromURL(gitHost)
 
 	type refKey struct {
@@ -60,57 +56,74 @@ func extractIssueCandidates(text, defaultRepo, gitHost, selfRkey string, limit i
 		rkey string
 	}
 	seen := make(map[refKey]struct{})
-	var refs []IssueRef
-	add := func(repo, rkey string) {
+	var refs []issueRef
+	add := func(repo, rkey string) bool {
+		if limit > 0 && len(refs) >= limit {
+			return false
+		}
 		repo = strings.TrimSpace(repo)
 		rkey = strings.TrimRight(strings.TrimSpace(rkey), ".,;:!?)>]*_~\"'")
 		if repo == "" || !validTicketRkeyRe.MatchString(rkey) {
-			return
+			return true
 		}
 		if strings.EqualFold(repo, strings.TrimSpace(defaultRepo)) && rkey == strings.TrimSpace(selfRkey) {
-			return
+			return true
 		}
 		key := refKey{repo: strings.ToLower(repo), rkey: rkey}
 		if _, dup := seen[key]; dup {
-			return
+			return true
 		}
 		seen[key] = struct{}{}
-		refs = append(refs, IssueRef{Repo: repo, Rkey: rkey})
+		refs = append(refs, issueRef{Repo: repo, Rkey: rkey})
+		return limit <= 0 || len(refs) < limit
 	}
 
-	for _, match := range tangledTicketURLRe.FindAllStringSubmatch(cleaned, -1) {
-		if len(match) != 4 {
+	// Scan explicit Tangled ticket URLs incrementally so scanning stops once
+	// the candidate cap is reached.
+	for off := 0; off < len(cleaned); {
+		loc := tangledTicketURLRe.FindStringSubmatchIndex(cleaned[off:])
+		if len(loc) != 8 {
+			break
+		}
+		host := cleaned[off+loc[2] : off+loc[3]]
+		repo := cleaned[off+loc[4] : off+loc[5]]
+		rkey := cleaned[off+loc[6] : off+loc[7]]
+		off += loc[1]
+		if wantHost != "" && !strings.EqualFold(host, wantHost) {
 			continue
 		}
-		if wantHost != "" && !strings.EqualFold(match[1], wantHost) {
-			continue
+		if !add(repo, rkey) {
+			return refs
 		}
-		add(match[2], match[3])
 	}
 
-	if strings.Contains(defaultRepo, "/") {
+	if strings.Contains(defaultRepo, "/") && (limit <= 0 || len(refs) < limit) {
 		// Strip Markdown link destinations and bare URLs before scanning
 		// shorthand `#123` refs so URL fragments like https://example.org/#123
 		// are never misread as local repository tickets.
 		prose := mdLinkDestRe.ReplaceAllString(cleaned, "] ")
 		prose = anyURLRe.ReplaceAllString(prose, " ")
-		for _, loc := range shorthandIssueRe.FindAllStringSubmatchIndex(prose, -1) {
+		for off := 0; off < len(prose); {
+			loc := shorthandIssueRe.FindStringSubmatchIndex(prose[off:])
 			if len(loc) != 4 {
+				break
+			}
+			absStart := off + loc[0]
+			absEnd := off + loc[1]
+			rkey := prose[off+loc[2] : off+loc[3]]
+			off = absEnd
+			if absStart > 0 && !isIssuePrefixDelim(prose[absStart-1]) {
 				continue
 			}
-			if loc[0] > 0 && !isIssuePrefixDelim(prose[loc[0]-1]) {
+			if absEnd < len(prose) && !isIssueSuffixDelim(prose[absEnd]) {
 				continue
 			}
-			if loc[1] < len(prose) && !isIssueSuffixDelim(prose[loc[1]]) {
-				continue
+			if !add(defaultRepo, rkey) {
+				return refs
 			}
-			add(defaultRepo, prose[loc[2]:loc[3]])
 		}
 	}
 
-	if limit > 0 && len(refs) > limit {
-		refs = refs[:limit]
-	}
 	return refs
 }
 
@@ -127,9 +140,8 @@ func isIssueSuffixDelim(ch byte) bool {
 		ch == '*' || ch == '_' || ch == '~' || ch == '"' || ch == '\''
 }
 
-// collectLinkedIssues resolves referenced issues/PRs on Tangled and builds
-// verified canonical Tangled web URLs (using /issues/<rkey> for issues and
-// /pulls/<rkey> when the referenced ticket is a pull request).
+// collectLinkedIssues resolves referenced issues/PRs on Tangled using
+// metadata-only ViewTicket calls and builds verified canonical Tangled web URLs.
 func (d *Daemon) collectLinkedIssues(ctx context.Context, title, body, repoTarget, selfTicketURI, selfRkey string) []prompt.LinkedIssueContext {
 	refs := extractIssueCandidates(title+"\n"+body, repoTarget, d.cfg.Tangled.GitHost, selfRkey, maxCandidateIssueRefs)
 	if len(refs) == 0 {
@@ -147,8 +159,15 @@ func (d *Daemon) collectLinkedIssues(ctx context.Context, title, body, repoTarge
 
 	var out []prompt.LinkedIssueContext
 	for _, ref := range refs {
-		detail, err := d.tangled.ViewIssue(lookupCtx, ref.Repo, ref.Rkey)
-		if err != nil || detail == nil {
+		if lookupCtx.Err() != nil {
+			break
+		}
+		detail, err := d.tangled.ViewTicket(lookupCtx, ref.Repo, ref.Rkey)
+		if err != nil {
+			d.logger.Debug("linked issue lookup failed", "repo", ref.Repo, "rkey", ref.Rkey, "err", err)
+			continue
+		}
+		if detail == nil {
 			continue
 		}
 		if uri := strings.TrimSpace(detail.URI); uri != "" {
@@ -184,13 +203,9 @@ func (d *Daemon) collectLinkedIssues(ctx context.Context, title, body, repoTarge
 	return out
 }
 
-type commitPipelineLister interface {
-	ListPipelinesForCommit(ctx context.Context, repoRef, commit string) (*tangledclient.PipelineListView, error)
-}
-
 // collectFailingCI inspects Spindle CI pipelines for headOID and returns any
 // failed workflows with verified `/pipelines/<id>/workflow/<id>` URLs and
-// rolling-tail log excerpts.
+// rolling-tail log excerpts fetched concurrently within the enrichment budget.
 func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sourceBranch, targetBranch string) []prompt.FailingWorkflowContext {
 	headOID = strings.TrimSpace(headOID)
 	if headOID == "" || strings.TrimSpace(repoTarget) == "" {
@@ -201,15 +216,28 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 	defer cancel()
 
 	var (
+		rs   *tangledclient.RepoSpindle
 		list *tangledclient.PipelineListView
 		err  error
 	)
-	if cq, ok := d.tangled.(commitPipelineLister); ok {
-		list, err = cq.ListPipelinesForCommit(ciCtx, repoTarget, headOID)
+	if d.spindleOpener != nil {
+		rs, err = d.spindleOpener.OpenRepoSpindle(ciCtx, repoTarget)
+		if err != nil {
+			d.logger.Debug("open repo spindle failed during CI enrichment", "repo", repoTarget, "err", err)
+			return nil
+		}
+		if rs == nil {
+			return nil
+		}
+		list, err = rs.ListPipelinesForCommit(ciCtx, headOID)
 	} else {
-		list, err = d.tangled.ListPipelines(ciCtx, repoTarget)
+		list, err = d.tangled.ListPipelinesForCommit(ciCtx, repoTarget, headOID)
 	}
-	if err != nil || list == nil || len(list.Pipelines) == 0 {
+	if err != nil {
+		d.logger.Debug("list CI pipelines failed during enrichment", "repo", repoTarget, "commit", headOID, "err", err)
+		return nil
+	}
+	if list == nil || len(list.Pipelines) == 0 {
 		return nil
 	}
 
@@ -219,7 +247,11 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 	}
 
 	gitHost := strings.TrimRight(strings.TrimSpace(d.cfg.Tangled.GitHost), "/")
-	var failing []prompt.FailingWorkflowContext
+	type failedTarget struct {
+		wfID string
+		ctx  prompt.FailingWorkflowContext
+	}
+	targets := make([]failedTarget, 0, maxFailingWorkflows)
 	for _, wf := range matched.Workflows {
 		if !isFailedWorkflowStatus(wf.Status) {
 			continue
@@ -241,34 +273,63 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 				url.PathEscape(wfID),
 			)
 		}
+		targets = append(targets, failedTarget{
+			wfID: wfID,
+			ctx: prompt.FailingWorkflowContext{
+				PipelineID:   matched.ID,
+				WorkflowName: wfName,
+				Status:       strings.TrimSpace(wf.Status),
+				Error:        strings.TrimSpace(wf.Error),
+				URL:          webURL,
+			},
+		})
+		if len(targets) >= maxFailingWorkflows {
+			break
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
 
-		logTail := ""
-		if wfID != "" {
-			logs, lerr := d.tangled.CollectPipelineLogs(ciCtx, repoTarget, matched.ID, spindle.LogCollectionOptions{
-				Workflows:     []string{wfID},
+	var wg sync.WaitGroup
+	for i := range targets {
+		wfID := targets[i].wfID
+		if wfID == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, id string) {
+			defer wg.Done()
+			opts := spindle.LogCollectionOptions{
+				Workflows:     []string{id},
 				MaxEvents:     300,
 				MaxBytes:      16 * 1024,
 				Tail:          true,
 				MaxReadEvents: 5000,
 				MaxReadBytes:  2 << 20,
 				Timeout:       5 * time.Second,
-			})
-			if lerr == nil && logs != nil {
-				logTail = formatLogTail(logs, maxWorkflowLogTailLen)
 			}
-		}
+			var (
+				logs *spindle.LogCollectionResult
+				lerr error
+			)
+			if rs != nil {
+				logs, lerr = rs.CollectLogs(ciCtx, matched.ID, opts)
+			} else {
+				logs, lerr = d.tangled.CollectPipelineLogs(ciCtx, repoTarget, matched.ID, opts)
+			}
+			if lerr != nil {
+				d.logger.Debug("collect CI workflow logs failed", "repo", repoTarget, "pipeline_id", matched.ID, "workflow", id, "err", lerr)
+			} else if logs != nil {
+				targets[idx].ctx.LogTail = formatLogTail(logs, maxWorkflowLogTailLen)
+			}
+		}(i, wfID)
+	}
+	wg.Wait()
 
-		failing = append(failing, prompt.FailingWorkflowContext{
-			PipelineID:   matched.ID,
-			WorkflowName: wfName,
-			Status:       strings.TrimSpace(wf.Status),
-			Error:        strings.TrimSpace(wf.Error),
-			URL:          webURL,
-			LogTail:      logTail,
-		})
-		if len(failing) >= maxFailingWorkflows {
-			break
-		}
+	failing := make([]prompt.FailingWorkflowContext, len(targets))
+	for i := range targets {
+		failing[i] = targets[i].ctx
 	}
 	return failing
 }
@@ -413,8 +474,6 @@ func formatLogTail(res *spindle.LogCollectionResult, maxBytes int) string {
 	slicedTail := false
 	if maxBytes > 0 && len(joined) > maxBytes {
 		start := len(joined) - maxBytes
-		// Advance to the next newline boundary when present so we don't start
-		// mid-line; otherwise advance to a valid UTF-8 rune boundary.
 		if nl := strings.IndexByte(joined[start:], '\n'); nl >= 0 && start+nl+1 < len(joined) {
 			start += nl + 1
 		} else {
@@ -450,80 +509,4 @@ func hostFromURL(raw string) string {
 		return ""
 	}
 	return strings.ToLower(parsed.Host)
-}
-
-// stripMarkdownCode removes fenced code blocks and inline backtick spans so
-// code snippets like `#123` are not parsed as issue references.
-func stripMarkdownCode(text string) string {
-	var (
-		out         strings.Builder
-		inFence     bool
-		fenceMarker byte
-		fenceLen    int
-	)
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !inFence {
-			if marker, n := markdownFenceStart(trimmed); n >= 3 {
-				inFence = true
-				fenceMarker = marker
-				fenceLen = n
-				continue
-			}
-		} else {
-			if isMarkdownFenceEnd(trimmed, fenceMarker, fenceLen) {
-				inFence = false
-				fenceMarker = 0
-				fenceLen = 0
-			}
-			continue
-		}
-
-		// Strip inline `code` spans on this line.
-		inCode := false
-		for i := 0; i < len(line); i++ {
-			if line[i] == '`' {
-				inCode = !inCode
-				out.WriteByte(' ')
-				continue
-			}
-			if !inCode {
-				out.WriteByte(line[i])
-			}
-		}
-		out.WriteByte('\n')
-	}
-	return out.String()
-}
-
-func markdownFenceStart(trimmed string) (byte, int) {
-	if len(trimmed) < 3 {
-		return 0, 0
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
-		n++
-	}
-	if n < 3 {
-		return 0, 0
-	}
-	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
-		return 0, 0
-	}
-	return ch, n
-}
-
-func isMarkdownFenceEnd(trimmed string, marker byte, minLen int) bool {
-	if len(trimmed) < minLen || trimmed[0] != marker {
-		return false
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == marker {
-		n++
-	}
-	return n >= minLen && strings.TrimSpace(trimmed[n:]) == ""
 }

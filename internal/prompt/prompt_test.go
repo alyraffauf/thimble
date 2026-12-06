@@ -1,13 +1,13 @@
 package prompt_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/alyraffauf/thimble/internal/prompt"
 	"github.com/alyraffauf/thimble/internal/repoconfig"
 	"github.com/alyraffauf/thimble/internal/scope"
-	"github.com/alyraffauf/thimble/internal/tangledclient"
 )
 
 func TestBuildInitialAndMentionPrompts(t *testing.T) {
@@ -23,6 +23,7 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 		TargetBranch: "main",
 		WorkspaceDir: "/tmp/ws/3lf4abc",
 		BaseOID:      "aaaa",
+		PolicyOID:    "pppp",
 		HeadOID:      "bbbb",
 		DiffStat:     "store.go | 4 ++--",
 		DiffPatch:    "@@ -1,1 +1,1 @@\n-old\n+new\n",
@@ -41,6 +42,7 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 		"`Mergeable as-is`",
 		"Fix race in cursor save",
 		"@@ -1,1 +1,1 @@",
+		"pppp",
 	} {
 		if !strings.Contains(initial, want) {
 			t.Fatalf("initial prompt missing %q:\n%s", want, initial)
@@ -55,7 +57,7 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 		TicketRkey:     "3lf4abc",
 		TicketURI:      "at://did:plc:repo1/org.tangled.track.ticket/3lf4abc",
 		TriggerActor:   "alice.example.com",
-		PriorComments: []tangledclient.CommentInfo{
+		PriorComments: []prompt.Comment{
 			{EditorDID: "did:plc:bob", Body: "Initial note", CreatedAt: "2026-12-04T20:00:00Z"},
 		},
 		ResumedSession: false,
@@ -82,15 +84,20 @@ func TestBuildInitialAndMentionPrompts(t *testing.T) {
 }
 
 func TestBuildCapsOversizedFieldsAndIncludesForkMetadata(t *testing.T) {
-	comments := make([]tangledclient.CommentInfo, 0, 20)
+	comments := make([]prompt.Comment, 0, 20)
 	for i := 0; i < 20; i++ {
-		comments = append(comments, tangledclient.CommentInfo{
+		comments = append(comments, prompt.Comment{
 			EditorDID: "did:plc:user",
 			CreatedAt: "2026-12-05T10:00:00Z",
 			Body:      strings.Repeat("a", 3000),
 		})
 	}
 	comments[len(comments)-1].Body = "LATEST_COMMENT_SENTINEL"
+
+	ignored := make([]string, 0, 60)
+	for i := 0; i < 60; i++ {
+		ignored = append(ignored, fmt.Sprintf("gen/file_%02d.pb.go", i))
+	}
 
 	out := prompt.Build(prompt.ReviewInput{
 		Trigger:       scope.TriggerNewPR,
@@ -103,6 +110,8 @@ func TestBuildCapsOversizedFieldsAndIncludesForkMetadata(t *testing.T) {
 		SourceRepo:    "did:plc:fork123",
 		Body:          strings.Repeat("B", 30000),
 		DiffStat:      strings.Repeat("S", 30000),
+		DiffPatch:     "+```go\n+func trap() {}\n+```\n",
+		IgnoredFiles:  ignored,
 		PriorComments: comments,
 	})
 
@@ -112,12 +121,13 @@ func TestBuildCapsOversizedFieldsAndIncludesForkMetadata(t *testing.T) {
 		"https://tangled.org/alice.example.com/thimble/pulls/4/1",
 		"LATEST_COMMENT_SENTINEL",
 		"... (truncated)",
+		"````diff",
+		"(+40 more)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("prompt missing %q", want)
 		}
 	}
-	// Total prompt should remain bounded well below the raw ~120 KiB input.
 	if len(out) > 60*1024 {
 		t.Fatalf("prompt was not bounded: len=%d", len(out))
 	}

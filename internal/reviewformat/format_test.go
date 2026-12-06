@@ -5,12 +5,10 @@ import (
 	"testing"
 
 	"github.com/alyraffauf/thimble/internal/reviewformat"
-	"github.com/alyraffauf/thimble/internal/scope"
 )
 
 func TestFormatRendersNoteHeaderWithoutFooter(t *testing.T) {
 	got := reviewformat.Format("## Findings\n\n- `cache.go:21`: missing mutex lock", reviewformat.Meta{
-		Trigger:      scope.TriggerNewPR,
 		ModelID:      "gpt-6.2-sol",
 		ThoughtLevel: "high",
 		HeadOID:      "870925557120ca0e55a986157b37a25cf7a0b24f",
@@ -33,7 +31,7 @@ func TestFormatRendersNoteHeaderWithoutFooter(t *testing.T) {
 }
 
 func TestFormatVerdictAndParseVerdict(t *testing.T) {
-	for _, raw := range reviewformat.ValidVerdicts {
+	for _, raw := range reviewformat.ValidVerdicts() {
 		v, err := reviewformat.ParseVerdict(raw)
 		if err != nil {
 			t.Fatalf("ParseVerdict(%q) unexpected error: %v", raw, err)

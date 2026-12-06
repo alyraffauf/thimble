@@ -8,12 +8,13 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alyraffauf/thimble/internal/gitcmd"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
-// ListItemsOptions configures list_pull_requests and list_issues filtering.
+// ListItemsOptions configures list_issues filtering.
 type ListItemsOptions struct {
 	Author string
 	State  string
@@ -36,13 +37,13 @@ type TicketSummary struct {
 	CreatedAt    string   `json:"createdAt,omitempty"`
 }
 
-// TicketListView is the structured response for list_pull_requests / list_issues.
+// TicketListView is the structured response for list_issues.
 type TicketListView struct {
 	Repo  string          `json:"repo"`
 	Items []TicketSummary `json:"items"`
 }
 
-// TicketDetailView is the structured response for view_pull_request / view_issue.
+// TicketDetailView is the structured response for view_pull_request / view_issue / ViewTicket.
 type TicketDetailView struct {
 	URI          string            `json:"uri"`
 	CID          string            `json:"cid,omitempty"`
@@ -72,11 +73,7 @@ type PullDiffView struct {
 	Base         string `json:"base"`
 	Head         string `json:"head"`
 	Patch        string `json:"patch"`
-}
-
-// ListPullRequests lists pull requests in repoRef with optional filters.
-func (c *Client) ListPullRequests(ctx context.Context, repoRef string, opts ListItemsOptions) (*TicketListView, error) {
-	return c.listTickets(ctx, repoRef, opts, true)
+	Truncated    bool   `json:"truncated,omitempty"`
 }
 
 // ListIssues lists issues in repoRef with optional filters.
@@ -84,19 +81,10 @@ func (c *Client) ListIssues(ctx context.Context, repoRef string, opts ListItemsO
 	return c.listTickets(ctx, repoRef, opts, false)
 }
 
-// ViewPullRequest returns PR details, latest patch metadata, labels, and comments.
-func (c *Client) ViewPullRequest(ctx context.Context, repoRef, rkey string) (*TicketDetailView, error) {
-	return c.viewTicket(ctx, repoRef, rkey, true)
-}
-
-// ViewIssue returns issue details, labels, and comments.
-func (c *Client) ViewIssue(ctx context.Context, repoRef, rkey string) (*TicketDetailView, error) {
-	return c.viewTicket(ctx, repoRef, rkey, false)
-}
-
-// DiffPullRequest fetches the formatted git patch for a pull request's latest round.
-func (c *Client) DiffPullRequest(ctx context.Context, repoRef, rkey string) (*PullDiffView, error) {
-	meta, err := c.ResolveRepoRef(ctx, repoRef)
+// ViewTicket returns lightweight ticket metadata (issue or PR) without fetching
+// comments, patches, or label definitions.
+func (c *Client) ViewTicket(ctx context.Context, repoRef, rkey string) (*TicketDetailView, error) {
+	meta, err := c.resolveRepoRef(ctx, repoRef)
 	if err != nil {
 		return nil, err
 	}
@@ -105,36 +93,95 @@ func (c *Client) DiffPullRequest(ctx context.Context, repoRef, rkey string) (*Pu
 	if err != nil {
 		return nil, err
 	}
-	patches, err := c.ListPatches(ctx, ticketURI, 20)
+	state := derefString(view.State)
+	targetBranch := strings.TrimSpace(derefString(view.TargetBranch))
+	if targetBranch != "" && state == "completed" {
+		state = "merged"
+	}
+	var authorDID, authorHandle string
+	if view.Author != nil {
+		authorDID = view.Author.Did
+		authorHandle = view.Author.Handle
+	}
+	return &TicketDetailView{
+		URI:          view.Uri,
+		CID:          view.Cid,
+		Rkey:         rkey,
+		Title:        extractTicketTitle(view),
+		Body:         extractTicketBody(view),
+		State:        state,
+		AuthorDID:    authorDID,
+		AuthorHandle: authorHandle,
+		TargetBranch: targetBranch,
+		Labels:       []LabelDefinition{},
+		Comments:     []CommentInfo{},
+		CreatedAt:    view.CreatedAt,
+	}, nil
+}
+
+// ViewPullRequest returns PR details, latest patch metadata, labels, and recent
+// comments. Returns an error if the ticket is not a pull request.
+func (c *Client) ViewPullRequest(ctx context.Context, repoRef, rkey string) (*TicketDetailView, error) {
+	return c.viewTicketDetail(ctx, repoRef, rkey, true)
+}
+
+// ViewIssue returns issue details, labels, and recent comments. Returns an
+// error if the ticket is a pull request.
+func (c *Client) ViewIssue(ctx context.Context, repoRef, rkey string) (*TicketDetailView, error) {
+	return c.viewTicketDetail(ctx, repoRef, rkey, false)
+}
+
+// DiffPullRequest fetches a bounded preview of the formatted git patch for a
+// pull request's latest round.
+func (c *Client) DiffPullRequest(ctx context.Context, repoRef, rkey string) (*PullDiffView, error) {
+	meta, err := c.resolveRepoRef(ctx, repoRef)
 	if err != nil {
 		return nil, err
 	}
-	if len(patches) == 0 {
+	ticketURI := ticketATURI(meta.RepoDID, rkey)
+	view, err := c.GetTicketView(ctx, ticketURI)
+	if err != nil {
+		return nil, err
+	}
+	targetBranch := strings.TrimSpace(derefString(view.TargetBranch))
+	if targetBranch == "" {
+		return nil, fmt.Errorf("ticket %s is an issue, not a pull request", rkey)
+	}
+	patches, err := c.ListPatches(ctx, ticketURI, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(patches.Items) == 0 {
 		return nil, fmt.Errorf("pull request %s has no patch rounds", rkey)
 	}
-	latest := patches[0]
+	latest := patches.Items[0]
 	sourceRepo := meta.RepoDID
 	if latest.Patch.Source != nil && latest.Patch.Source.Repo != "" {
 		sourceRepo = latest.Patch.Source.Repo
 	}
-	patchBytes, err := c.FormatPatch(ctx, sourceRepo, latest.Patch.Base.Oid, latest.Patch.Head.Oid)
+	patchBytes, truncated, err := c.formatPatch(ctx, sourceRepo, latest.Patch.Base.Oid, latest.Patch.Head.Oid, defaultDiffPreviewMaxBytes)
 	if err != nil {
 		return nil, err
+	}
+	patchText := string(patchBytes)
+	if truncated {
+		patchText, _ = gitcmd.ClipUTF8(patchText, len(patchText))
 	}
 	return &PullDiffView{
 		URI:          view.Uri,
 		CID:          view.Cid,
 		Rkey:         rkey,
 		Title:        extractTicketTitle(view),
-		TargetBranch: derefString(view.TargetBranch),
+		TargetBranch: targetBranch,
 		Base:         latest.Patch.Base.Oid,
 		Head:         latest.Patch.Head.Oid,
-		Patch:        string(patchBytes),
+		Patch:        patchText,
+		Truncated:    truncated,
 	}, nil
 }
 
 func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItemsOptions, isPull bool) (*TicketListView, error) {
-	meta, err := c.ResolveRepoRef(ctx, repoRef)
+	meta, err := c.resolveRepoRef(ctx, repoRef)
 	if err != nil {
 		return nil, err
 	}
@@ -145,10 +192,21 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 			return nil, fmt.Errorf("resolve author filter %q: %w", opts.Author, err)
 		}
 	}
-	labelDefs, _ := c.ListLabelDefinitions(ctx, meta.RepoDID)
-	labelByKey := make(map[string]string, len(labelDefs))
-	for _, def := range labelDefs {
-		labelByKey[def.Key] = def.Name
+
+	// Only fetch label definitions up front when filtering by label names, and
+	// fail explicitly if definitions cannot be loaded so filtering never
+	// returns silent false negatives.
+	var labelByKey map[string]string
+	filteringByLabels := len(opts.Labels) > 0
+	if filteringByLabels {
+		labelDefs, lerr := c.listLabelDefinitions(ctx, meta.RepoDID)
+		if lerr != nil {
+			return nil, fmt.Errorf("load label definitions for %s: %w", meta.RepoDID, lerr)
+		}
+		labelByKey = make(map[string]string, len(labelDefs))
+		for _, def := range labelDefs {
+			labelByKey[def.Key] = def.Name
+		}
 	}
 
 	limit := opts.Limit
@@ -164,7 +222,11 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 		method = "org.tangled.repo.listPulls"
 	}
 
-	items, err := fetchAllPages(ctx, limit, func(ctx context.Context, cursor string) ([]TicketSummary, string, error) {
+	type rawTicketItem struct {
+		summary   TicketSummary
+		labelKeys []string
+	}
+	rawItems, err := fetchAllPages(ctx, limit, func(ctx context.Context, cursor string) ([]rawTicketItem, string, error) {
 		params := map[string]any{"subject": meta.RepoDID, "limit": 100, "order": order}
 		if state := strings.TrimSpace(opts.State); state != "" {
 			if isPull {
@@ -193,7 +255,7 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 		if err := c.apiClient.Get(ctx, syntax.NSID(method), params, &page); err != nil {
 			return nil, "", err
 		}
-		out := make([]TicketSummary, 0, len(page.Items))
+		out := make([]rawTicketItem, 0, len(page.Items))
 		for _, item := range page.Items {
 			if authorDID != "" && item.Author != authorDID {
 				continue
@@ -202,9 +264,12 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 			if !ok {
 				continue
 			}
-			names := resolveLabelNames(rec.LabelKeys, labelByKey)
-			if !hasAllLabels(names, opts.Labels) {
-				continue
+			var names []string
+			if filteringByLabels {
+				names = resolveLabelNames(rec.LabelKeys, labelByKey)
+				if !hasAllLabels(names, opts.Labels) {
+					continue
+				}
 			}
 			state := item.State
 			if isPull && state == "completed" {
@@ -214,17 +279,20 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 			if err != nil {
 				continue
 			}
-			out = append(out, TicketSummary{
-				URI:          item.URI,
-				CID:          item.CID,
-				Rkey:         parsed.RecordKey().String(),
-				Title:        rec.Title,
-				State:        state,
-				AuthorDID:    item.Author,
-				TargetBranch: rec.TargetBranch,
-				Labels:       names,
-				CommentCount: item.CommentCount,
-				CreatedAt:    rec.CreatedAt,
+			out = append(out, rawTicketItem{
+				summary: TicketSummary{
+					URI:          item.URI,
+					CID:          item.CID,
+					Rkey:         parsed.RecordKey().String(),
+					Title:        rec.Title,
+					State:        state,
+					AuthorDID:    item.Author,
+					TargetBranch: rec.TargetBranch,
+					Labels:       names,
+					CommentCount: item.CommentCount,
+					CreatedAt:    rec.CreatedAt,
+				},
+				labelKeys: rec.LabelKeys,
 			})
 		}
 		return out, page.Cursor, nil
@@ -232,14 +300,40 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 	if err != nil {
 		return nil, fmt.Errorf("list %s in %s: %w", method, meta.RepoDID, err)
 	}
-	if items == nil {
-		items = []TicketSummary{}
+
+	// For unfiltered lists, resolve label names lazily only when at least one
+	// returned ticket actually carries labels.
+	if !filteringByLabels {
+		anyLabels := false
+		for _, item := range rawItems {
+			if len(item.labelKeys) > 0 {
+				anyLabels = true
+				break
+			}
+		}
+		if anyLabels {
+			if defs, lerr := c.listLabelDefinitions(ctx, meta.RepoDID); lerr == nil {
+				labelByKey = make(map[string]string, len(defs))
+				for _, def := range defs {
+					labelByKey[def.Key] = def.Name
+				}
+			}
+		}
+	}
+
+	items := make([]TicketSummary, 0, len(rawItems))
+	for _, raw := range rawItems {
+		summary := raw.summary
+		if !filteringByLabels && len(raw.labelKeys) > 0 {
+			summary.Labels = resolveLabelNames(raw.labelKeys, labelByKey)
+		}
+		items = append(items, summary)
 	}
 	return &TicketListView{Repo: meta.RepoDID, Items: items}, nil
 }
 
-func (c *Client) viewTicket(ctx context.Context, repoRef, rkey string, isPull bool) (*TicketDetailView, error) {
-	meta, err := c.ResolveRepoRef(ctx, repoRef)
+func (c *Client) viewTicketDetail(ctx context.Context, repoRef, rkey string, isPull bool) (*TicketDetailView, error) {
+	meta, err := c.resolveRepoRef(ctx, repoRef)
 	if err != nil {
 		return nil, err
 	}
@@ -248,6 +342,14 @@ func (c *Client) viewTicket(ctx context.Context, repoRef, rkey string, isPull bo
 	if err != nil {
 		return nil, err
 	}
+	targetBranch := strings.TrimSpace(derefString(view.TargetBranch))
+	if isPull && targetBranch == "" {
+		return nil, fmt.Errorf("ticket %s is an issue, not a pull request", rkey)
+	}
+	if !isPull && targetBranch != "" {
+		return nil, fmt.Errorf("ticket %s is a pull request, not an issue", rkey)
+	}
+
 	comments, err := c.ListComments(ctx, ticketURI, 100)
 	if err != nil {
 		return nil, err
@@ -263,13 +365,17 @@ func (c *Client) viewTicket(ctx context.Context, repoRef, rkey string, isPull bo
 		if state == "completed" {
 			state = "merged"
 		}
-		patches, perr := c.ListPatches(ctx, ticketURI, 50)
+		patches, perr := c.ListPatches(ctx, ticketURI, 1)
 		if perr != nil {
 			return nil, perr
 		}
-		roundCount = len(patches)
-		if len(patches) > 0 {
-			latest := patches[0]
+		if patches.HasTotal {
+			roundCount = patches.Total
+		} else {
+			roundCount = len(patches.Items)
+		}
+		if len(patches.Items) > 0 {
+			latest := patches.Items[0]
 			baseOID = latest.Patch.Base.Oid
 			headOID = latest.Patch.Head.Oid
 			if latest.Patch.Source != nil {
@@ -295,7 +401,7 @@ func (c *Client) viewTicket(ctx context.Context, repoRef, rkey string, isPull bo
 		State:        state,
 		AuthorDID:    authorDID,
 		AuthorHandle: authorHandle,
-		TargetBranch: derefString(view.TargetBranch),
+		TargetBranch: targetBranch,
 		SourceBranch: sourceBranch,
 		Base:         baseOID,
 		Head:         headOID,
@@ -310,7 +416,7 @@ func (c *Client) resolveTicketLabels(ctx context.Context, repoDID string, tokens
 	if len(tokens) == 0 {
 		return []LabelDefinition{}
 	}
-	defs, _ := c.ListLabelDefinitions(ctx, repoDID)
+	defs, _ := c.listLabelDefinitions(ctx, repoDID)
 	byKey := make(map[string]LabelDefinition, len(defs))
 	for _, def := range defs {
 		byKey[def.Key] = def

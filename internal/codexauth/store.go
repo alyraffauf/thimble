@@ -2,18 +2,23 @@ package codexauth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/alyraffauf/thimble/internal/atomicfile"
-	"github.com/zalando/go-keyring"
+	"github.com/alyraffauf/thimble/internal/filelock"
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 const (
@@ -27,31 +32,36 @@ const (
 	SourceFile     = "file"
 	SourceCodexCLI = "codex-cli"
 
-	refreshSkew = 60 * time.Second
+	refreshSkew      = 60 * time.Second
+	maxAuthFileBytes = 256 * 1024
 )
 
-// ErrNotAuthenticated is returned when no Codex OAuth credentials are available.
-var ErrNotAuthenticated = errors.New("not logged in to Codex OAuth; run `thimble auth codex login` or set THIMBLE_CODEX_AUTH_FILE")
+var (
+	// ErrNotAuthenticated is returned when no Codex OAuth credentials are available.
+	ErrNotAuthenticated = errors.New("not logged in to Codex OAuth; run `thimble auth codex login` or set THIMBLE_CODEX_AUTH_FILE")
 
-// SecretBackend abstracts OS keyring operations so tests can inject an in-memory store.
-type SecretBackend interface {
-	Get(service, user string) (string, error)
-	Set(service, user, password string) error
-	Delete(service, user string) error
-}
+	// ErrAccountChanged is returned by ForceRefresh when stored credentials belong
+	// to a different ChatGPT account than the rejected request.
+	ErrAccountChanged = errors.New("codex credentials changed to a different account")
+)
 
-type goKeyringBackend struct{}
+// SecretBackend aliases the shared secret store interface so callers and tests
+// can inject an in-memory backend.
+type SecretBackend = secretstore.Backend
 
-func (goKeyringBackend) Get(service, user string) (string, error) {
-	return keyring.Get(service, user)
-}
+type credentialFormat int
 
-func (goKeyringBackend) Set(service, user, password string) error {
-	return keyring.Set(service, user, password)
-}
+const (
+	formatThimbleFlat credentialFormat = iota
+	formatCodexCLI
+)
 
-func (goKeyringBackend) Delete(service, user string) error {
-	return keyring.Delete(service, user)
+type loadedResource struct {
+	creds   Credentials
+	source  string
+	path    string
+	format  credentialFormat
+	lockKey string
 }
 
 // Status describes the currently resolved Codex OAuth credential state.
@@ -76,25 +86,32 @@ type ManagerOptions struct {
 	Now          func() time.Time
 }
 
+type pendingCredentials struct {
+	priorRefreshToken string
+	creds             Credentials
+}
+
 // TokenManager loads, refreshes, and persists Codex OAuth credentials.
 type TokenManager struct {
 	dataDir      string
 	keyring      SecretBackend
-	disableRing  bool
+	isOSKeyring  bool
 	codexCLIPath string
 	endpoints    Endpoints
 	httpClient   *http.Client
 	now          func() time.Time
 
-	mu              sync.Mutex
-	lastAccessToken string
+	pendingMu      sync.Mutex
+	pendingPersist map[string]pendingCredentials
 }
 
 // NewTokenManager builds a Codex OAuth TokenManager.
 func NewTokenManager(opts ManagerOptions) *TokenManager {
 	ring := opts.Keyring
+	isOS := false
 	if ring == nil && !opts.DisableRing {
-		ring = goKeyringBackend{}
+		ring = secretstore.OSBackend{}
+		isOS = true
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
@@ -105,13 +122,14 @@ func NewTokenManager(opts ManagerOptions) *TokenManager {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &TokenManager{
-		dataDir:      strings.TrimSpace(opts.DataDir),
-		keyring:      ring,
-		disableRing:  opts.DisableRing,
-		codexCLIPath: opts.CodexCLIPath,
-		endpoints:    opts.Endpoints.withDefaults(),
-		httpClient:   httpClient,
-		now:          nowFn,
+		dataDir:        strings.TrimSpace(opts.DataDir),
+		keyring:        ring,
+		isOSKeyring:    isOS,
+		codexCLIPath:   opts.CodexCLIPath,
+		endpoints:      opts.Endpoints.withDefaults(),
+		httpClient:     httpClient,
+		now:            nowFn,
+		pendingPersist: make(map[string]pendingCredentials),
 	}
 }
 
@@ -123,89 +141,221 @@ func (m *TokenManager) FilePath() string {
 	return filepath.Join(m.dataDir, "auth", "codex.json")
 }
 
-func (m *TokenManager) lockPath() string {
-	if m.dataDir == "" {
+func (m *TokenManager) keyringLockKey() string {
+	if m.isOSKeyring {
+		return "os-keyring:" + keyringService + ":" + keyringAccount
+	}
+	return fmt.Sprintf("custom-keyring:%T:%p:%s:%s", m.keyring, m.keyring, keyringService, keyringAccount)
+}
+
+func fileLockKey(path string) string {
+	return "file:" + canonicalPath(path)
+}
+
+func canonicalPath(path string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(path))
+	if cleaned == "" {
 		return ""
 	}
-	return filepath.Join(m.dataDir, "auth", codexLockFileName)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return resolved
+	}
+	// If the leaf file does not exist yet, resolve symlinks on its parent directory.
+	dir := filepath.Dir(cleaned)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(cleaned))
+	}
+	return cleaned
+}
+
+func lockPathForKey(key string) (string, error) {
+	baseDir, err := sharedLockDir()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(baseDir, "codex-"+hex.EncodeToString(sum[:12])+".lock"), nil
+}
+
+func sharedLockDir() (string, error) {
+	var base string
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		base = filepath.Join(cacheDir, "thimble", "locks")
+	} else {
+		base = filepath.Join(os.TempDir(), fmt.Sprintf("thimble-locks-%d", os.Getuid()))
+	}
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", fmt.Errorf("create codex lock dir: %w", err)
+	}
+	return base, nil
+}
+
+func acquireResourceLocks(ctx context.Context, keys ...string) (func(), error) {
+	unique := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, k)
+	}
+	slices.Sort(unique)
+
+	unlocks := make([]func(), 0, len(unique))
+	for _, k := range unique {
+		lp, err := lockPathForKey(k)
+		if err != nil {
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+			return nil, err
+		}
+		u, err := filelock.Acquire(ctx, lp, 0o600)
+		if err != nil {
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+			return nil, err
+		}
+		unlocks = append(unlocks, u)
+	}
+	return func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}, nil
 }
 
 // AccessToken returns a valid access token and ChatGPT account ID, refreshing
 // automatically when the stored token is expired or near expiry.
 func (m *TokenManager) AccessToken(ctx context.Context) (string, string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	creds, source, err := m.loadFromStorageLocked()
+	loaded, err := m.loadFromStorage()
 	if err != nil {
 		return "", "", err
 	}
-	if !creds.IsExpired(m.now(), refreshSkew) {
-		m.lastAccessToken = creds.AccessToken
-		return creds.AccessToken, creds.AccountID, nil
+	if !loaded.creds.IsExpired(m.now(), refreshSkew) && !m.hasPending(loaded.lockKey) {
+		return loaded.creds.AccessToken, loaded.creds.AccountID, nil
 	}
 
-	unlock, err := acquireCodexLock(ctx, m.lockPath())
+	var refreshed Credentials
+	err = m.withLoadedResourceLock(ctx, loaded.lockKey, func(res loadedResource) error {
+		if flushed, ok, ferr := m.flushPendingLocked(res); ferr != nil {
+			return ferr
+		} else if ok && !flushed.IsExpired(m.now(), refreshSkew) {
+			refreshed = flushed
+			return nil
+		}
+		if !res.creds.IsExpired(m.now(), refreshSkew) {
+			refreshed = res.creds
+			return nil
+		}
+		next, rerr := m.refreshAndPersistLocked(ctx, res)
+		if rerr != nil {
+			return rerr
+		}
+		refreshed = next
+		return nil
+	})
 	if err != nil {
 		return "", "", err
 	}
-	defer unlock()
-
-	// Re-read under the cross-process lock in case another process already
-	// refreshed or logged out while we waited.
-	creds, source, err = m.loadFromStorageLocked()
-	if err != nil {
-		return "", "", err
-	}
-	if !creds.IsExpired(m.now(), refreshSkew) {
-		m.lastAccessToken = creds.AccessToken
-		return creds.AccessToken, creds.AccountID, nil
-	}
-
-	refreshed, err := m.refreshAndPersistLocked(ctx, creds, source)
-	if err != nil {
-		return "", "", err
-	}
-	m.lastAccessToken = refreshed.AccessToken
 	return refreshed.AccessToken, refreshed.AccountID, nil
 }
 
 // ForceRefresh refreshes the stored Codex access token (used on HTTP 401 retry)
-// after checking whether another process already rotated it on disk or keyring.
-func (m *TokenManager) ForceRefresh(ctx context.Context) (string, string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	unlock, err := acquireCodexLock(ctx, m.lockPath())
+// after checking whether another request or process already rotated it for the
+// same account. If storage now points to a different account than
+// rejectedAccountID, ForceRefresh returns ErrAccountChanged.
+func (m *TokenManager) ForceRefresh(ctx context.Context, rejectedAccessToken, rejectedAccountID string) (string, string, error) {
+	loaded, err := m.loadFromStorage()
 	if err != nil {
 		return "", "", err
 	}
-	defer unlock()
 
-	creds, source, err := m.loadFromStorageLocked()
+	var result Credentials
+	err = m.withLoadedResourceLock(ctx, loaded.lockKey, func(res loadedResource) error {
+		if flushed, ok, ferr := m.flushPendingLocked(res); ferr != nil {
+			return ferr
+		} else if ok {
+			res.creds = flushed
+		}
+		if rejectedAccountID != "" && res.creds.AccountID != rejectedAccountID {
+			return fmt.Errorf("%w: request used %q, active storage has %q", ErrAccountChanged, rejectedAccountID, res.creds.AccountID)
+		}
+		if rejectedAccessToken != "" &&
+			res.creds.AccessToken != rejectedAccessToken &&
+			!res.creds.IsExpired(m.now(), refreshSkew) {
+			result = res.creds
+			return nil
+		}
+		next, rerr := m.refreshAndPersistLocked(ctx, res)
+		if rerr != nil {
+			return rerr
+		}
+		if rejectedAccountID != "" && next.AccountID != rejectedAccountID {
+			return fmt.Errorf("%w: request used %q, refreshed token belongs to %q", ErrAccountChanged, rejectedAccountID, next.AccountID)
+		}
+		result = next
+		return nil
+	})
 	if err != nil {
 		return "", "", err
 	}
-	if m.lastAccessToken != "" && creds.AccessToken != m.lastAccessToken && !creds.IsExpired(m.now(), refreshSkew) {
-		m.lastAccessToken = creds.AccessToken
-		return creds.AccessToken, creds.AccountID, nil
-	}
+	return result.AccessToken, result.AccountID, nil
+}
 
-	refreshed, err := m.refreshAndPersistLocked(ctx, creds, source)
-	if err != nil {
-		return "", "", err
+// withLoadedResourceLock locks the active credential resource by its canonical
+// identity, reloads under the lock, and re-locks once if the active resource
+// changed while waiting.
+func (m *TokenManager) withLoadedResourceLock(ctx context.Context, initialKey string, fn func(loadedResource) error) error {
+	lockKey := initialKey
+	for attempt := 0; attempt < 2; attempt++ {
+		if lockKey == "" {
+			loaded, err := m.loadFromStorage()
+			if err != nil {
+				return err
+			}
+			return fn(loaded)
+		}
+		unlock, err := acquireResourceLocks(ctx, lockKey)
+		if err != nil {
+			return err
+		}
+		loaded, lerr := m.loadFromStorage()
+		if lerr != nil {
+			unlock()
+			return lerr
+		}
+		if loaded.lockKey != lockKey && attempt == 0 {
+			unlock()
+			lockKey = loaded.lockKey
+			continue
+		}
+		err = fn(loaded)
+		unlock()
+		return err
 	}
-	m.lastAccessToken = refreshed.AccessToken
-	return refreshed.AccessToken, refreshed.AccountID, nil
+	return errors.New("codex credential source changed concurrently")
 }
 
 // Save stores Codex OAuth credentials in either the OS keyring or thimble's
 // plaintext file store when insecure is true.
-func (m *TokenManager) Save(creds Credentials, insecure bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	unlock, err := acquireCodexLock(context.Background(), m.lockPath())
+func (m *TokenManager) Save(ctx context.Context, creds Credentials, insecure bool) error {
+	keys := make([]string, 0, 2)
+	if m.keyring != nil {
+		keys = append(keys, m.keyringLockKey())
+	}
+	if path := m.FilePath(); path != "" {
+		keys = append(keys, fileLockKey(path))
+	}
+	unlock, err := acquireResourceLocks(ctx, keys...)
 	if err != nil {
 		return err
 	}
@@ -224,14 +374,15 @@ func (m *TokenManager) Save(creds Credentials, insecure bool) error {
 		if err := writeCredentialsFile(path, creds); err != nil {
 			return err
 		}
+		m.clearPending(fileLockKey(path))
 		if m.keyring != nil {
-			if derr := m.keyring.Delete(keyringService, keyringAccount); derr != nil && !errors.Is(derr, keyring.ErrNotFound) {
+			if derr := m.keyring.Delete(keyringService, keyringAccount); derr != nil && !errors.Is(derr, secretstore.ErrNotFound) {
 				if existing, gerr := m.keyring.Get(keyringService, keyringAccount); gerr == nil && strings.TrimSpace(existing) != "" {
 					return fmt.Errorf("saved file credentials, but failed to clear prior OS keyring entry (which takes precedence): %w", derr)
 				}
 			}
+			m.clearPending(m.keyringLockKey())
 		}
-		m.lastAccessToken = creds.AccessToken
 		return nil
 	}
 
@@ -245,23 +396,28 @@ func (m *TokenManager) Save(creds Credentials, insecure bool) error {
 	if err := m.keyring.Set(keyringService, keyringAccount, string(raw)); err != nil {
 		return fmt.Errorf("save codex credentials to OS keyring (rerun with --insecure for file storage): %w", err)
 	}
+	m.clearPending(m.keyringLockKey())
 	if path := m.FilePath(); path != "" {
 		if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return fmt.Errorf("saved keyring credentials, but failed to remove old plaintext file %q: %w", path, rerr)
 		}
+		m.clearPending(fileLockKey(path))
 	}
-	m.lastAccessToken = creds.AccessToken
 	return nil
 }
 
 // Logout removes thimble-managed Codex OAuth credentials from the OS keyring
 // and thimble's insecure file store. It never modifies ~/.codex/auth.json or
 // THIMBLE_CODEX_AUTH_FILE.
-func (m *TokenManager) Logout() (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	unlock, err := acquireCodexLock(context.Background(), m.lockPath())
+func (m *TokenManager) Logout(ctx context.Context) (bool, error) {
+	keys := make([]string, 0, 2)
+	if m.keyring != nil {
+		keys = append(keys, m.keyringLockKey())
+	}
+	if path := m.FilePath(); path != "" {
+		keys = append(keys, fileLockKey(path))
+	}
+	unlock, err := acquireResourceLocks(ctx, keys...)
 	if err != nil {
 		return false, err
 	}
@@ -280,15 +436,16 @@ func (m *TokenManager) Logout() (bool, error) {
 		switch {
 		case err == nil:
 			keyringRemoved = true
-		case errors.Is(err, keyring.ErrNotFound):
+		case errors.Is(err, secretstore.ErrNotFound):
 		default:
 			if existing, gerr := m.keyring.Get(keyringService, keyringAccount); gerr == nil && strings.TrimSpace(existing) != "" {
 				keyringHasData = true
 				keyringErr = fmt.Errorf("delete codex credentials from keyring: %w", err)
-			} else if gerr != nil && !errors.Is(gerr, keyring.ErrNotFound) {
+			} else if gerr != nil && !errors.Is(gerr, secretstore.ErrNotFound) {
 				keyringErr = fmt.Errorf("delete codex credentials from keyring: %w", err)
 			}
 		}
+		m.clearPending(m.keyringLockKey())
 	}
 	if path := m.FilePath(); path != "" {
 		if err := os.Remove(path); err == nil {
@@ -296,15 +453,10 @@ func (m *TokenManager) Logout() (bool, error) {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			fileErr = fmt.Errorf("remove %q: %w", path, err)
 		}
+		m.clearPending(fileLockKey(path))
 	}
 
-	m.lastAccessToken = ""
 	removed := keyringRemoved || fileRemoved
-
-	// If the keyring daemon is simply unavailable on a headless server while
-	// removing the plaintext file store succeeded, do not treat the unavailable
-	// keyring as a logout failure. If a keyring entry still exists or nothing
-	// was removed, surface the error.
 	if keyringErr != nil && !keyringHasData && fileRemoved && fileErr == nil {
 		keyringErr = nil
 	}
@@ -314,10 +466,7 @@ func (m *TokenManager) Logout() (bool, error) {
 // Status inspects the active Codex OAuth credential source without mutating
 // external files or triggering network requests.
 func (m *TokenManager) Status() (Status, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	creds, source, err := m.loadFromStorageLocked()
+	loaded, err := m.loadFromStorage()
 	if err != nil {
 		if errors.Is(err, ErrNotAuthenticated) {
 			return Status{Authenticated: false}, nil
@@ -326,128 +475,255 @@ func (m *TokenManager) Status() (Status, error) {
 	}
 	return Status{
 		Authenticated: true,
-		Source:        source,
-		AccountID:     creds.AccountID,
-		Email:         creds.Email,
-		Plan:          creds.Plan,
-		ExpiresAt:     creds.ExpiresAt,
-		Expired:       creds.IsExpired(m.now(), 0),
+		Source:        loaded.source,
+		AccountID:     loaded.creds.AccountID,
+		Email:         loaded.creds.Email,
+		Plan:          loaded.creds.Plan,
+		ExpiresAt:     loaded.creds.ExpiresAt,
+		Expired:       loaded.creds.IsExpired(m.now(), 0),
 	}, nil
 }
 
-func (m *TokenManager) refreshAndPersistLocked(ctx context.Context, creds Credentials, source string) (Credentials, error) {
-	switch source {
-	case SourceCodexCLI:
-		// Never exchange Codex CLI's rotating refresh token without updating
-		// ~/.codex/auth.json, which would invalidate Codex CLI's own session.
+func (m *TokenManager) hasPending(lockKey string) bool {
+	if lockKey == "" {
+		return false
+	}
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	_, ok := m.pendingPersist[lockKey]
+	return ok
+}
+
+func (m *TokenManager) setPending(lockKey, priorRefreshToken string, creds Credentials) {
+	if lockKey == "" {
+		return
+	}
+	m.pendingMu.Lock()
+	m.pendingPersist[lockKey] = pendingCredentials{
+		priorRefreshToken: priorRefreshToken,
+		creds:             creds,
+	}
+	m.pendingMu.Unlock()
+}
+
+func (m *TokenManager) clearPending(lockKey string) {
+	if lockKey == "" {
+		return
+	}
+	m.pendingMu.Lock()
+	delete(m.pendingPersist, lockKey)
+	m.pendingMu.Unlock()
+}
+
+func (m *TokenManager) flushPendingLocked(res loadedResource) (Credentials, bool, error) {
+	if res.lockKey == "" {
+		return Credentials{}, false, nil
+	}
+	m.pendingMu.Lock()
+	pending, ok := m.pendingPersist[res.lockKey]
+	m.pendingMu.Unlock()
+	if !ok {
+		return Credentials{}, false, nil
+	}
+	// Only flush if storage still holds the refresh token we rotated from,
+	// so a newer login or external rotation is never overwritten.
+	if pending.priorRefreshToken != "" && res.creds.RefreshToken != pending.priorRefreshToken {
+		m.clearPending(res.lockKey)
+		return Credentials{}, false, nil
+	}
+	if err := m.persistResource(res, pending.creds); err != nil {
+		return Credentials{}, false, err
+	}
+	m.clearPending(res.lockKey)
+	return pending.creds, true, nil
+}
+
+func (m *TokenManager) refreshAndPersistLocked(ctx context.Context, res loadedResource) (Credentials, error) {
+	if res.source == SourceCodexCLI || res.format == formatCodexCLI {
+		// Never exchange or overwrite Codex CLI-format credentials, which are
+		// externally managed and use a nested envelope format.
+		target := res.path
+		if target == "" {
+			target = m.resolveCodexCLIPath()
+		}
 		return Credentials{}, fmt.Errorf(
-			"codex credentials from %q are expired or rejected; refresh via `codex` or run `thimble auth codex login` so thimble manages its own tokens",
-			m.resolveCodexCLIPath(),
+			"codex credentials from %q are in externally managed Codex CLI format and are expired or rejected; refresh via `codex` or run `thimble auth codex login` so thimble manages its own tokens",
+			target,
 		)
-	case SourceEnvFile:
-		envPath := strings.TrimSpace(os.Getenv(EnvAuthFileVar))
-		if !isFileWritable(envPath) {
+	}
+
+	switch res.source {
+	case SourceFile, SourceEnvFile:
+		if err := verifyPathReplaceable(res.path); err != nil {
 			return Credentials{}, fmt.Errorf(
-				"codex credentials from %s (%q) are expired or rejected and the file is read-only; refresh it externally or mount it writable",
-				EnvAuthFileVar, envPath,
+				"codex credentials at %q cannot be atomically replaced before rotating refresh token: %w",
+				res.path, err,
 			)
 		}
-	}
-
-	refreshed, err := refreshAt(ctx, m.httpClient, m.endpoints, creds.RefreshToken, creds.AccountID, m.now())
-	if err != nil {
-		return Credentials{}, err
-	}
-	if refreshed.Email == "" {
-		refreshed.Email = creds.Email
-	}
-	if refreshed.Plan == "" {
-		refreshed.Plan = creds.Plan
-	}
-	if refreshed.UserID == "" {
-		refreshed.UserID = creds.UserID
-	}
-
-	switch source {
 	case SourceKeyring:
 		if m.keyring == nil {
 			return Credentials{}, errors.New("persist refreshed codex credentials: OS keyring unavailable")
 		}
-		raw, err := json.Marshal(refreshed)
-		if err != nil {
-			return Credentials{}, fmt.Errorf("marshal refreshed codex credentials: %w", err)
-		}
-		if err := m.keyring.Set(keyringService, keyringAccount, string(raw)); err != nil {
-			return Credentials{}, fmt.Errorf("persist refreshed codex credentials to OS keyring: %w", err)
-		}
-	case SourceFile:
-		path := m.FilePath()
-		if path == "" {
-			return Credentials{}, errors.New("persist refreshed codex credentials: data directory is empty")
-		}
-		if err := writeCredentialsFile(path, refreshed); err != nil {
-			return Credentials{}, fmt.Errorf("persist refreshed codex credentials: %w", err)
-		}
-	case SourceEnvFile:
-		envPath := strings.TrimSpace(os.Getenv(EnvAuthFileVar))
-		if err := writeCredentialsFile(envPath, refreshed); err != nil {
-			return Credentials{}, fmt.Errorf("persist refreshed codex credentials to %s: %w", EnvAuthFileVar, err)
-		}
 	}
 
+	refreshed, err := refreshAt(ctx, m.httpClient, m.endpoints, res.creds.RefreshToken, res.creds.AccountID, m.now())
+	if err != nil {
+		return Credentials{}, err
+	}
+	if refreshed.Email == "" {
+		refreshed.Email = res.creds.Email
+	}
+	if refreshed.Plan == "" {
+		refreshed.Plan = res.creds.Plan
+	}
+	if refreshed.UserID == "" {
+		refreshed.UserID = res.creds.UserID
+	}
+
+	if err := m.persistResource(res, refreshed); err != nil {
+		// Retain rotated credentials in memory so a subsequent call retries
+		// persistence without re-spending the invalidated old refresh token.
+		if !atomicfile.IsSyncDirError(err) {
+			m.setPending(res.lockKey, res.creds.RefreshToken, refreshed)
+		}
+		return Credentials{}, err
+	}
+	m.clearPending(res.lockKey)
 	return refreshed, nil
 }
 
-func isFileWritable(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
+func (m *TokenManager) persistResource(res loadedResource, creds Credentials) error {
+	switch res.source {
+	case SourceKeyring:
+		if m.keyring == nil {
+			return errors.New("persist refreshed codex credentials: OS keyring unavailable")
+		}
+		raw, err := json.Marshal(creds)
+		if err != nil {
+			return fmt.Errorf("marshal refreshed codex credentials: %w", err)
+		}
+		if err := m.keyring.Set(keyringService, keyringAccount, string(raw)); err != nil {
+			return fmt.Errorf("persist refreshed codex credentials to OS keyring: %w", err)
+		}
+		return nil
+	case SourceFile:
+		if res.path == "" {
+			return errors.New("persist refreshed codex credentials: data directory is empty")
+		}
+		if err := writeCredentialsFile(res.path, creds); err != nil {
+			return fmt.Errorf("persist refreshed codex credentials: %w", err)
+		}
+		return nil
+	case SourceEnvFile:
+		if err := writeCredentialsFile(res.path, creds); err != nil {
+			return fmt.Errorf("persist refreshed codex credentials to %s: %w", EnvAuthFileVar, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("codex credential source %q is not writable", res.source)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return false
-	}
-	_ = f.Close()
-	return true
 }
 
-func (m *TokenManager) loadFromStorageLocked() (Credentials, string, error) {
+func verifyPathReplaceable(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("path is empty")
+	}
+	if err := verifySameMount(path); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	probe, err := os.CreateTemp(dir, ".thimble-codex-probe-*")
+	if err != nil {
+		return err
+	}
+	probeName := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(probeName)
+	return nil
+}
+
+func (m *TokenManager) loadFromStorage() (loadedResource, error) {
 	// 1. Explicit env auth file override (Docker / headless mounts).
 	if envPath := strings.TrimSpace(os.Getenv(EnvAuthFileVar)); envPath != "" {
-		creds, err := readAuthFile(envPath)
+		creds, format, err := readAuthFile(envPath)
 		if err != nil {
-			return Credentials{}, "", fmt.Errorf("load %s (%q): %w", EnvAuthFileVar, envPath, err)
+			return loadedResource{}, fmt.Errorf("load %s (%q): %w", EnvAuthFileVar, envPath, err)
 		}
-		return creds, SourceEnvFile, nil
+		return loadedResource{
+			creds:   creds,
+			source:  SourceEnvFile,
+			path:    envPath,
+			format:  format,
+			lockKey: fileLockKey(envPath),
+		}, nil
 	}
 
 	// 2. OS keyring entry saved by `thimble auth codex login`.
+	var keyringErr error
 	if m.keyring != nil {
-		if raw, err := m.keyring.Get(keyringService, keyringAccount); err == nil && strings.TrimSpace(raw) != "" {
-			creds, perr := parseAuthJSON([]byte(raw))
+		raw, err := m.keyring.Get(keyringService, keyringAccount)
+		switch {
+		case err == nil && strings.TrimSpace(raw) != "":
+			creds, format, perr := parseAuthJSON([]byte(raw))
 			if perr != nil {
-				return Credentials{}, "", fmt.Errorf("decode keyring codex credentials: %w", perr)
+				return loadedResource{}, fmt.Errorf("decode keyring codex credentials: %w", perr)
 			}
-			return creds, SourceKeyring, nil
+			return loadedResource{
+				creds:   creds,
+				source:  SourceKeyring,
+				format:  format,
+				lockKey: m.keyringLockKey(),
+			}, nil
+		case err == nil || errors.Is(err, secretstore.ErrNotFound):
+			// Keyring entry is absent; fall through to lower-priority sources.
+		default:
+			keyringErr = err
 		}
 	}
 
 	// 3. Thimble's --insecure file store (<dataDir>/auth/codex.json).
 	if path := m.FilePath(); path != "" {
-		if creds, err := readAuthFile(path); err == nil {
-			return creds, SourceFile, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return Credentials{}, "", fmt.Errorf("load %q: %w", path, err)
+		creds, format, err := readAuthFile(path)
+		if err == nil {
+			return loadedResource{
+				creds:   creds,
+				source:  SourceFile,
+				path:    path,
+				format:  format,
+				lockKey: fileLockKey(path),
+			}, nil
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return loadedResource{}, fmt.Errorf("load %q: %w", path, err)
+		}
+	}
+
+	// Do not silently expose a lower-priority credential or mask a keyring failure
+	// as logged-out when the preferred OS keyring failed to respond.
+	if keyringErr != nil {
+		return loadedResource{}, fmt.Errorf("read codex credentials from OS keyring: %w", keyringErr)
 	}
 
 	// 4. Read-only fallback to Codex CLI's ~/.codex/auth.json ($CODEX_HOME/auth.json).
 	if cliPath := m.resolveCodexCLIPath(); cliPath != "" {
-		if creds, err := readAuthFile(cliPath); err == nil {
-			return creds, SourceCodexCLI, nil
+		creds, _, err := readAuthFile(cliPath)
+		if err == nil {
+			return loadedResource{
+				creds:  creds,
+				source: SourceCodexCLI,
+				path:   cliPath,
+				format: formatCodexCLI,
+			}, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return loadedResource{}, fmt.Errorf("load Codex CLI credentials %q: %w", cliPath, err)
 		}
 	}
 
-	return Credentials{}, "", ErrNotAuthenticated
+	return loadedResource{}, ErrNotAuthenticated
 }
 
 func (m *TokenManager) resolveCodexCLIPath() string {
@@ -467,28 +743,37 @@ func (m *TokenManager) resolveCodexCLIPath() string {
 	return filepath.Join(home, ".codex", "auth.json")
 }
 
-func readAuthFile(path string) (Credentials, error) {
-	data, err := os.ReadFile(path)
+func readAuthFile(path string) (Credentials, credentialFormat, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return Credentials{}, err
+		return Credentials{}, formatThimbleFlat, err
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxAuthFileBytes+1))
+	if err != nil {
+		return Credentials{}, formatThimbleFlat, err
+	}
+	if len(data) > maxAuthFileBytes {
+		return Credentials{}, formatThimbleFlat, fmt.Errorf("codex auth file %q exceeds %d bytes", path, maxAuthFileBytes)
 	}
 	return parseAuthJSON(data)
 }
 
 // parseAuthJSON parses either thimble's flat Credentials JSON or Codex CLI's
 // nested {"tokens": {"access_token", "refresh_token", "id_token", "account_id"}}
-// auth.json format.
-func parseAuthJSON(data []byte) (Credentials, error) {
+// auth.json format, returning the detected format alongside the credentials.
+func parseAuthJSON(data []byte) (Credentials, credentialFormat, error) {
 	var flat Credentials
 	if err := json.Unmarshal(data, &flat); err != nil {
-		return Credentials{}, err
+		return Credentials{}, formatThimbleFlat, err
 	}
 	if strings.TrimSpace(flat.AccessToken) != "" || strings.TrimSpace(flat.RefreshToken) != "" {
 		creds := enrichCredentials(flat)
 		if creds.AccountID == "" {
-			return Credentials{}, errors.New("codex auth file missing account_id")
+			return Credentials{}, formatThimbleFlat, errors.New("codex auth file missing account_id")
 		}
-		return creds, nil
+		return creds, formatThimbleFlat, nil
 	}
 
 	var codexCLI struct {
@@ -500,10 +785,10 @@ func parseAuthJSON(data []byte) (Credentials, error) {
 		} `json:"tokens"`
 	}
 	if err := json.Unmarshal(data, &codexCLI); err != nil {
-		return Credentials{}, err
+		return Credentials{}, formatCodexCLI, err
 	}
 	if codexCLI.Tokens == nil || (strings.TrimSpace(codexCLI.Tokens.AccessToken) == "" && strings.TrimSpace(codexCLI.Tokens.RefreshToken) == "") {
-		return Credentials{}, errors.New("codex auth file has no OAuth tokens")
+		return Credentials{}, formatCodexCLI, errors.New("codex auth file has no OAuth tokens")
 	}
 	creds := enrichCredentials(Credentials{
 		AccessToken:  codexCLI.Tokens.AccessToken,
@@ -512,9 +797,9 @@ func parseAuthJSON(data []byte) (Credentials, error) {
 		AccountID:    codexCLI.Tokens.AccountID,
 	})
 	if creds.AccountID == "" {
-		return Credentials{}, errors.New("codex auth file missing account_id")
+		return Credentials{}, formatCodexCLI, errors.New("codex auth file missing account_id")
 	}
-	return creds, nil
+	return creds, formatCodexCLI, nil
 }
 
 func enrichCredentials(c Credentials) Credentials {
@@ -543,7 +828,7 @@ func writeCredentialsFile(path string, creds Credentials) error {
 		return fmt.Errorf("marshal codex credentials: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := atomicfile.MkdirAllSync(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create codex auth dir: %w", err)
 	}
 	if err := atomicfile.Write(path, raw, 0o600); err != nil {

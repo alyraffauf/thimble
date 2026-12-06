@@ -2,6 +2,7 @@ package atpauth
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"github.com/alyraffauf/thimble/internal/atomicfile"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 )
+
+const maxCachedSessionBytes = 256 * 1024
 
 func (m *SessionManager) sessionFilePathForDID(did string) string {
 	if m.stateDir == "" || did == "" {
@@ -24,8 +27,14 @@ func (m *SessionManager) loadCachedSessionLocked(pdsHost string) (atclient.Passw
 	if path == "" {
 		return atclient.PasswordSessionData{}, false
 	}
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
+		return atclient.PasswordSessionData{}, false
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxCachedSessionBytes+1))
+	if err != nil || len(raw) > maxCachedSessionBytes {
 		return atclient.PasswordSessionData{}, false
 	}
 	var data atclient.PasswordSessionData
@@ -41,12 +50,12 @@ func (m *SessionManager) loadCachedSessionLocked(pdsHost string) (atclient.Passw
 	return data, true
 }
 
-func (m *SessionManager) saveCachedSession(data atclient.PasswordSessionData) error {
+func (m *SessionManager) saveCachedSessionLocked(data atclient.PasswordSessionData) error {
 	path := m.sessionFilePathForDID(data.AccountDID.String())
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := atomicfile.MkdirAllSync(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	encoded, err := json.Marshal(data)

@@ -6,13 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atclient"
-	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
@@ -81,21 +79,21 @@ type SessionManager struct {
 	directory        identity.Directory
 	now              func() time.Time
 
-	app           *oauth.ClientApp
 	store         *KeyringStore
 	insecureStore *insecureFileStore
 
-	// mu serializes login, OAuth flow setup, and env-password rotation.
-	// gen increments whenever client is replaced so concurrent callers with
-	// stale tokens trigger at most one forced re-login.
-	mu                sync.Mutex
-	gen               uint64
-	did               syntax.DID
-	pdsHost           string
-	handle            string
-	client            *atclient.APIClient
-	selector          string
-	pendingIdentifier string
+	// mu serializes env-password rotation, generation tracking, and in-memory
+	// selector state. gen increments whenever client is replaced so concurrent
+	// callers with stale tokens trigger at most one forced re-login and stale
+	// refresh callbacks cannot overwrite a newer generation on disk.
+	mu             sync.Mutex
+	gen            uint64
+	did            syntax.DID
+	pdsHost        string
+	handle         string
+	client         *atclient.APIClient
+	selector       string
+	selectorSource sessionSource
 }
 
 // NewSessionManager creates a SessionManager from opts.
@@ -123,26 +121,12 @@ func NewSessionManager(opts Options) (*SessionManager, error) {
 		insecureStore, _ = newInsecureFileStore(stateDir)
 	}
 
-	oauthCfg := oauth.NewLocalhostConfig("", DefaultScopes)
-	oauthCfg.UserAgent = "thimble"
-	var initialStore oauth.ClientAuthStore
-	if store != nil {
-		initialStore = store
-	} else if insecureStore != nil {
-		initialStore = insecureStore
-	}
-	oauthApp := oauth.NewClientApp(&oauthCfg, initialStore)
-	oauthApp.Client = httpClient
-	oauthApp.Resolver.Client = httpClient
-	oauthApp.Dir = dir
-
 	mgr := &SessionManager{
 		passwordProvider: opts.PasswordProvider,
 		stateDir:         stateDir,
 		httpClient:       httpClient,
 		directory:        dir,
 		now:              nowFn,
-		app:              oauthApp,
 		store:            store,
 		insecureStore:    insecureStore,
 	}
@@ -167,13 +151,6 @@ func NewSessionManager(opts Options) (*SessionManager, error) {
 		return nil, errors.New("account handle or DID must be set when an app password is supplied")
 	}
 	return mgr, nil
-}
-
-func (m *SessionManager) authLockPath() string {
-	if m == nil || m.stateDir == "" {
-		return ""
-	}
-	return filepath.Join(m.stateDir, authSubdir, authLockFileName)
 }
 
 func (m *SessionManager) hasConfigPassword() bool {
@@ -213,7 +190,7 @@ func (m *SessionManager) DID() string {
 // GetServiceAuth mints a short-lived service-auth JWT scoped to one audience
 // (e.g. a repository DID) and lexicon method.
 func (m *SessionManager) GetServiceAuth(ctx context.Context, audience, lexiconMethod string) (string, error) {
-	if !m.Configured() {
+	if m == nil {
 		return "", ErrNotConfigured
 	}
 	var token string
@@ -236,6 +213,9 @@ func (m *SessionManager) GetServiceAuth(ctx context.Context, audience, lexiconMe
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrNotConfigured) || errors.Is(err, ErrNotAuthenticated) {
+			return "", fmt.Errorf("get service auth for %q (%s): %w", audience, lexiconMethod, err)
+		}
 		return "", fmt.Errorf("get service auth for %q (%s): %w", audience, lexiconMethod, err)
 	}
 	return token, nil
@@ -243,7 +223,7 @@ func (m *SessionManager) GetServiceAuth(ctx context.Context, audience, lexiconMe
 
 // PutRecord writes a record to the bot's own PDS (used for Tangled attestations).
 func (m *SessionManager) PutRecord(ctx context.Context, input PutRecordInput) error {
-	if !m.Configured() {
+	if m == nil {
 		return ErrNotConfigured
 	}
 	return m.doAuthenticated(ctx, func(client *atclient.APIClient) error {
@@ -256,8 +236,10 @@ func (m *SessionManager) PutRecord(ctx context.Context, input PutRecordInput) er
 }
 
 // Status probes the bot's PDS session and classifies it as active, expired, or unknown.
+// Storage corruption and keyring errors are surfaced explicitly rather than
+// masked as logged-out state.
 func (m *SessionManager) Status(ctx context.Context) (Status, error) {
-	if !m.Configured() {
+	if m == nil {
 		return Status{}, nil
 	}
 	if m.hasConfigPassword() {
@@ -311,8 +293,6 @@ func (m *SessionManager) configPasswordStatus(ctx context.Context) (Status, erro
 	}
 
 	if err != nil {
-		// Surface password-source errors directly; classify auth rejections and
-		// transient transport failures like tg's SessionStatus.
 		if errors.Is(err, errPasswordSource) || errors.Is(err, ErrNotConfigured) {
 			return Status{
 				Configured: true,
@@ -355,13 +335,29 @@ func (m *SessionManager) doAuthenticated(ctx context.Context, fn func(*atclient.
 	if m.hasConfigPassword() {
 		return m.withSessionRetry(ctx, fn)
 	}
-	unlock, err := acquireAuthLock(ctx, m.authLockPath())
+	account, source, err := m.activeAccount()
+	if err != nil {
+		if errors.Is(err, ErrNotAuthenticated) && m.account == "" {
+			return ErrNotConfigured
+		}
+		return err
+	}
+	unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	client, _, err := m.APIClient(ctx)
+	// Re-resolve active account under lock in case it changed while waiting.
+	account, source, err = m.activeAccount()
+	if err != nil {
+		if errors.Is(err, ErrNotAuthenticated) && m.account == "" {
+			return ErrNotConfigured
+		}
+		return err
+	}
+
+	client, _, err := m.apiClientForAccountLocked(ctx, account, source, true)
 	if err != nil {
 		return err
 	}
@@ -369,7 +365,7 @@ func (m *SessionManager) doAuthenticated(ctx context.Context, fn func(*atclient.
 }
 
 func (m *SessionManager) withSessionRetry(ctx context.Context, fn func(*atclient.APIClient) error) error {
-	client, gen, fromCache, err := m.ensureClient(ctx, false, 0)
+	client, gen, accessTok, fromCache, err := m.ensureClient(ctx, false, 0, "")
 	if err != nil {
 		return err
 	}
@@ -377,44 +373,71 @@ func (m *SessionManager) withSessionRetry(ctx context.Context, fn func(*atclient
 	if err == nil || !fromCache || !isAuthError(err) {
 		return err
 	}
-	client, _, _, reloginErr := m.ensureClient(ctx, true, gen)
+	client, _, _, _, reloginErr := m.ensureClient(ctx, true, gen, accessTok)
 	if reloginErr != nil {
 		return reloginErr
 	}
 	return fn(client)
 }
 
-func (m *SessionManager) ensureClient(ctx context.Context, forceLogin bool, failedGen uint64) (*atclient.APIClient, uint64, bool, error) {
+func (m *SessionManager) ensureClient(ctx context.Context, forceLogin bool, failedGen uint64, failedAccessToken string) (*atclient.APIClient, uint64, string, bool, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if forceLogin {
 		if m.client != nil && m.gen != failedGen {
-			return m.client, m.gen, false, nil
+			client, gen := m.client, m.gen
+			m.mu.Unlock()
+			return client, gen, currentPasswordAccessToken(client), false, nil
 		}
 		m.pdsHost = ""
 		m.client = nil
 	} else if m.client != nil {
-		return m.client, m.gen, true, nil
+		client, gen := m.client, m.gen
+		m.mu.Unlock()
+		return client, gen, currentPasswordAccessToken(client), true, nil
 	}
+	defer m.mu.Unlock()
 
 	pdsHost, err := m.resolvePDSLocked(ctx)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, "", false, err
 	}
 
-	if !forceLogin {
-		if cached, ok := m.loadCachedSessionLocked(pdsHost); ok {
-			return m.installClientLocked(cached), m.gen, true, nil
+	cachePath := m.sessionFilePathForDID(m.did.String())
+	var unlockCache func()
+	if cachePath != "" {
+		u, lerr := acquireResourceLocks(ctx, cacheFileLockKey(cachePath))
+		if lerr != nil {
+			return nil, 0, "", false, lerr
+		}
+		unlockCache = u
+		defer unlockCache()
+	}
+
+	if cached, ok := m.loadCachedSessionLocked(pdsHost); ok {
+		if !forceLogin || (failedAccessToken != "" && cached.AccessToken != failedAccessToken) {
+			client := m.installClientLocked(cached)
+			return client, m.gen, cached.AccessToken, !forceLogin, nil
 		}
 	}
 
 	sessionData, err := m.createSessionLocked(ctx, pdsHost)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, "", false, err
 	}
-	_ = m.saveCachedSession(sessionData)
-	return m.installClientLocked(sessionData), m.gen, false, nil
+	_ = m.saveCachedSessionLocked(sessionData)
+	client := m.installClientLocked(sessionData)
+	return client, m.gen, sessionData.AccessToken, false, nil
+}
+
+func currentPasswordAccessToken(client *atclient.APIClient) string {
+	if client == nil {
+		return ""
+	}
+	if auth, ok := client.Auth.(*atclient.PasswordAuth); ok {
+		tok, _ := auth.GetTokens()
+		return tok
+	}
+	return ""
 }
 
 func (m *SessionManager) installClientLocked(data atclient.PasswordSessionData) *atclient.APIClient {
@@ -498,13 +521,21 @@ func (m *SessionManager) createSessionLocked(ctx context.Context, pdsHost string
 }
 
 func (m *SessionManager) resumeClient(data atclient.PasswordSessionData, gen uint64) *atclient.APIClient {
-	client := atclient.ResumePasswordSession(data, func(_ context.Context, updated atclient.PasswordSessionData) {
+	client := atclient.ResumePasswordSession(data, func(ctx context.Context, updated atclient.PasswordSessionData) {
 		m.mu.Lock()
-		current := m.gen == gen
-		m.mu.Unlock()
-		if current {
-			_ = m.saveCachedSession(updated)
+		defer m.mu.Unlock()
+		if m.gen != gen {
+			return
 		}
+		cachePath := m.sessionFilePathForDID(updated.AccountDID.String())
+		if cachePath != "" {
+			unlock, err := acquireResourceLocks(ctx, cacheFileLockKey(cachePath))
+			if err != nil {
+				return
+			}
+			defer unlock()
+		}
+		_ = m.saveCachedSessionLocked(updated)
 	})
 	client.Client = m.httpClient
 	return client

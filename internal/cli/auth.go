@@ -11,23 +11,24 @@ import (
 
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/config"
+	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/spf13/cobra"
 )
 
-func newAuthCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
+func newAuthCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
 	authCmd := &cobra.Command{
 		Use:   "auth",
 		Short: "Log in and manage accounts",
 	}
 
 	authCmd.AddCommand(
-		newAuthLoginCmd(loadCfg),
-		newAuthLogoutCmd(loadCfg),
-		newAuthStatusCmd(loadCfg),
-		newAuthTokenCmd(loadCfg),
-		newAuthListCmd(loadCfg),
-		newAuthSwitchCmd(loadCfg),
-		newAuthAttestationsCmd(loadCfg),
+		newAuthLoginCmd(loadCfg, opts),
+		newAuthLogoutCmd(loadCfg, opts),
+		newAuthStatusCmd(loadCfg, opts),
+		newAuthTokenCmd(loadCfg, opts),
+		newAuthListCmd(loadCfg, opts),
+		newAuthSwitchCmd(loadCfg, opts),
+		newAuthAttestationsCmd(loadCfg, opts),
 		newAuthCodexCmd(loadCfg),
 	)
 	return authCmd
@@ -40,7 +41,10 @@ func resolveAccountFlag(cmd *cobra.Command) string {
 	return atpauth.EnvAccount()
 }
 
-func authHTTPClient(cfg *config.Config) *http.Client {
+func authHTTPClient(cfg *config.Config, opts Options) *http.Client {
+	if opts.HTTPClient != nil {
+		return opts.HTTPClient
+	}
 	timeout := cfg.Tangled.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -50,11 +54,12 @@ func authHTTPClient(cfg *config.Config) *http.Client {
 
 // newStoredAuthManager constructs a SessionManager operating strictly on stored
 // keyring / --insecure file accounts.
-func newStoredAuthManager(cfg *config.Config, account string) (*atpauth.SessionManager, error) {
+func newStoredAuthManager(cfg *config.Config, account string, opts Options) (*atpauth.SessionManager, error) {
 	mgr, err := atpauth.NewSessionManager(atpauth.Options{
 		StateDir:   cfg.Daemon.DataDir,
 		UseKeyring: true,
-		HTTPClient: authHTTPClient(cfg),
+		HTTPClient: authHTTPClient(cfg, opts),
+		Directory:  opts.Directory,
 	})
 	if err != nil {
 		return nil, err
@@ -69,7 +74,7 @@ func newStoredAuthManager(cfg *config.Config, account string) (*atpauth.SessionM
 // auth (THIMBLE_ACCOUNT/--account + THIMBLE_APP_PASSWORD or
 // THIMBLE_APP_PASSWORD_FILE) when set, otherwise falling back to stored keyring
 // or --insecure file accounts.
-func newEffectiveAuthManager(cfg *config.Config, account string) (*atpauth.SessionManager, error) {
+func newEffectiveAuthManager(cfg *config.Config, account string, opts Options) (*atpauth.SessionManager, error) {
 	account = strings.TrimSpace(account)
 	if atpauth.HasEnvAppPassword() {
 		if account == "" {
@@ -80,10 +85,11 @@ func newEffectiveAuthManager(cfg *config.Config, account string) (*atpauth.Sessi
 			Account:          account,
 			PasswordProvider: atpauth.ResolveEnvAppPassword,
 			StateDir:         cfg.Daemon.DataDir,
-			HTTPClient:       authHTTPClient(cfg),
+			HTTPClient:       authHTTPClient(cfg, opts),
+			Directory:        opts.Directory,
 		})
 	}
-	return newStoredAuthManager(cfg, account)
+	return newStoredAuthManager(cfg, account, opts)
 }
 
 func warnIfEnvAuthOverrides(w io.Writer) {
@@ -93,7 +99,7 @@ func warnIfEnvAuthOverrides(w io.Writer) {
 	}
 }
 
-func newAuthStatusCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
+func newAuthStatusCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show the active account",
@@ -103,7 +109,7 @@ func newAuthStatusCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mgr, err := newEffectiveAuthManager(cfg, resolveAccountFlag(cmd))
+			mgr, err := newEffectiveAuthManager(cfg, resolveAccountFlag(cmd), opts)
 			if err != nil {
 				return err
 			}
@@ -111,14 +117,14 @@ func newAuthStatusCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if statusErr != nil && !errors.Is(statusErr, atpauth.ErrNotAuthenticated) {
 				return fmt.Errorf("check session: %w", statusErr)
 			}
-			return outputCommand(cmd, status, func(s atpauth.Status) {
-				renderAuthStatus(cmd.OutOrStdout(), s)
+			return outputCommand(cmd, status, func(s atpauth.Status) error {
+				return renderAuthStatus(cmd.OutOrStdout(), s)
 			})
 		},
 	}
 }
 
-func newAuthTokenCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
+func newAuthTokenCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "token",
 		Short: "Print the active account's access token",
@@ -128,7 +134,7 @@ func newAuthTokenCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mgr, err := newEffectiveAuthManager(cfg, resolveAccountFlag(cmd))
+			mgr, err := newEffectiveAuthManager(cfg, resolveAccountFlag(cmd), opts)
 			if err != nil {
 				return err
 			}
@@ -136,14 +142,15 @@ func newAuthTokenCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return outputCommand(cmd, authTokenOutput{Token: token}, func(r authTokenOutput) {
-				_, _ = fmt.Fprintln(cmd.OutOrStdout(), r.Token)
+			return outputCommand(cmd, authTokenOutput{Token: token}, func(r authTokenOutput) error {
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), r.Token)
+				return err
 			})
 		},
 	}
 }
 
-func newAuthListCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
+func newAuthListCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List logged-in accounts",
@@ -153,7 +160,7 @@ func newAuthListCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mgr, err := newStoredAuthManager(cfg, "")
+			mgr, err := newStoredAuthManager(cfg, "", opts)
 			if err != nil {
 				return err
 			}
@@ -171,14 +178,14 @@ func newAuthListCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 					Method: acct.Method,
 				})
 			}
-			return outputCommand(cmd, items, func(list []authAccountOutput) {
-				renderAuthAccountList(cmd.OutOrStdout(), list)
+			return outputCommand(cmd, items, func(list []authAccountOutput) error {
+				return renderAuthAccountList(cmd.OutOrStdout(), list)
 			})
 		},
 	}
 }
 
-func newAuthSwitchCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
+func newAuthSwitchCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "switch <handle-or-did>",
 		Short: "Select the active account",
@@ -188,11 +195,11 @@ func newAuthSwitchCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mgr, err := newStoredAuthManager(cfg, "")
+			mgr, err := newStoredAuthManager(cfg, "", opts)
 			if err != nil {
 				return err
 			}
-			acct, err := mgr.SelectAccount(args[0])
+			acct, err := mgr.SelectAccount(cmd.Context(), args[0])
 			if err != nil {
 				return fmt.Errorf("select account %q: %w", args[0], err)
 			}
@@ -204,14 +211,14 @@ func newAuthSwitchCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 				Handle: handle,
 				Method: acct.Method,
 			}
-			return outputCommand(cmd, res, func(item authAccountOutput) {
-				renderAuthSwitch(cmd.OutOrStdout(), item)
+			return outputCommand(cmd, res, func(item authAccountOutput) error {
+				return renderAuthSwitch(cmd.OutOrStdout(), item)
 			})
 		},
 	}
 }
 
-func newAuthLogoutCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
+func newAuthLogoutCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
 	var logoutAll bool
 	cmd := &cobra.Command{
 		Use:   "logout",
@@ -222,7 +229,7 @@ func newAuthLogoutCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mgr, err := newStoredAuthManager(cfg, resolveAccountFlag(cmd))
+			mgr, err := newStoredAuthManager(cfg, resolveAccountFlag(cmd), opts)
 			if err != nil {
 				return err
 			}
@@ -243,8 +250,8 @@ func newAuthLogoutCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s / %s is set in the environment and is not removed by logout\n",
 					atpauth.EnvAppPasswordVar, atpauth.EnvAppPasswordFileVar)
 			}
-			return outputCommand(cmd, authLogoutOutput{WasLoggedIn: wasLoggedIn}, func(r authLogoutOutput) {
-				renderAuthLogout(cmd.OutOrStdout(), r)
+			return outputCommand(cmd, authLogoutOutput{WasLoggedIn: wasLoggedIn}, func(r authLogoutOutput) error {
+				return renderAuthLogout(cmd.OutOrStdout(), r)
 			})
 		},
 	}
@@ -252,7 +259,7 @@ func newAuthLogoutCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
 	return cmd
 }
 
-func newAuthAttestationsCmd(loadCfg func() (*config.Config, error)) *cobra.Command {
+func newAuthAttestationsCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "attestations",
 		Short: "Inspect and retry pending claims for saved knot changes",
@@ -267,33 +274,27 @@ func newAuthAttestationsCmd(loadCfg func() (*config.Config, error)) *cobra.Comma
 			if err != nil {
 				return err
 			}
-			account := resolveAccountFlag(cmd)
-			mgr, err := newEffectiveAuthManager(cfg, account)
+			tclient, err := newTangledClient(cfg.Tangled, cfg.Daemon.DataDir, resolveAccountFlag(cmd), opts)
 			if err != nil {
 				return err
 			}
-			if _, err := mgr.CurrentDID(cmd.Context()); err != nil {
-				return err
-			}
-			tclient, err := newTangledClient(cfg.Tangled, cfg.Daemon.DataDir, account)
-			if err != nil {
-				return err
-			}
-			items, warnings, err := tclient.ListPendingAttestations()
+			items, warnings, err := tclient.ListPendingAttestations(cmd.Context())
 			if err != nil {
 				return err
 			}
 			if items == nil {
-				items = []atpauth.AttestationEntry{}
+				items = []tangledclient.AttestationEntry{}
 			}
 			res := attestationListOutput{Items: items, Warnings: warnings}
-			return outputCommand(cmd, res, func(r attestationListOutput) {
+			return outputCommand(cmd, res, func(r attestationListOutput) error {
 				for _, warn := range r.Warnings {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning:", warn)
 				}
+				ew := &errWriter{w: cmd.OutOrStdout()}
 				for _, item := range r.Items {
-					_, _ = fmt.Fprintln(cmd.OutOrStdout(), item.Subject.URI)
+					ew.writeln(item.Subject.URI)
 				}
+				return ew.err
 			})
 		},
 	}
@@ -307,15 +308,7 @@ func newAuthAttestationsCmd(loadCfg func() (*config.Config, error)) *cobra.Comma
 			if err != nil {
 				return err
 			}
-			account := resolveAccountFlag(cmd)
-			mgr, err := newEffectiveAuthManager(cfg, account)
-			if err != nil {
-				return err
-			}
-			if _, err := mgr.CurrentDID(cmd.Context()); err != nil {
-				return err
-			}
-			tclient, err := newTangledClient(cfg.Tangled, cfg.Daemon.DataDir, account)
+			tclient, err := newTangledClient(cfg.Tangled, cfg.Daemon.DataDir, resolveAccountFlag(cmd), opts)
 			if err != nil {
 				return err
 			}
@@ -324,11 +317,12 @@ func newAuthAttestationsCmd(loadCfg func() (*config.Config, error)) *cobra.Comma
 				return err
 			}
 			res := attestationRetryOutput{Retried: retried, Pending: pending, Warnings: warnings}
-			return outputCommand(cmd, res, func(r attestationRetryOutput) {
+			return outputCommand(cmd, res, func(r attestationRetryOutput) error {
 				for _, warn := range r.Warnings {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning:", warn)
 				}
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Attested %d changes; %d pending\n", r.Retried, r.Pending)
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Attested %d changes; %d pending\n", r.Retried, r.Pending)
+				return err
 			})
 		},
 	}

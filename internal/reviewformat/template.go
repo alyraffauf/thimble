@@ -3,7 +3,11 @@ package reviewformat
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
+
+	"github.com/alyraffauf/thimble/internal/markdown"
 )
 
 // FindingCategory classifies the impact of a substantive review finding.
@@ -17,8 +21,7 @@ const (
 	CategoryCorrectness FindingCategory = "Correctness"
 )
 
-// ValidFindingCategories lists the allowed finding impact categories.
-var ValidFindingCategories = []string{
+var validFindingCategories = []string{
 	string(CategoryBug),
 	string(CategorySecurity),
 	string(CategoryConcurrency),
@@ -26,18 +29,27 @@ var ValidFindingCategories = []string{
 	string(CategoryCorrectness),
 }
 
-// ValidDiffSides lists the allowed Tangled diff anchor sides (R=head, L=base).
-var ValidDiffSides = []string{"R", "L"}
+var validDiffSides = []string{"R", "L"}
+
+// ValidFindingCategories returns a fresh copy of allowed finding categories.
+func ValidFindingCategories() []string {
+	return slices.Clone(validFindingCategories)
+}
+
+// ValidDiffSides returns a fresh copy of allowed Tangled diff anchor sides (R=head, L=base).
+func ValidDiffSides() []string {
+	return slices.Clone(validDiffSides)
+}
 
 // ParseFindingCategory validates a finding category against ValidFindingCategories.
 func ParseFindingCategory(raw string) (FindingCategory, error) {
 	v := strings.TrimSpace(raw)
-	for _, allowed := range ValidFindingCategories {
+	for _, allowed := range validFindingCategories {
 		if v == allowed {
 			return FindingCategory(allowed), nil
 		}
 	}
-	return "", fmt.Errorf("invalid finding category %q: must be one of %s", raw, strings.Join(ValidFindingCategories, ", "))
+	return "", fmt.Errorf("invalid finding category %q: must be one of %s", raw, strings.Join(validFindingCategories, ", "))
 }
 
 // Finding represents a single substantive review finding.
@@ -67,110 +79,114 @@ type RenderOptions struct {
 	DiffBaseURL        string
 }
 
-// ValidateReview checks all fields and cross-field invariants of a StructuredReview.
-func ValidateReview(rev StructuredReview, opts RenderOptions) error {
+// ValidateReview checks all fields and cross-field invariants of a StructuredReview
+// and returns the normalized Verdict.
+func ValidateReview(rev StructuredReview, opts RenderOptions) (Verdict, error) {
 	if opts.RequireWalkthrough && opts.SkipWalkthrough {
-		return errors.New("invalid render options: RequireWalkthrough and SkipWalkthrough cannot both be true")
+		return "", errors.New("invalid render options: RequireWalkthrough and SkipWalkthrough cannot both be true")
 	}
 
 	verdict, err := ParseVerdict(string(rev.Verdict))
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	if opts.RequireWalkthrough {
-		if strings.TrimSpace(rev.Walkthrough) == "" {
-			return errors.New("walkthrough is required for this review")
-		}
+	if opts.RequireWalkthrough && strings.TrimSpace(rev.Walkthrough) == "" {
+		return "", errors.New("walkthrough is required for this review")
+	}
+	if opts.SkipWalkthrough && strings.TrimSpace(rev.Walkthrough) != "" {
+		return "", errors.New("walkthrough must be omitted when SkipWalkthrough is set")
 	}
 	if !opts.SkipWalkthrough && strings.TrimSpace(rev.Walkthrough) != "" {
 		if err := validateSectionMarkdown("walkthrough", rev.Walkthrough); err != nil {
-			return err
+			return "", err
 		}
 	}
 
 	summary := strings.TrimSpace(rev.ReviewSummary)
 	if summary == "" {
-		return errors.New("review_summary is required and must not be empty")
+		return "", errors.New("review_summary is required and must not be empty")
 	}
 	if err := validateSectionMarkdown("review_summary", summary); err != nil {
-		return err
+		return "", err
 	}
 
 	for i, f := range rev.Findings {
 		if _, err := ParseFindingCategory(string(f.Category)); err != nil {
-			return fmt.Errorf("findings[%d]: %w", i, err)
+			return "", fmt.Errorf("findings[%d]: %w", i, err)
 		}
 		if _, err := normalizeFindingFile(f.File); err != nil {
-			return fmt.Errorf("findings[%d].file: %w", i, err)
+			return "", fmt.Errorf("findings[%d].file: %w", i, err)
 		}
 		if f.Line < 0 {
-			return fmt.Errorf("findings[%d].line must be >= 0", i)
+			return "", fmt.Errorf("findings[%d].line must be >= 0", i)
 		}
 		if f.EndLine < 0 {
-			return fmt.Errorf("findings[%d].end_line must be >= 0", i)
+			return "", fmt.Errorf("findings[%d].end_line must be >= 0", i)
 		}
 		if f.EndLine > 0 {
 			if f.Line <= 0 {
-				return fmt.Errorf("findings[%d].end_line requires line > 0", i)
+				return "", fmt.Errorf("findings[%d].end_line requires line > 0", i)
 			}
 			if f.EndLine < f.Line {
-				return fmt.Errorf("findings[%d].end_line (%d) must be >= line (%d)", i, f.EndLine, f.Line)
+				return "", fmt.Errorf("findings[%d].end_line (%d) must be >= line (%d)", i, f.EndLine, f.Line)
 			}
 		}
 		side := strings.ToUpper(strings.TrimSpace(f.Side))
 		if side != "" {
 			if side != "R" && side != "L" {
-				return fmt.Errorf("findings[%d].side %q: must be R or L", i, f.Side)
+				return "", fmt.Errorf("findings[%d].side %q: must be R or L", i, f.Side)
 			}
 			if f.Line <= 0 {
-				return fmt.Errorf("findings[%d].side requires line > 0", i)
+				return "", fmt.Errorf("findings[%d].side requires line > 0", i)
 			}
 		}
 		headline := strings.TrimSpace(f.Headline)
 		if headline == "" {
-			return fmt.Errorf("findings[%d].headline is required", i)
+			return "", fmt.Errorf("findings[%d].headline is required", i)
 		}
 		if strings.ContainsAny(headline, "\r\n") {
-			return fmt.Errorf("findings[%d].headline must be a single line", i)
+			return "", fmt.Errorf("findings[%d].headline must be a single line", i)
 		}
 		if containsRawDetailsTag(headline) {
-			return fmt.Errorf("findings[%d].headline must not contain raw <details> tags", i)
+			return "", fmt.Errorf("findings[%d].headline must not contain raw <details> tags", i)
 		}
 		details := strings.TrimSpace(f.Details)
 		if details == "" {
-			return fmt.Errorf("findings[%d].details is required", i)
+			return "", fmt.Errorf("findings[%d].details is required", i)
 		}
 		if err := validateSectionMarkdown(fmt.Sprintf("findings[%d].details", i), details); err != nil {
-			return err
+			return "", err
 		}
 	}
 
 	for i, s := range rev.MinorSuggestions {
 		trimmed := strings.TrimSpace(s)
 		if trimmed == "" {
-			return fmt.Errorf("minor_suggestions[%d] must not be empty", i)
+			return "", fmt.Errorf("minor_suggestions[%d] must not be empty", i)
 		}
 		if err := validateSectionMarkdown(fmt.Sprintf("minor_suggestions[%d]", i), trimmed); err != nil {
-			return err
+			return "", err
 		}
 	}
 
 	if len(rev.Findings) > 0 && verdict == VerdictMergeableAsIs {
-		return errors.New(`verdict cannot be "Mergeable as-is" when substantive findings are present; move non-blocking items to minor_suggestions or choose a stricter verdict`)
+		return "", errors.New(`verdict cannot be "Mergeable as-is" when substantive findings are present; move non-blocking items to minor_suggestions or choose a stricter verdict`)
 	}
 	if len(rev.Findings) == 0 && verdict != VerdictMergeableAsIs {
-		return fmt.Errorf("verdict %q requires at least one substantive finding in findings; otherwise choose %q", verdict, VerdictMergeableAsIs)
+		return "", fmt.Errorf("verdict %q requires at least one substantive finding in findings; otherwise choose %q", verdict, VerdictMergeableAsIs)
 	}
 
-	return nil
+	return verdict, nil
 }
 
 // RenderReview validates rev and renders the collapsible Markdown review body
-// (without the bot header or bottom verdict line, which Format attaches).
-func RenderReview(rev StructuredReview, opts RenderOptions) (string, error) {
-	if err := ValidateReview(rev, opts); err != nil {
-		return "", err
+// along with the validated Verdict (without the bot header or bottom verdict
+// line, which FormatStructured attaches).
+func RenderReview(rev StructuredReview, opts RenderOptions) (string, Verdict, error) {
+	verdict, err := ValidateReview(rev, opts)
+	if err != nil {
+		return "", "", err
 	}
 
 	var sections []string
@@ -219,7 +235,7 @@ func RenderReview(rev StructuredReview, opts RenderOptions) (string, error) {
 		sections = append(sections, renderDetailsBlock(minorTitle, minors.String()))
 	}
 
-	return strings.Join(sections, "\n\n"), nil
+	return strings.Join(sections, "\n\n"), verdict, nil
 }
 
 // RenderWalkthrough validates walkthrough content and wraps it in a collapsed
@@ -248,25 +264,35 @@ func formatFindingLocation(file string, line, endLine int, side, diffBaseURL str
 			display = fmt.Sprintf("%s:%d", file, line)
 		}
 	}
-	code := inlineCode(display)
+	code := markdown.InlineCodeSpan(display)
 	if diffBaseURL != "" && line > 0 {
 		anchorSide := strings.ToUpper(strings.TrimSpace(side))
 		if anchorSide == "" {
 			anchorSide = "R"
 		}
-		return fmt.Sprintf("[%s](<%s#file-%s:%s%d>)", code, diffBaseURL, file, anchorSide, line)
+		return fmt.Sprintf("[%s](<%s#file-%s:%s%d>)", code, diffBaseURL, escapeFragmentPath(file), anchorSide, line)
 	}
 	return code
 }
 
+func escapeFragmentPath(p string) string {
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
 func normalizeFindingFile(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "./")
-	if s == "" {
+	if raw == "" {
 		return "", errors.New("must not be empty")
 	}
-	if strings.ContainsAny(s, "\r\n\t<>[]()") {
-		return "", fmt.Errorf("invalid file path %q: must be a plain repo-relative path", raw)
+	s := strings.TrimPrefix(raw, "./")
+	if strings.TrimSpace(s) == "" {
+		return "", errors.New("must not be empty")
+	}
+	if strings.ContainsAny(s, "\x00\r\n\t") {
+		return "", fmt.Errorf("invalid file path %q: control characters not allowed", raw)
 	}
 	if strings.HasPrefix(s, "/") || strings.Contains(s, "://") {
 		return "", fmt.Errorf("invalid file path %q: must be a repo-relative path, not an absolute path or URL", raw)
@@ -279,98 +305,35 @@ func normalizeFindingFile(raw string) (string, error) {
 	return s, nil
 }
 
+// validateSectionMarkdown checks in a single pass that s has no unclosed
+// Markdown fences, no raw <details> tags outside fences, and no standalone
+// Verdict: lines outside fences.
 func validateSectionMarkdown(field, s string) error {
-	if containsRawDetailsTag(s) {
-		return fmt.Errorf("%s must not contain raw <details> or </details> tags; thimble wraps sections automatically", field)
-	}
-	if containsStandaloneVerdictLine(s) {
-		return fmt.Errorf("%s must not contain a Verdict line; pass verdict via the structured verdict parameter", field)
-	}
-	return nil
-}
-
-// containsRawDetailsTag reports whether s contains <details or </details
-// outside Markdown fenced code blocks.
-func containsRawDetailsTag(s string) bool {
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
+	var ft markdown.FenceTracker
 	for _, line := range strings.Split(s, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if ch, n := fencePrefix(trimmed); n >= 3 {
-			if !inFence {
-				inFence = true
-				fenceChar = ch
-				fenceLen = n
-				continue
-			}
-			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
-				continue
-			}
-		}
-		if inFence {
+		if ft.Step(line) {
 			continue
 		}
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, "<details") || strings.Contains(lower, "</details") {
-			return true
+			return fmt.Errorf("%s must not contain raw <details> or </details> tags; thimble wraps sections automatically", field)
 		}
-	}
-	return false
-}
-
-// containsStandaloneVerdictLine reports whether s contains a non-fenced line
-// beginning with "Verdict:" (with optional Markdown emphasis).
-func containsStandaloneVerdictLine(s string) bool {
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
-	for _, line := range strings.Split(s, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if ch, n := fencePrefix(trimmed); n >= 3 {
-			if !inFence {
-				inFence = true
-				fenceChar = ch
-				fenceLen = n
-				continue
-			}
-			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
-				continue
-			}
-		}
-		if inFence {
-			continue
-		}
-		plain := strings.TrimLeft(trimmed, "*_# ")
+		noEmphasis := strings.NewReplacer("*", "", "_", "").Replace(trimmed)
+		plain := strings.TrimLeft(noEmphasis, "# ")
 		if strings.HasPrefix(strings.ToLower(plain), "verdict:") {
-			return true
+			return fmt.Errorf("%s must not contain a Verdict line; pass verdict via the structured verdict parameter", field)
 		}
 	}
-	return false
+	if ft.InFence() {
+		return fmt.Errorf("%s contains an unclosed Markdown code fence; close all fenced blocks before submitting", field)
+	}
+	return nil
 }
 
-func fencePrefix(trimmed string) (byte, int) {
-	if len(trimmed) < 3 {
-		return 0, 0
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
-		n++
-	}
-	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
-		return 0, 0
-	}
-	return ch, n
+func containsRawDetailsTag(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "<details") || strings.Contains(lower, "</details")
 }
 
 func indentListContinuation(s string) string {

@@ -1,6 +1,7 @@
 package spindle
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/fxamacker/cbor/v2"
@@ -48,10 +49,10 @@ func expectCBORMap(data []byte) error {
 
 // DecodeLogEvent decodes one binary WebSocket frame from
 // org.tangled.ci.subscribePipelineLogs (one header CBOR map followed by one
-// body CBOR map). Unknown non-error header types return (nil, nil).
+// body CBOR map). Unknown well-formed op=1 header types return (nil, nil).
 func DecodeLogEvent(data []byte) (*PipelineLogEvent, error) {
 	if len(data) == 0 {
-		return nil, nil
+		return nil, errors.New("decode pipeline log frame: empty frame")
 	}
 	if len(data) > maxPipelineLogMessageBytes {
 		return nil, fmt.Errorf("pipeline log frame has %d bytes; maximum is %d", len(data), maxPipelineLogMessageBytes)
@@ -65,14 +66,18 @@ func DecodeLogEvent(data []byte) (*PipelineLogEvent, error) {
 		return nil, fmt.Errorf("decode pipeline log header: %w", err)
 	}
 	if len(rest) == 0 {
-		return nil, nil
+		return nil, errors.New("decode pipeline log frame: missing body")
 	}
 	if err := expectCBORMap(rest); err != nil {
 		return nil, fmt.Errorf("decode pipeline log body: %w", err)
 	}
+	if header.Op == nil {
+		return nil, errors.New("decode pipeline log header: missing op")
+	}
 
-	// XRPC event streams signal protocol errors with header op == -1.
-	if header.Op != nil && *header.Op == -1 {
+	switch *header.Op {
+	case -1:
+		// XRPC event streams signal protocol errors with header op == -1.
 		var body streamErrorBody
 		if err := logCBORMode.Unmarshal(rest, &body); err != nil {
 			return nil, fmt.Errorf("decode pipeline log error body: %w", err)
@@ -85,6 +90,9 @@ func DecodeLogEvent(data []byte) (*PipelineLogEvent, error) {
 			return nil, fmt.Errorf("spindle stream error (%s): %s", errName, body.Message)
 		}
 		return nil, fmt.Errorf("spindle stream error (%s)", errName)
+	case 1:
+	default:
+		return nil, fmt.Errorf("decode pipeline log header: unsupported op %d", *header.Op)
 	}
 
 	switch header.T {

@@ -6,7 +6,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/alyraffauf/thimble/internal/reviewformat"
-	"github.com/alyraffauf/thimble/internal/scope"
 	"pgregory.net/rapid"
 )
 
@@ -19,13 +18,10 @@ func TestFormatInvariants(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		body := rapid.String().Draw(t, "body")
 		meta := reviewformat.Meta{
-			Trigger:      rapid.SampledFrom([]scope.TriggerKind{scope.TriggerNone, scope.TriggerNewPR, scope.TriggerNewPatch, scope.TriggerMention}).Draw(t, "trigger"),
-			TriggerActor: metaStr.Draw(t, "actor"),
 			ModelID:      metaStr.Draw(t, "modelID"),
 			ModelName:    metaStr.Draw(t, "modelName"),
 			ThoughtLevel: rapid.SampledFrom([]string{"", "default", "DEFAULT", "low", "high", "high\ninject"}).Draw(t, "effort"),
 			AgentName:    metaStr.Draw(t, "agent"),
-			AgentVersion: metaStr.Draw(t, "version"),
 			HeadOID:      metaStr.Draw(t, "headOID"),
 		}
 

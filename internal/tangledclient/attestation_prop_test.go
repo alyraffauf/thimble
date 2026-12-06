@@ -1,4 +1,4 @@
-package atpauth_test
+package tangledclient_test
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"pgregory.net/rapid"
 )
 
@@ -43,7 +44,7 @@ func (p *faultPutter) PutRecord(_ context.Context, input atpauth.PutRecordInput)
 type attestationStateMachine struct {
 	ctx     context.Context
 	baseDir string
-	queue   *atpauth.AttestationQueue
+	queue   *tangledclient.AttestationQueue
 	putter  *faultPutter
 	clock   int64
 	seq     int
@@ -65,7 +66,7 @@ func (m *attestationStateMachine) init(baseDir string) {
 	m.submitted = make(map[string]expectedAttestation)
 	m.corruptByDir = make(map[string]int)
 	m.putter = &faultPutter{}
-	m.queue = atpauth.NewAttestationQueue(baseDir, func() time.Time {
+	m.queue = tangledclient.NewAttestationQueue(baseDir, func() time.Time {
 		m.clock++
 		return time.Unix(m.clock, 0).UTC()
 	})
@@ -180,13 +181,12 @@ func (m *attestationStateMachine) InjectCorruptFile(t *rapid.T) {
 }
 
 func (m *attestationStateMachine) Check(t *rapid.T) {
-	// Verify every newly recorded PutRecord call against the model.
 	for ; m.verifiedCalls < len(m.putter.calls); m.verifiedCalls++ {
 		call := m.putter.calls[m.verifiedCalls]
-		if call.Collection != atpauth.AttestationCollection {
+		if call.Collection != tangledclient.AttestationCollection {
 			t.Fatalf("unexpected collection %q", call.Collection)
 		}
-		subj, ok := call.Record["subject"].(atpauth.AttestationSubject)
+		subj, ok := call.Record["subject"].(tangledclient.AttestationSubject)
 		if !ok {
 			t.Fatalf("unexpected subject type %T", call.Record["subject"])
 		}
@@ -233,7 +233,6 @@ func (m *attestationStateMachine) Check(t *rapid.T) {
 		}
 	}
 
-	// Conservation invariant: every queued attestation is either pending on disk or submitted exactly once.
 	totalPending := 0
 	for _, mActor := range m.pendingModel {
 		totalPending += len(mActor)
@@ -252,4 +251,31 @@ func TestAttestationQueueStateMachine(t *testing.T) {
 		sm.init(t.TempDir())
 		rt.Repeat(rapid.StateMachineActions(&sm))
 	})
+}
+
+func TestAttestationQueueValidationAndBatchCap(t *testing.T) {
+	q := tangledclient.NewAttestationQueue(t.TempDir(), func() time.Time { return time.Unix(1700000000, 0).UTC() })
+	putter := &faultPutter{failNext: true}
+	const validURI = "at://did:plc:repo11111111111111111111/org.tangled.feed.comment/r1"
+
+	if err := q.QueueAndSubmit(context.Background(), putter, "not-a-did", validURI, validTestCID, ""); err == nil {
+		t.Fatal("expected invalid actor DID to be rejected")
+	}
+	if _, _, err := q.Pending("not-a-did"); err == nil {
+		t.Fatal("expected Pending to reject invalid actor DID")
+	}
+
+	const actor = "did:plc:bot111111111111111111111"
+	for i := 0; i < 3; i++ {
+		uri := fmt.Sprintf("at://did:plc:repo11111111111111111111/org.tangled.feed.comment/r%d", i)
+		_ = q.QueueAndSubmit(context.Background(), putter, actor, uri, validTestCID, "chg")
+	}
+	putter.failNext = false
+	retried, remaining, warnings, err := q.RetryPendingBatch(context.Background(), putter, actor, 2)
+	if err != nil {
+		t.Fatalf("RetryPendingBatch error: %v", err)
+	}
+	if retried != 2 || remaining != 1 || len(warnings) != 0 {
+		t.Fatalf("RetryPendingBatch = (retried=%d remaining=%d warnings=%v), want (2, 1, [])", retried, remaining, warnings)
+	}
 }

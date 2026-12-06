@@ -40,7 +40,10 @@ func startLogServer(t *testing.T, handler func(ctx context.Context, conn *websoc
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	cli, err := spindle.New(srv.URL, srv.Client())
+	cli, err := spindle.New(srv.URL, spindle.Options{
+		HTTPClient:               srv.Client(),
+		AllowPrivateDestinations: true,
+	})
 	if err != nil {
 		t.Fatalf("spindle.New: %v", err)
 	}

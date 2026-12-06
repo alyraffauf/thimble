@@ -3,6 +3,7 @@ package tangledclient_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,26 +35,31 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 
 	var (
 		knotCapabilities atomic.Value
-		receiptURI       atomic.Value
-		receiptCID       atomic.Value
+		overrideReceipt  atomic.Value // optional custom receipt URI/CID override for negative tests
+		failCreateAfter  atomic.Bool  // simulates knot committing then dropping response
 		declaredRepoDID  atomic.Value
 		awaitStatus      atomic.Value
 		attestedCount    atomic.Int32
 		awaitedCount     atomic.Int32
 		sawBearer        atomic.Value
 
-		payloadMu     sync.Mutex
-		lastCreateReq map[string]any
-		lastPutReq    map[string]any
+		payloadMu        sync.Mutex
+		lastCreateReq    map[string]any
+		lastPutReq       map[string]any
+		lastAttestRecord map[string]any
+		committedByRkey  = map[string]map[string]any{}
 	)
+	type receiptOverride struct {
+		uri string
+		cid string
+	}
 	knotCapabilities.Store([]string{"knot-social-writes"})
-	receiptURI.Store("at://" + repoDID + "/" + lex.CollectionComment + "/3lf4comm12345")
-	receiptCID.Store(commentCID)
+	overrideReceipt.Store(receiptOverride{})
 	declaredRepoDID.Store(repoDID)
 	awaitStatus.Store("indexed")
 	sawBearer.Store("")
 
-	// 1. Origin knot server enforcing Tangled Knot's getRecord and putRecord rules.
+	// 1. Origin knot server enforcing Tangled Knot's getRecord, createRecord, and putRecord rules.
 	knotMux := http.NewServeMux()
 	knotMux.HandleFunc("/xrpc/org.tangled.knot.describeKnot", func(w http.ResponseWriter, _ *http.Request) {
 		caps, _ := knotCapabilities.Load().([]string)
@@ -61,6 +67,13 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	})
 	knotMux.HandleFunc("/xrpc/com.atproto.repo.getRecord", func(w http.ResponseWriter, r *http.Request) {
 		rkey := r.URL.Query().Get("rkey")
+		payloadMu.Lock()
+		stored, ok := committedByRkey[rkey]
+		payloadMu.Unlock()
+		if ok {
+			_ = json.NewEncoder(w).Encode(stored)
+			return
+		}
 		switch rkey {
 		case "3lf4comm12345":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -106,16 +119,38 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		sawBearer.Store(r.Header.Get("Authorization"))
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		rkey, _ := body["rkey"].(string)
+
 		payloadMu.Lock()
 		lastCreateReq = body
+		if rkey != "" {
+			committedByRkey[rkey] = map[string]any{
+				"uri":   "at://" + repoDID + "/" + lex.CollectionComment + "/" + rkey,
+				"cid":   commentCID,
+				"value": body["record"],
+			}
+		}
 		payloadMu.Unlock()
 
-		uri, _ := receiptURI.Load().(string)
-		cid, _ := receiptCID.Load().(string)
+		if failCreateAfter.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"UpstreamTimeout","message":"committed before proxy drop"}`))
+			return
+		}
+
+		ov, _ := overrideReceipt.Load().(receiptOverride)
+		uri := ov.uri
+		if uri == "" {
+			uri = "at://" + repoDID + "/" + lex.CollectionComment + "/" + rkey
+		}
+		cid := ov.cid
+		if cid == "" {
+			cid = commentCID
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"uri":    uri,
-			"cid":    cid,
-			"change": "rev-1",
+			"uri":           uri,
+			"cid":           cid,
+			"x-tngl-change": "rev-1",
 		})
 	})
 	knotMux.HandleFunc("/xrpc/com.atproto.repo.putRecord", func(w http.ResponseWriter, r *http.Request) {
@@ -125,8 +160,6 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		lastPutReq = body
 		payloadMu.Unlock()
 
-		// Tangled's Knot requires swapRecord matching the existing comment CID
-		// and preserves the original subject strongRef CID.
 		swap, _ := body["swapRecord"].(string)
 		if swap != commentCID {
 			http.Error(w, `{"error":"InvalidSwap","message":"missing or stale swapRecord"}`, http.StatusBadRequest)
@@ -141,13 +174,21 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 
 		rkey, _ := body["rkey"].(string)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"uri":    "at://" + repoDID + "/" + lex.CollectionComment + "/" + rkey,
-			"cid":    updatedCommentCID,
-			"change": "rev-2",
+			"uri":           "at://" + repoDID + "/" + lex.CollectionComment + "/" + rkey,
+			"cid":           updatedCommentCID,
+			"x-tngl-change": "rev-2",
 		})
 	})
 	knotSrv := httptest.NewServer(knotMux)
 	defer knotSrv.Close()
+
+	// Decoy AppView knot host that must NEVER receive authenticated writes.
+	decoyHit := atomic.Bool{}
+	decoyKnotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		decoyHit.Store(true)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer decoyKnotSrv.Close()
 
 	// 2. Owner PDS + Bot PDS (shared test server).
 	pdsMux := http.NewServeMux()
@@ -167,20 +208,27 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	pdsMux.HandleFunc("/xrpc/com.atproto.server.getServiceAuth", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "jwt-" + r.URL.Query().Get("aud")})
 	})
-	pdsMux.HandleFunc("/xrpc/com.atproto.repo.putRecord", func(w http.ResponseWriter, _ *http.Request) {
+	pdsMux.HandleFunc("/xrpc/com.atproto.repo.putRecord", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Record map[string]any `json:"record"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		payloadMu.Lock()
+		lastAttestRecord = body.Record
+		payloadMu.Unlock()
 		attestedCount.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"uri": "at://" + botDID + "/org.tangled.graph.attestation/1", "cid": commentCID})
 	})
 	pdsSrv := httptest.NewServer(pdsMux)
 	defer pdsSrv.Close()
 
-	// 3. Bobbin AppView server.
+	// 3. Bobbin AppView server advertising a spoofed knot host (must be ignored for writes!).
 	bobbinMux := http.NewServeMux()
 	bobbinMux.HandleFunc("/xrpc/org.tangled.temp.repo.getRepoByName", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"uri":  "at://" + repoDID + "/" + lex.CollectionRepoManifest + "/self",
 			"cid":  ticketCID,
-			"knot": knotSrv.URL,
+			"knot": decoyKnotSrv.URL,
 			"value": map[string]any{
 				"$type": lex.CollectionRepoManifest,
 				"declaration": map[string]any{
@@ -216,9 +264,13 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		Handle:   syntax.Handle("bot.example.com"),
 		Services: map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: pdsSrv.URL}},
 	}
+	repoID := &identity.Identity{
+		DID:      syntax.DID(repoDID),
+		Services: map[string]identity.ServiceEndpoint{"tangled_knot": {Type: "TangledKnot", URL: knotSrv.URL}},
+	}
 	dir := &fakeDirectory{
 		byHandle: map[string]*identity.Identity{"alice.example.com": ownerID, "bot.example.com": botID},
-		byDID:    map[string]*identity.Identity{ownerDID: ownerID, botDID: botID},
+		byDID:    map[string]*identity.Identity{ownerDID: ownerID, botDID: botID, repoDID: repoID},
 	}
 
 	authMgr, err := atpauth.NewSessionManager(atpauth.Options{
@@ -233,12 +285,13 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	}
 
 	cli, err := tangledclient.New(tangledclient.Options{
-		AppViewURL:   bobbinSrv.URL,
-		HTTPClient:   bobbinSrv.Client(),
-		Directory:    dir,
-		Auth:         authMgr,
-		Attestations: atpauth.NewAttestationQueue(t.TempDir(), func() time.Time { return time.Unix(1700000000, 0).UTC() }),
-		Now:          func() time.Time { return time.Unix(1700000000, 0).UTC() },
+		AppViewURL:            bobbinSrv.URL,
+		HTTPClient:            bobbinSrv.Client(),
+		Directory:             dir,
+		Auth:                  authMgr,
+		Attestations:          tangledclient.NewAttestationQueue(t.TempDir(), func() time.Time { return time.Unix(1700000000, 0).UTC() }),
+		Now:                   func() time.Time { return time.Unix(1700000000, 0).UTC() },
+		AllowInsecureLoopback: true,
 	})
 	if err != nil {
 		t.Fatalf("tangledclient.New: %v", err)
@@ -246,14 +299,18 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Happy path with pinned repo DID and ticket strongRef.
+	// Happy path with pinned repo DID, ticket strongRef, and explicit CreateRkey.
 	res, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "Looks good!", tangledclient.CommentOptions{
 		ExpectedRepoDID: repoDID,
 		TicketURI:       ticketURI,
 		TicketCID:       ticketCID,
+		CreateRkey:      "3lf4comm12345",
 	})
 	if err != nil {
 		t.Fatalf("CommentOnPullRequest() error = %v", err)
+	}
+	if decoyHit.Load() {
+		t.Fatal("authenticated write contacted AppView-advertised decoy knot instead of DID document tangled_knot service")
 	}
 	if res.Rkey != "3lf4comm12345" || len(res.Warnings) != 0 {
 		t.Fatalf("unexpected result: %+v", res)
@@ -265,18 +322,39 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		t.Fatalf("attested=%d awaited=%d, want 1 and 1", attestedCount.Load(), awaitedCount.Load())
 	}
 
-	// Verify exact outbound knot createRecord payload targets the ticket strongRef.
+	// Verify outgoing attestation carried the exact x-tngl-change value ("rev-1").
 	payloadMu.Lock()
+	gotChange, _ := lastAttestRecord["change"].(string)
 	gotRepo, _ := lastCreateReq["repo"].(string)
 	gotColl, _ := lastCreateReq["collection"].(string)
+	gotRkey, _ := lastCreateReq["rkey"].(string)
 	recMap, _ := lastCreateReq["record"].(map[string]any)
 	subjMap, _ := recMap["subject"].(map[string]any)
 	payloadMu.Unlock()
-	if gotRepo != repoDID || gotColl != lex.CollectionComment {
-		t.Fatalf("createRecord repo=%q collection=%q", gotRepo, gotColl)
+	if gotChange != "rev-1" {
+		t.Fatalf("outgoing attestation change = %q, want %q", gotChange, "rev-1")
+	}
+	if gotRepo != repoDID || gotColl != lex.CollectionComment || gotRkey != "3lf4comm12345" {
+		t.Fatalf("createRecord repo=%q collection=%q rkey=%q", gotRepo, gotColl, gotRkey)
 	}
 	if subjMap["uri"] != ticketURI || subjMap["cid"] != ticketCID {
 		t.Fatalf("createRecord subject=%v, want (%s, %s)", subjMap, ticketURI, ticketCID)
+	}
+
+	// Ambiguous createRecord error (502 after knot committed): reconciled via GetRecord with matching rkey!
+	failCreateAfter.Store(true)
+	resReconciled, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "Reconciled comment", tangledclient.CommentOptions{
+		ExpectedRepoDID: repoDID,
+		TicketURI:       ticketURI,
+		TicketCID:       ticketCID,
+		CreateRkey:      "3lf4recon1234",
+	})
+	failCreateAfter.Store(false)
+	if err != nil {
+		t.Fatalf("expected ambiguous createRecord to reconcile cleanly, got error: %v", err)
+	}
+	if resReconciled.Rkey != "3lf4recon1234" || resReconciled.CID != commentCID {
+		t.Fatalf("unexpected reconciled result: %+v", resReconciled)
 	}
 
 	// Security guard 1: ExpectedRepoDID mismatch rejects before touching knot.
@@ -311,24 +389,25 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 		{"wrong repo", "at://did:plc:other1111111111111111111/" + lex.CollectionComment + "/3lf4bad123456", commentCID},
 		{"wrong collection", "at://" + repoDID + "/" + lex.CollectionTicket + "/3lf4bad123456", commentCID},
 		{"missing rkey", "at://" + repoDID + "/" + lex.CollectionComment, commentCID},
+		{"wrong rkey", "at://" + repoDID + "/" + lex.CollectionComment + "/3lf4other1234", commentCID},
 		{"malformed uri", "not-an-at-uri", commentCID},
 		{"invalid cid", "at://" + repoDID + "/" + lex.CollectionComment + "/3lf4bad123456", "not-a-cid"},
 	}
 	for _, tc := range badReceipts {
-		receiptURI.Store(tc.uri)
-		receiptCID.Store(tc.cid)
-		if _, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "blocked", tangledclient.CommentOptions{}); err == nil {
+		overrideReceipt.Store(receiptOverride{uri: tc.uri, cid: tc.cid})
+		if _, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "blocked", tangledclient.CommentOptions{
+			CreateRkey: "3lf4bad123456",
+		}); err == nil {
 			t.Fatalf("receipt case %q: expected error, got nil", tc.name)
 		}
 	}
+	overrideReceipt.Store(receiptOverride{})
 	if attestedCount.Load() != baseAttested || awaitedCount.Load() != baseAwaited {
 		t.Fatalf("rejected receipts triggered side effects: attested delta=%d awaited delta=%d",
 			attestedCount.Load()-baseAttested, awaitedCount.Load()-baseAwaited)
 	}
 
-	// Restore valid receipt and verify AwaitRecord "deleted" status surfaces a warning.
-	receiptURI.Store("at://" + repoDID + "/" + lex.CollectionComment + "/3lf4comm12345")
-	receiptCID.Store(commentCID)
+	// AwaitRecord "deleted" status surfaces a warning.
 	awaitStatus.Store("deleted")
 	resDeleted, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "ok", tangledclient.CommentOptions{})
 	if err != nil {
@@ -411,6 +490,7 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	putSwap, _ := lastPutReq["swapRecord"].(string)
 	putRec, _ := lastPutReq["record"].(map[string]any)
 	putSubj, _ := putRec["subject"].(map[string]any)
+	putAttestChange, _ := lastAttestRecord["change"].(string)
 	payloadMu.Unlock()
 	if putRkey != updateRkey || putRepo != repoDID || putColl != lex.CollectionComment || putSwap != commentCID {
 		t.Fatalf("putRecord got repo=%q collection=%q rkey=%q swapRecord=%q", putRepo, putColl, putRkey, putSwap)
@@ -418,11 +498,25 @@ func TestCommentOnPullRequestEndToEndAndSecurityGuards(t *testing.T) {
 	if putSubj["uri"] != ticketURI || putSubj["cid"] != ticketCID {
 		t.Fatalf("putRecord subject = %v, want preserved (%s, %s)", putSubj, ticketURI, ticketCID)
 	}
+	if putAttestChange != "rev-2" {
+		t.Fatalf("putRecord attestation change = %q, want %q", putAttestChange, "rev-2")
+	}
 
 	// Invalid UpdateRkey is rejected.
 	if _, err := cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "bad update", tangledclient.CommentOptions{
 		UpdateRkey: "not/valid/rkey",
 	}); err == nil {
 		t.Fatalf("expected invalid UpdateRkey to fail")
+	}
+
+	// Ambiguous write where GetRecord also fails wraps ErrWriteOutcomeAmbiguous.
+	knotSrv.Close()
+	_, err = cli.CommentOnPullRequest(ctx, "alice.example.com/widget", ticketRkey, "unreachable", tangledclient.CommentOptions{
+		ExpectedRepoDID: repoDID,
+		TicketURI:       ticketURI,
+		TicketCID:       ticketCID,
+	})
+	if err == nil || errors.Is(err, tangledclient.ErrSummaryUpdateUnavailable) {
+		t.Fatalf("expected error on closed knot, got %v", err)
 	}
 }

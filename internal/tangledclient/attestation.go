@@ -1,11 +1,14 @@
-package atpauth
+package tangledclient
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/alyraffauf/thimble/internal/atomicfile"
+	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
@@ -20,9 +24,11 @@ import (
 // attestations on the author's PDS.
 const AttestationCollection = "org.tangled.graph.attestation"
 
+const maxAttestationFileBytes = 64 << 10
+
 // RecordPutter writes records to an actor's PDS.
 type RecordPutter interface {
-	PutRecord(ctx context.Context, input PutRecordInput) error
+	PutRecord(ctx context.Context, input atpauth.PutRecordInput) error
 }
 
 // AttestationSubject identifies the knot record being attested.
@@ -62,6 +68,9 @@ func NewAttestationQueue(baseDir string, now func() time.Time) *AttestationQueue
 // QueueAndSubmit persists a pending attestation (when baseDir is configured),
 // submits it to the actor's PDS, and removes the pending file on success.
 func (q *AttestationQueue) QueueAndSubmit(ctx context.Context, putter RecordPutter, actorDID, uri, cid, change string) error {
+	if _, err := syntax.ParseDID(strings.TrimSpace(actorDID)); err != nil {
+		return fmt.Errorf("invalid attestation actor DID %q: %w", actorDID, err)
+	}
 	if _, err := syntax.ParseATURI(uri); err != nil {
 		return fmt.Errorf("invalid attestation subject uri %q: %w", uri, err)
 	}
@@ -69,21 +78,20 @@ func (q *AttestationQueue) QueueAndSubmit(ctx context.Context, putter RecordPutt
 		return fmt.Errorf("invalid attestation subject cid %q: %w", cid, err)
 	}
 
-	// A random 10-bit TID clock ID keeps concurrent writers from colliding.
-	var clock [2]byte
-	if _, err := rand.Read(clock[:]); err != nil {
-		return fmt.Errorf("generate attestation clock: %w", err)
+	ts := q.now().UTC()
+	rkey, err := newTIDAt(ts)
+	if err != nil {
+		return fmt.Errorf("generate attestation TID: %w", err)
 	}
 	entry := AttestationEntry{
-		Rkey:      string(syntax.NewTIDNow(uint(clock[0])<<2 | uint(clock[1]&3))),
+		Rkey:      rkey,
 		Subject:   AttestationSubject{URI: uri, CID: cid},
 		Change:    change,
-		CreatedAt: q.now().UTC().Format(time.RFC3339),
+		CreatedAt: ts.Format(time.RFC3339),
 	}
 
 	var pendingPath string
 	if q.baseDir != "" {
-		var err error
 		if pendingPath, err = q.persistPending(actorDID, entry); err != nil {
 			return err
 		}
@@ -96,6 +104,9 @@ func (q *AttestationQueue) QueueAndSubmit(ctx context.Context, putter RecordPutt
 func (q *AttestationQueue) Pending(actorDID string) ([]AttestationEntry, []string, error) {
 	if q.baseDir == "" {
 		return nil, nil, nil
+	}
+	if _, err := syntax.ParseDID(strings.TrimSpace(actorDID)); err != nil {
+		return nil, nil, fmt.Errorf("invalid attestation actor DID %q: %w", actorDID, err)
 	}
 	dir := q.actorDir(actorDID)
 	files, err := os.ReadDir(dir)
@@ -126,15 +137,26 @@ func (q *AttestationQueue) Pending(actorDID string) ([]AttestationEntry, []strin
 
 // RetryPending attempts to submit every valid queued attestation for actorDID.
 func (q *AttestationQueue) RetryPending(ctx context.Context, putter RecordPutter, actorDID string) (retried int, remaining int, warnings []string, err error) {
+	return q.RetryPendingBatch(ctx, putter, actorDID, 0)
+}
+
+// RetryPendingBatch submits up to maxItems queued attestations for actorDID
+// (unlimited when maxItems <= 0), stopping early if ctx is canceled.
+func (q *AttestationQueue) RetryPendingBatch(ctx context.Context, putter RecordPutter, actorDID string, maxItems int) (retried int, remaining int, warnings []string, err error) {
 	items, warnings, err := q.Pending(actorDID)
 	if err != nil {
 		return 0, 0, warnings, err
 	}
 	remaining = len(items) + len(warnings)
+	attempted := 0
 	for _, entry := range items {
+		if maxItems > 0 && attempted >= maxItems {
+			break
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return retried, remaining, warnings, ctxErr
 		}
+		attempted++
 		if submitErr := submitAttestation(ctx, putter, actorDID, entry, q.pendingPath(actorDID, entry.Rkey)); submitErr != nil {
 			warnings = append(warnings, fmt.Sprintf("%s: %v", entry.Subject.URI, submitErr))
 			continue
@@ -146,7 +168,7 @@ func (q *AttestationQueue) RetryPending(ctx context.Context, putter RecordPutter
 }
 
 func (q *AttestationQueue) actorDir(actorDID string) string {
-	return filepath.Join(q.baseDir, hashedName(actorDID))
+	return filepath.Join(q.baseDir, hashDID(actorDID))
 }
 
 func (q *AttestationQueue) pendingPath(actorDID, rkey string) string {
@@ -157,45 +179,41 @@ func pendingFileName(rkey string) string {
 	return rkey + ".json"
 }
 
-// persistPending durably writes entry before submission using os.Link so a
-// rare TID collision fails with EEXIST instead of silently overwriting an
-// existing pending attestation (matching tg).
+func hashDID(did string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(did)))
+	return hex.EncodeToString(sum[:16])
+}
+
+func newTIDAt(ts time.Time) (string, error) {
+	var clock [2]byte
+	if _, err := rand.Read(clock[:]); err != nil {
+		return "", err
+	}
+	clockID := uint(clock[0])<<2 | uint(clock[1]&3)
+	return string(syntax.NewTID(ts.UnixMicro(), clockID)), nil
+}
+
+// NewRecordKey generates a fresh ATProto TID record key suitable for
+// caller-assigned idempotent createRecord calls.
+func NewRecordKey(now func() time.Time) (string, error) {
+	if now == nil {
+		now = time.Now
+	}
+	return newTIDAt(now().UTC())
+}
+
 func (q *AttestationQueue) persistPending(actorDID string, entry AttestationEntry) (string, error) {
 	dir := q.actorDir(actorDID)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := atomicfile.MkdirAllSync(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create attestation directory: %w", err)
 	}
 	encoded, err := json.Marshal(entry)
 	if err != nil {
 		return "", fmt.Errorf("marshal attestation entry: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".pending-*")
-	if err != nil {
-		return "", fmt.Errorf("create temporary attestation file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("secure temporary attestation file: %w", err)
-	}
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("write temporary attestation file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("sync temporary attestation file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("close temporary attestation file: %w", err)
-	}
 	path := q.pendingPath(actorDID, entry.Rkey)
-	if err := os.Link(tmpPath, path); err != nil {
+	if err := atomicfile.CreateExclusive(path, encoded, 0o600); err != nil {
 		return "", fmt.Errorf("persist pending attestation: %w", err)
-	}
-	if err := atomicfile.SyncDir(dir); err != nil {
-		return "", fmt.Errorf("sync attestation directory: %w", err)
 	}
 	return path, nil
 }
@@ -209,7 +227,7 @@ func submitAttestation(ctx context.Context, putter RecordPutter, actorDID string
 	if entry.Change != "" {
 		record["change"] = entry.Change
 	}
-	err := putter.PutRecord(ctx, PutRecordInput{
+	err := putter.PutRecord(ctx, atpauth.PutRecordInput{
 		Repo:       actorDID,
 		Collection: AttestationCollection,
 		Rkey:       entry.Rkey,
@@ -228,9 +246,18 @@ func submitAttestation(ctx context.Context, putter RecordPutter, actorDID string
 
 func readPendingAttestation(path string) (AttestationEntry, error) {
 	var entry AttestationEntry
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return entry, err
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxAttestationFileBytes+1))
+	if err != nil {
+		return entry, err
+	}
+	if len(raw) > maxAttestationFileBytes {
+		return entry, fmt.Errorf("attestation file exceeds %d bytes", maxAttestationFileBytes)
 	}
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return entry, err

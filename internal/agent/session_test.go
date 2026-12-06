@@ -41,3 +41,23 @@ func TestSessionContextAllowsTargetProperty(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionContextAllowsRepoFailsClosedWhenUnscoped(t *testing.T) {
+	var unscoped agent.SessionContext
+	if err := unscoped.AllowsRepo("alice.example.com/widget"); err == nil {
+		t.Fatal("AllowsRepo() succeeded with empty scope, want fail-closed error")
+	}
+	scoped := agent.SessionContext{
+		AllowedRepoDID: "did:plc:repo1",
+		AllowedRepos:   []string{"alice.example.com/widget"},
+	}
+	if err := scoped.AllowsRepo("ALICE.EXAMPLE.COM/WIDGET"); err != nil {
+		t.Fatalf("AllowsRepo(allowed handle) error = %v", err)
+	}
+	if err := scoped.AllowsRepo("did:plc:repo1"); err != nil {
+		t.Fatalf("AllowsRepo(allowed DID) error = %v", err)
+	}
+	if err := scoped.AllowsRepo("other.example.com/repo"); err == nil {
+		t.Fatal("AllowsRepo(other repo) succeeded, want error")
+	}
+}

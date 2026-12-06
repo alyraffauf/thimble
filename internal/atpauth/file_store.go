@@ -5,15 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 
 	"github.com/alyraffauf/thimble/internal/atomicfile"
+	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/zalando/go-keyring"
 )
 
 var errCredentialsCorrupt = errors.New("corrupt credentials")
@@ -23,15 +24,15 @@ const (
 	credentialsDirectoryMode = 0o700
 	credentialsFileMode      = 0o600
 	credentialsFileName      = "credentials.json"
+	maxCredentialsFileBytes  = 512 * 1024
 )
 
 // insecureFileStore persists a single OAuth or app-password session to a
 // plaintext file inside <StateDir>/auth/credentials.json for headless systems
 // without a Secret Service provider (opt-in via `thimble auth login --insecure`).
 type insecureFileStore struct {
-	path    string
-	mu      sync.Mutex
-	pending *oauth.AuthRequestData
+	path string
+	mu   sync.Mutex
 }
 
 var _ oauth.ClientAuthStore = (*insecureFileStore)(nil)
@@ -59,12 +60,21 @@ func (s *insecureFileStore) load() (*credentialRecord, error) {
 }
 
 func (s *insecureFileStore) loadLocked() (*credentialRecord, error) {
-	data, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, keyring.ErrNotFound
+			return nil, secretstore.ErrNotFound
 		}
 		return nil, fmt.Errorf("read credentials file %q: %w", s.path, err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxCredentialsFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read credentials file %q: %w", s.path, err)
+	}
+	if len(data) > maxCredentialsFileBytes {
+		return nil, fmt.Errorf("credentials file %q exceeds %d bytes: %w", s.path, maxCredentialsFileBytes, errCredentialsCorrupt)
 	}
 	var record credentialRecord
 	if err := json.Unmarshal(data, &record); err != nil {
@@ -78,7 +88,7 @@ func (s *insecureFileStore) loadLocked() (*credentialRecord, error) {
 
 func (s *insecureFileStore) saveLocked(record credentialRecord) error {
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, credentialsDirectoryMode); err != nil {
+	if err := atomicfile.MkdirAllSync(dir, credentialsDirectoryMode); err != nil {
 		return fmt.Errorf("create credentials directory: %w", err)
 	}
 	if err := os.Chmod(dir, credentialsDirectoryMode); err != nil {
@@ -111,15 +121,15 @@ func (r *credentialRecord) account() Account {
 	}
 }
 
-func (s *insecureFileStore) FindAccount() (Account, bool, error) {
+func (s *insecureFileStore) FindAccount() (Account, bool, bool, error) {
 	record, err := s.load()
-	if errors.Is(err, keyring.ErrNotFound) {
-		return Account{}, false, nil
+	if errors.Is(err, secretstore.ErrNotFound) {
+		return Account{}, false, false, nil
 	}
 	if err != nil {
-		return Account{}, false, err
+		return Account{}, false, false, err
 	}
-	return record.account(), true, nil
+	return record.account(), true, record.Active, nil
 }
 
 func (s *insecureFileStore) GetPasswordSession() (*atclient.PasswordSessionData, string, error) {
@@ -128,21 +138,47 @@ func (s *insecureFileStore) GetPasswordSession() (*atclient.PasswordSessionData,
 		return nil, "", err
 	}
 	if record.OAuth != nil || record.Session == nil {
-		return nil, "", keyring.ErrNotFound
+		return nil, "", secretstore.ErrNotFound
 	}
 	session := *record.Session
 	return &session, record.Handle, nil
 }
 
-func (s *insecureFileStore) SavePasswordSession(handle string, session atclient.PasswordSessionData) error {
+func (s *insecureFileStore) SavePasswordLogin(handle string, session atclient.PasswordSessionData, active bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked(credentialRecord{Handle: handle, Session: &session, Active: active})
+}
+
+// RefreshPasswordSession updates the stored password session only if the file
+// still holds the same account's password session with the expected refresh token.
+func (s *insecureFileStore) RefreshPasswordSession(expectedRefreshToken string, updated atclient.PasswordSessionData) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, err := s.loadLocked()
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) && !errors.Is(err, errCredentialsCorrupt) {
+	if err != nil {
 		return err
 	}
-	active := record != nil && record.Active && record.account().DID == session.AccountDID.String()
-	return s.saveLocked(credentialRecord{Handle: handle, Session: &session, Active: active})
+	if record.OAuth != nil || record.Session == nil || record.Session.AccountDID != updated.AccountDID {
+		return nil
+	}
+	if expectedRefreshToken != "" && record.Session.RefreshToken != expectedRefreshToken {
+		return nil
+	}
+	record.Session = &updated
+	return s.saveLocked(*record)
+}
+
+func (s *insecureFileStore) SaveOAuthLogin(session oauth.ClientSessionData, handle, callbackURL, clientID string, active bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked(credentialRecord{
+		OAuth:       &session,
+		CallbackURL: callbackURL,
+		ClientID:    clientID,
+		Active:      active,
+		Handle:      handle,
+	})
 }
 
 func (s *insecureFileStore) DeletePasswordSession() error {
@@ -173,39 +209,29 @@ func (s *insecureFileStore) setActive(active bool) error {
 	return s.saveLocked(*record)
 }
 
-func (s *insecureFileStore) activeDID() string {
-	record, err := s.load()
-	if err != nil {
-		return ""
-	}
-	if record.Active {
-		return record.account().DID
-	}
-	return ""
-}
-
 func (s *insecureFileStore) GetSession(_ context.Context, did syntax.DID, _ string) (*oauth.ClientSessionData, error) {
 	record, err := s.load()
 	if err != nil {
 		return nil, err
 	}
 	if record.OAuth == nil || record.OAuth.AccountDID != did {
-		return nil, keyring.ErrNotFound
+		return nil, secretstore.ErrNotFound
 	}
 	return record.OAuth, nil
 }
 
+// SaveSession updates an existing OAuth session during token refresh; it refuses
+// to overwrite a different account or auth method if storage was replaced concurrently.
 func (s *insecureFileStore) SaveSession(_ context.Context, session oauth.ClientSessionData) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, err := s.loadLocked()
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) && !errors.Is(err, errCredentialsCorrupt) {
+	if err != nil {
 		return err
 	}
-	if record == nil || record.account().DID != session.AccountDID.String() || record.OAuth == nil {
-		record = &credentialRecord{}
+	if record.OAuth == nil || record.OAuth.AccountDID != session.AccountDID {
+		return nil
 	}
-	record.Session = nil
 	record.OAuth = &session
 	return s.saveLocked(*record)
 }
@@ -214,7 +240,7 @@ func (s *insecureFileStore) DeleteSession(_ context.Context, did syntax.DID, _ s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, err := s.loadLocked()
-	if errors.Is(err, keyring.ErrNotFound) {
+	if errors.Is(err, secretstore.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
@@ -226,48 +252,14 @@ func (s *insecureFileStore) DeleteSession(_ context.Context, did syntax.DID, _ s
 	return s.deleteLocked()
 }
 
-func (s *insecureFileStore) GetAuthRequestInfo(_ context.Context, state string) (*oauth.AuthRequestData, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pending == nil || s.pending.State != state {
-		return nil, keyring.ErrNotFound
-	}
-	info := *s.pending
-	return &info, nil
+func (s *insecureFileStore) GetAuthRequestInfo(_ context.Context, _ string) (*oauth.AuthRequestData, error) {
+	return nil, secretstore.ErrNotFound
 }
 
-func (s *insecureFileStore) SaveAuthRequestInfo(_ context.Context, info oauth.AuthRequestData) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pending = &info
+func (s *insecureFileStore) SaveAuthRequestInfo(_ context.Context, _ oauth.AuthRequestData) error {
+	return errors.New("insecureFileStore does not persist in-flight OAuth auth requests")
+}
+
+func (s *insecureFileStore) DeleteAuthRequestInfo(_ context.Context, _ string) error {
 	return nil
-}
-
-func (s *insecureFileStore) DeleteAuthRequestInfo(_ context.Context, state string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pending != nil && s.pending.State == state {
-		s.pending = nil
-	}
-	return nil
-}
-
-func (s *insecureFileStore) finishOAuthLogin(handle, callbackURL, clientID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	record, err := s.loadLocked()
-	if err != nil {
-		return err
-	}
-	record.Handle = handle
-	record.CallbackURL = callbackURL
-	record.ClientID = clientID
-	record.Active = true
-	return s.saveLocked(*record)
-}
-
-func (s *insecureFileStore) cancelLogin() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pending = nil
 }

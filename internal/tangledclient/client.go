@@ -6,24 +6,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/atpref"
+	"github.com/alyraffauf/thimble/internal/knot"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
+	"github.com/alyraffauf/thimble/internal/spindle"
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/xrpc"
 )
+
+const defaultMaxJSONResponseBytes int64 = 16 << 20
+
+// ErrResponseTooLarge indicates an XRPC JSON response exceeded the configured byte ceiling.
+var ErrResponseTooLarge = errors.New("tangled response exceeded size limit")
 
 // RepoMeta describes a Tangled repository resolved via Bobbin or a knot manifest.
 type RepoMeta struct {
 	URI            string
-	CID            string
 	RepoDID        string
 	OwnerDID       string
 	OwnerHandle    string
@@ -40,10 +47,9 @@ type RepoMeta struct {
 	CreatedAt      string
 }
 
-// PatchInfo pairs a validated org.tangled.review.patch record with its AT-URI and CID.
+// PatchInfo pairs a validated org.tangled.review.patch record with its AT-URI.
 type PatchInfo struct {
 	URI   string
-	CID   string
 	Patch *tangled.ReviewPatch
 }
 
@@ -59,34 +65,38 @@ type CommentInfo struct {
 // Client talks to Tangled's Bobbin AppView, repository knots, CI spindles,
 // and ATProto identity directories / PDS hosts using bluesky-social/indigo.
 type Client struct {
-	httpClient   *http.Client
-	xrpcClient   *xrpc.Client
-	apiClient    *atclient.APIClient
-	directory    identity.Directory
-	validator    *lex.Validator
-	auth         *atpauth.SessionManager
-	attestations *atpauth.AttestationQueue
-	now          func() time.Time
+	rawHTTPClient         *http.Client
+	boundedHTTPClient     *http.Client
+	apiClient             *atclient.APIClient
+	directory             identity.Directory
+	validator             *lex.Validator
+	auth                  *atpauth.SessionManager
+	attestations          *AttestationQueue
+	now                   func() time.Time
+	allowInsecureLoopback bool
 }
 
 // Options configures a Client.
 type Options struct {
-	AppViewURL   string
-	HTTPClient   *http.Client
-	Directory    identity.Directory
-	Validator    *lex.Validator
-	Auth         *atpauth.SessionManager
-	Attestations *atpauth.AttestationQueue
-	Now          func() time.Time
+	AppViewURL            string
+	HTTPClient            *http.Client
+	Directory             identity.Directory
+	Validator             *lex.Validator
+	Auth                  *atpauth.SessionManager
+	Attestations          *AttestationQueue
+	Now                   func() time.Time
+	MaxResponseBytes      int64
+	AllowInsecureLoopback bool
 }
 
 // New creates a Tangled XRPC, knot, spindle, and ATProto identity client.
 func New(opts Options) (*Client, error) {
 	appViewURL := cmp.Or(strings.TrimRight(strings.TrimSpace(opts.AppViewURL), "/"), "https://api.tangled.org")
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+	rawHTTP := opts.HTTPClient
+	if rawHTTP == nil {
+		rawHTTP = &http.Client{Timeout: 30 * time.Second}
 	}
+	boundedHTTP := wrapBoundedHTTPClient(rawHTTP, opts.MaxResponseBytes)
 	dir := opts.Directory
 	if dir == nil {
 		dir = identity.DefaultDirectory()
@@ -105,15 +115,30 @@ func New(opts Options) (*Client, error) {
 	}
 
 	return &Client{
-		httpClient:   httpClient,
-		xrpcClient:   &xrpc.Client{Host: appViewURL, Client: httpClient},
-		apiClient:    &atclient.APIClient{Host: appViewURL, Client: httpClient},
-		directory:    dir,
-		validator:    val,
-		auth:         opts.Auth,
-		attestations: opts.Attestations,
-		now:          nowFn,
+		rawHTTPClient:         rawHTTP,
+		boundedHTTPClient:     boundedHTTP,
+		apiClient:             &atclient.APIClient{Host: appViewURL, Client: boundedHTTP},
+		directory:             dir,
+		validator:             val,
+		auth:                  opts.Auth,
+		attestations:          opts.Attestations,
+		now:                   nowFn,
+		allowInsecureLoopback: opts.AllowInsecureLoopback,
 	}, nil
+}
+
+func (c *Client) knotOptions() knot.Options {
+	return knot.Options{
+		HTTPClient:            c.rawHTTPClient,
+		AllowInsecureLoopback: c.allowInsecureLoopback,
+	}
+}
+
+func (c *Client) spindleOptions() spindle.Options {
+	return spindle.Options{
+		HTTPClient:               c.rawHTTPClient,
+		AllowPrivateDestinations: c.allowInsecureLoopback,
+	}
 }
 
 // ResolveAccount resolves an ATProto handle or DID to its canonical DID and handle.
@@ -137,43 +162,39 @@ func (c *Client) ResolveAccount(ctx context.Context, raw string) (did string, ha
 	return ident.DID.String(), handle, nil
 }
 
-// ResolveRepoRef resolves a repository specified as a repo DID ("did:...") or
+// resolveRepoRef resolves a repository specified as a repo DID ("did:...") or
 // "owner/repo" (with owner as DID or handle).
-func (c *Client) ResolveRepoRef(ctx context.Context, raw string) (RepoMeta, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return RepoMeta{}, errors.New("repository identifier must not be empty")
+func (c *Client) resolveRepoRef(ctx context.Context, raw string) (RepoMeta, error) {
+	ref, err := atpref.ParseRepoRef(raw)
+	if err != nil {
+		return RepoMeta{}, err
 	}
-	if ownerRef, repoName, ok := strings.Cut(trimmed, "/"); ok {
-		ownerRef = strings.TrimSpace(ownerRef)
-		repoName = strings.TrimSpace(repoName)
-		if ownerRef == "" || repoName == "" {
-			return RepoMeta{}, fmt.Errorf("repository %q must be a repo DID or owner/repo", raw)
-		}
-		ownerDID, ownerHandle, err := c.ResolveAccount(ctx, ownerRef)
-		if err != nil {
-			return RepoMeta{}, fmt.Errorf("resolve repository owner %q: %w", ownerRef, err)
-		}
-		meta, err := c.GetRepoByName(ctx, ownerDID, repoName)
-		if err != nil {
-			return RepoMeta{}, err
-		}
-		if meta.OwnerHandle == "" {
-			meta.OwnerHandle = ownerHandle
-		}
-		return meta, nil
-	}
-	if strings.HasPrefix(trimmed, "did:") {
-		if _, err := syntax.ParseDID(trimmed); err != nil {
-			return RepoMeta{}, fmt.Errorf("invalid repository DID %q: %w", trimmed, err)
-		}
-		meta, err := c.GetRepoByDID(ctx, trimmed)
+	if ref.IsDID() {
+		meta, err := c.getRepoByDID(ctx, ref.DID)
 		if err == nil {
 			return meta, nil
 		}
-		return c.GetRepoManifest(ctx, trimmed)
+		if ctx.Err() != nil {
+			return RepoMeta{}, err
+		}
+		manifest, merr := c.GetRepoManifest(ctx, ref.DID)
+		if merr != nil {
+			return RepoMeta{}, errors.Join(err, merr)
+		}
+		return manifest, nil
 	}
-	return RepoMeta{}, fmt.Errorf("repository %q must be a repo DID or owner/repo", raw)
+	ownerDID, ownerHandle, err := c.ResolveAccount(ctx, ref.Owner)
+	if err != nil {
+		return RepoMeta{}, fmt.Errorf("resolve repository owner %q: %w", ref.Owner, err)
+	}
+	meta, err := c.GetRepoByName(ctx, ownerDID, ref.Slug)
+	if err != nil {
+		return RepoMeta{}, err
+	}
+	if meta.OwnerHandle == "" {
+		meta.OwnerHandle = ownerHandle
+	}
+	return meta, nil
 }
 
 // GetRepoByName resolves a repository's DID and manifest from an owner DID and slug.
@@ -183,25 +204,35 @@ func (c *Client) GetRepoByName(ctx context.Context, ownerDID, name string) (Repo
 	if err := c.apiClient.Get(ctx, syntax.NSID("org.tangled.temp.repo.getRepoByName"), params, &raw); err != nil {
 		return RepoMeta{}, fmt.Errorf("getRepoByName %s/%s: %w", ownerDID, name, err)
 	}
-	return decodeWireRepo(raw, ownerDID, name)
+	return decodeWireRepo(raw, "", ownerDID, name)
 }
 
-// GetRepoByDID resolves a repository's full metadata by its repository DID.
-func (c *Client) GetRepoByDID(ctx context.Context, repoDID string) (RepoMeta, error) {
+// getRepoByDID resolves a repository's full metadata by its repository DID.
+func (c *Client) getRepoByDID(ctx context.Context, repoDID string) (RepoMeta, error) {
 	var raw wireRepo
 	params := map[string]any{"repoDid": repoDID}
 	if err := c.apiClient.Get(ctx, syntax.NSID("org.tangled.repo.getRepoByRepoDid"), params, &raw); err != nil {
 		return RepoMeta{}, fmt.Errorf("getRepoByRepoDid %s: %w", repoDID, err)
 	}
-	return decodeWireRepo(raw, "", "")
+	return decodeWireRepo(raw, repoDID, "", "")
 }
 
 // GetRepoManifest fetches a repository's org.tangled.repo.manifest/self record
 // via Bobbin (falling back to the repo's DID document knot/PDS endpoint).
 func (c *Client) GetRepoManifest(ctx context.Context, repoDID string) (RepoMeta, error) {
+	if _, err := syntax.ParseDID(repoDID); err != nil {
+		return RepoMeta{}, fmt.Errorf("invalid repo DID %q: %w", repoDID, err)
+	}
 	out, err := c.getRecord(ctx, lex.CollectionRepoManifest, repoDID, "self")
 	if err != nil {
 		return RepoMeta{}, fmt.Errorf("get repo manifest %s: %w", repoDID, err)
+	}
+	parsedURI, err := atpref.ParseATURIWithCollection(out.Uri, lex.CollectionRepoManifest)
+	if err != nil {
+		return RepoMeta{}, fmt.Errorf("manifest returned invalid URI %q: %w", out.Uri, err)
+	}
+	if parsedURI.Authority != repoDID || parsedURI.RKey != "self" {
+		return RepoMeta{}, fmt.Errorf("manifest returned unexpected URI %q for repo %s", out.Uri, repoDID)
 	}
 	manifest, ok := out.Value.Val.(*tangled.RepoManifest)
 	if !ok || manifest == nil || manifest.Declaration == nil {
@@ -211,7 +242,6 @@ func (c *Client) GetRepoManifest(ctx context.Context, repoDID string) (RepoMeta,
 	slug := repoSlug(decl.Name)
 	return RepoMeta{
 		URI:            out.Uri,
-		CID:            derefString(out.Cid),
 		RepoDID:        repoDID,
 		OwnerDID:       decl.Owner,
 		Name:           decl.Name,
@@ -224,9 +254,9 @@ func (c *Client) GetRepoManifest(ctx context.Context, repoDID string) (RepoMeta,
 	}, nil
 }
 
-// VerifyRepositoryClaim checks on the repository owner's PDS that the
+// verifyRepositoryClaim checks on the repository owner's PDS that the
 // org.tangled.repo.declaration record points back to meta.RepoDID.
-func (c *Client) VerifyRepositoryClaim(ctx context.Context, meta RepoMeta) error {
+func (c *Client) verifyRepositoryClaim(ctx context.Context, meta RepoMeta) error {
 	if meta.OwnerDID == "" || meta.Slug == "" || meta.RepoDID == "" {
 		return errors.New("repository metadata incomplete for declaration verification")
 	}
@@ -243,7 +273,7 @@ func (c *Client) VerifyRepositoryClaim(ctx context.Context, meta RepoMeta) error
 		return fmt.Errorf("owner DID %s has no PDS endpoint", meta.OwnerDID)
 	}
 
-	pdsClient := &atclient.APIClient{Host: pdsHost, Client: c.httpClient}
+	pdsClient := &atclient.APIClient{Host: pdsHost, Client: c.boundedHTTPClient}
 	var rec struct {
 		Value json.RawMessage `json:"value"`
 	}
@@ -267,28 +297,57 @@ func (c *Client) VerifyRepositoryClaim(ctx context.Context, meta RepoMeta) error
 	return nil
 }
 
-func (c *Client) knotXRPCClient(ctx context.Context, repoDID string) (*xrpc.Client, error) {
-	endpoint, err := c.resolveRepoKnotEndpoint(ctx, repoDID)
+func (c *Client) knotAPIClient(ctx context.Context, repoDID string) (*atclient.APIClient, error) {
+	endpoint, err := c.resolveRepoReadEndpoint(ctx, repoDID)
 	if err != nil {
 		return nil, err
 	}
-	return &xrpc.Client{Host: endpoint, Client: c.httpClient}, nil
+	return &atclient.APIClient{Host: endpoint, Client: c.boundedHTTPClient}, nil
+}
+
+// shouldFallbackToKnot reports whether an AppView error warrants falling back
+// to the repository's origin knot (transport errors, 5xx, or 404/unsupported
+// method). Cancellation, decode errors, and 4xx request errors do not fall back.
+func shouldFallbackToKnot(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, ErrResponseTooLarge) {
+		return false
+	}
+	var apiErr *atclient.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode >= 500 || apiErr.StatusCode == http.StatusNotFound {
+			return true
+		}
+		if apiErr.Name == "XRPCNotSupported" || apiErr.Name == "MethodNotFound" {
+			return true
+		}
+		return false
+	}
+	return true
 }
 
 // queryWithKnotFallback runs query against Bobbin and retries it against
-// repoDID's knot on failure. If no knot resolves, Bobbin's error is returned.
-func queryWithKnotFallback[T any](ctx context.Context, c *Client, repoDID string, query func(*xrpc.Client) (T, error)) (T, error) {
-	out, err := query(c.xrpcClient)
-	if err == nil {
-		return out, nil
+// repoDID's origin knot on transport/5xx/404 errors, preserving both errors
+// when fallback fails.
+func queryWithKnotFallback[T any](ctx context.Context, c *Client, repoDID string, query func(*atclient.APIClient) (T, error)) (T, error) {
+	out, appErr := query(c.apiClient)
+	if appErr == nil || !shouldFallbackToKnot(ctx, appErr) || repoDID == "" {
+		return out, appErr
 	}
-	knotClient, kerr := c.knotXRPCClient(ctx, repoDID)
-	if kerr != nil {
-		return out, err
+	knotClient, resolveErr := c.knotAPIClient(ctx, repoDID)
+	if resolveErr != nil {
+		return out, fmt.Errorf("resolve knot fallback: %w (appview: %v)", resolveErr, appErr)
 	}
-	out, err = query(knotClient)
-	if err != nil {
-		return out, fmt.Errorf("from knot: %w", err)
+	out, knotErr := query(knotClient)
+	if knotErr != nil {
+		return out, fmt.Errorf("from knot: %w (appview: %v)", knotErr, appErr)
 	}
 	return out, nil
 }
@@ -296,8 +355,8 @@ func queryWithKnotFallback[T any](ctx context.Context, c *Client, repoDID string
 // getRecord fetches a record via Bobbin (falling back to the repo's knot) and
 // rejects responses without a value.
 func (c *Client) getRecord(ctx context.Context, collection, repoDID, rkey string) (*comatproto.RepoGetRecord_Output, error) {
-	out, err := queryWithKnotFallback(ctx, c, repoDID, func(xc *xrpc.Client) (*comatproto.RepoGetRecord_Output, error) {
-		return comatproto.RepoGetRecord(ctx, xc, "", collection, repoDID, rkey)
+	out, err := queryWithKnotFallback(ctx, c, repoDID, func(ac *atclient.APIClient) (*comatproto.RepoGetRecord_Output, error) {
+		return comatproto.RepoGetRecord(ctx, ac, "", collection, repoDID, rkey)
 	})
 	if err != nil {
 		return nil, err
@@ -308,7 +367,9 @@ func (c *Client) getRecord(ctx context.Context, collection, repoDID, rkey string
 	return out, nil
 }
 
-func (c *Client) resolveRepoKnotEndpoint(ctx context.Context, repoDID string) (string, error) {
+// resolveRepoReadEndpoint resolves a read endpoint from the repo DID document's
+// tangled_knot service (falling back to atproto_pds for reads).
+func (c *Client) resolveRepoReadEndpoint(ctx context.Context, repoDID string) (string, error) {
 	parsed, err := syntax.ParseDID(repoDID)
 	if err != nil {
 		return "", err
@@ -324,6 +385,25 @@ func (c *Client) resolveRepoKnotEndpoint(ctx context.Context, repoDID string) (s
 		return strings.TrimRight(pds, "/"), nil
 	}
 	return "", fmt.Errorf("no knot or pds endpoint in DID document for %s", repoDID)
+}
+
+// resolveRepoKnotWriteEndpoint resolves the authoritative write endpoint
+// exclusively from the pinned repository DID document's tangled_knot service.
+// It never trusts AppView metadata or falls back to a PDS endpoint.
+func (c *Client) resolveRepoKnotWriteEndpoint(ctx context.Context, repoDID string) (string, error) {
+	parsed, err := syntax.ParseDID(repoDID)
+	if err != nil {
+		return "", fmt.Errorf("invalid repo DID %q: %w", repoDID, err)
+	}
+	ident, err := c.directory.LookupDID(ctx, parsed)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo DID %s: %w", repoDID, err)
+	}
+	svc, ok := ident.Services["tangled_knot"]
+	if !ok || strings.TrimSpace(svc.URL) == "" {
+		return "", fmt.Errorf("repository DID %s has no tangled_knot service endpoint", repoDID)
+	}
+	return strings.TrimRight(strings.TrimSpace(svc.URL), "/"), nil
 }
 
 type wireRepo struct {
@@ -349,13 +429,32 @@ type wireRepo struct {
 	} `json:"value"`
 }
 
-func decodeWireRepo(raw wireRepo, fallbackOwner, fallbackName string) (RepoMeta, error) {
-	uri, err := syntax.ParseATURI(raw.URI)
+func decodeWireRepo(raw wireRepo, expectedRepoDID, expectedOwnerDID, expectedName string) (RepoMeta, error) {
+	uri, err := atpref.ParseATURIWithCollection(raw.URI, lex.CollectionRepoManifest)
 	if err != nil {
-		return RepoMeta{}, fmt.Errorf("parse repo uri %q: %w", raw.URI, err)
+		return RepoMeta{}, fmt.Errorf("invalid repo manifest URI %q: %w", raw.URI, err)
 	}
-	ownerDID := cmp.Or(raw.Value.Declaration.Owner, fallbackOwner)
-	name := cmp.Or(raw.Value.Declaration.Name, fallbackName)
+	if uri.RKey != "self" {
+		return RepoMeta{}, fmt.Errorf("repo manifest URI %q must have rkey \"self\"", raw.URI)
+	}
+	if _, err := syntax.ParseDID(uri.Authority); err != nil {
+		return RepoMeta{}, fmt.Errorf("repo manifest URI %q authority is not a valid DID: %w", raw.URI, err)
+	}
+	if expectedRepoDID != "" && uri.Authority != expectedRepoDID {
+		return RepoMeta{}, fmt.Errorf("repo lookup returned DID %q, expected %q", uri.Authority, expectedRepoDID)
+	}
+
+	declOwner := strings.TrimSpace(raw.Value.Declaration.Owner)
+	if expectedOwnerDID != "" && declOwner != "" && declOwner != expectedOwnerDID {
+		return RepoMeta{}, fmt.Errorf("repo lookup returned owner %q, expected %q", declOwner, expectedOwnerDID)
+	}
+	declName := strings.TrimSpace(raw.Value.Declaration.Name)
+	if expectedName != "" && declName != "" && repoSlug(declName) != repoSlug(expectedName) {
+		return RepoMeta{}, fmt.Errorf("repo lookup returned name %q, expected %q", declName, expectedName)
+	}
+
+	ownerDID := cmp.Or(declOwner, expectedOwnerDID)
+	name := cmp.Or(declName, expectedName)
 	slug := repoSlug(name)
 	defaultBranch := raw.DefaultBranch
 	if raw.Git != nil && raw.Git.DefaultBranch != "" {
@@ -363,8 +462,7 @@ func decodeWireRepo(raw wireRepo, fallbackOwner, fallbackName string) (RepoMeta,
 	}
 	return RepoMeta{
 		URI:            raw.URI,
-		CID:            raw.CID,
-		RepoDID:        uri.Authority().String(),
+		RepoDID:        uri.Authority,
 		OwnerDID:       ownerDID,
 		Name:           name,
 		Slug:           slug,
@@ -398,4 +496,60 @@ func derefString(p *string) string {
 		return ""
 	}
 	return *p
+}
+
+func wrapBoundedHTTPClient(base *http.Client, maxBytes int64) *http.Client {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSONResponseBytes
+	}
+	cloned := *base
+	rt := cloned.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	cloned.Transport = &limitBodyTransport{base: rt, maxBytes: maxBytes}
+	return &cloned
+}
+
+type limitBodyTransport struct {
+	base     http.RoundTripper
+	maxBytes int64
+}
+
+func (t *limitBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	resp.Body = &boundedReadCloser{rc: resp.Body, remaining: t.maxBytes}
+	return resp, nil
+}
+
+type boundedReadCloser struct {
+	rc        io.ReadCloser
+	remaining int64
+}
+
+func (b *boundedReadCloser) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.rc.Read(probe[:])
+		if n > 0 {
+			return 0, ErrResponseTooLarge
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.rc.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func (b *boundedReadCloser) Close() error {
+	return b.rc.Close()
 }

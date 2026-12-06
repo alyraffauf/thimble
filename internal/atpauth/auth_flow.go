@@ -3,29 +3,180 @@ package atpauth
 import (
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 
+	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/zalando/go-keyring"
 )
 
-// SetCallbackURL configures the loopback redirect URI (including the ephemeral
-// port bound per RFC 8252) for the next OAuth login.
-func (m *SessionManager) SetCallbackURL(callbackURL string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	updated := oauth.NewLocalhostConfig(callbackURL, DefaultScopes)
-	updated.UserAgent = m.app.Config.UserAgent
-	*m.app.Config = updated
+// ErrOAuthStateMismatch is returned when an OAuth callback's state parameter
+// does not match the in-flight login attempt. The attempt remains active.
+var ErrOAuthStateMismatch = errors.New("OAuth callback state mismatch")
+
+// OAuthAttempt owns the isolated per-attempt OAuth client configuration,
+// expected state, and in-memory staging store for one loopback login flow.
+type OAuthAttempt struct {
+	mgr         *SessionManager
+	app         *oauth.ClientApp
+	staging     *stagingAuthStore
+	identifier  string
+	callbackURL string
+	clientID    string
+	state       string
+	loginURL    string
+	useInsecure bool
+
+	once      sync.Once
+	finishErr error
+}
+
+// LoginURL returns the authorization URL to open in the user's browser.
+func (a *OAuthAttempt) LoginURL() string {
+	return a.loginURL
+}
+
+// State returns the OAuth state token generated for this login attempt.
+func (a *OAuthAttempt) State() string {
+	return a.state
+}
+
+// MatchesState reports whether query carries the expected OAuth state for this attempt.
+func (a *OAuthAttempt) MatchesState(query url.Values) bool {
+	if a == nil || a.state == "" {
+		return false
+	}
+	got := strings.TrimSpace(query.Get("state"))
+	if got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(a.state)) == 1
+}
+
+// Finish validates the callback state before consuming the attempt, exchanges
+// the authorization code in memory, verifies required scopes before touching
+// any persistent store, and then commits the credentials under the shared lock.
+func (a *OAuthAttempt) Finish(ctx context.Context, query url.Values) error {
+	if a == nil || a.mgr == nil {
+		return errors.New("OAuth login attempt is not initialized")
+	}
+	if !a.MatchesState(query) {
+		return ErrOAuthStateMismatch
+	}
+
+	a.once.Do(func() {
+		a.finishErr = a.finishOnce(ctx, query)
+	})
+	return a.finishErr
+}
+
+func (a *OAuthAttempt) finishOnce(ctx context.Context, query url.Values) error {
+	session, err := a.app.ProcessCallback(ctx, query)
+	if err != nil {
+		return err
+	}
+
+	handle := a.identifier
+	if handle == "" {
+		handle = session.AccountDID.String()
+	}
+	did := session.AccountDID.String()
+
+	// Validate required scopes strictly in memory BEFORE writing to persistent
+	// storage so a rejected login can never wipe a previously working session.
+	if err := checkOAuthScopes(Account{DID: did, Handle: handle}, session.Scopes); err != nil {
+		return err
+	}
+
+	unlock, err := acquireResourceLocks(ctx, a.mgr.allStoreLockKeys()...)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if a.useInsecure {
+		if err := a.mgr.insecureStore.SaveOAuthLogin(*session, handle, a.callbackURL, a.clientID, true); err != nil {
+			return err
+		}
+		a.mgr.setSelection(did, sessionSourceInsecureFile)
+		return nil
+	}
+
+	if err := a.mgr.store.SaveOAuthLogin(ctx, *session, handle, a.callbackURL, a.clientID); err != nil {
+		return err
+	}
+	if a.mgr.insecureStore != nil {
+		if err := a.mgr.insecureStore.setActive(false); err != nil {
+			return err
+		}
+	}
+	a.mgr.setSelection(did, sessionSourceKeyring)
+	return nil
+}
+
+// Cancel discards the in-memory staging state for an abandoned OAuth login.
+func (a *OAuthAttempt) Cancel() {
+	if a == nil || a.staging == nil {
+		return
+	}
+	a.staging.clear()
+}
+
+// StartOAuthLogin initiates an isolated loopback ATProto OAuth flow using
+// callbackURL (including the ephemeral port bound per RFC 8252) and returns
+// an OAuthAttempt that stages tokens in memory until validated.
+func (m *SessionManager) StartOAuthLogin(ctx context.Context, callbackURL, identifier string, useInsecureFileStore bool) (*OAuthAttempt, error) {
+	if useInsecureFileStore {
+		if m.insecureStore == nil {
+			return nil, errors.New("insecure credential storage is unavailable")
+		}
+	} else {
+		if m.store == nil {
+			return nil, fmt.Errorf("OAuth login requires an OS keyring; run \"thimble auth login %s --insecure\" to store credentials in plaintext", identifier)
+		}
+		if _, _, err := m.store.Accounts(); err != nil && !errors.Is(err, secretstore.ErrNotFound) {
+			return nil, fmt.Errorf("OAuth login requires an OS keyring: %w; enable a Secret Service provider or run \"thimble auth login %s --insecure\" to store credentials in plaintext", err, identifier)
+		}
+	}
+
+	oauthCfg := oauth.NewLocalhostConfig(callbackURL, DefaultScopes())
+	oauthCfg.UserAgent = "thimble"
+	staging := newStagingAuthStore()
+	app := oauth.NewClientApp(&oauthCfg, staging)
+	app.Client = m.httpClient
+	app.Resolver.Client = m.httpClient
+	app.Dir = m.directory
+
+	loginURL, err := app.StartAuthFlow(ctx, identifier)
+	if err != nil {
+		return nil, err
+	}
+	state := staging.latestState()
+	if state == "" {
+		return nil, errors.New("OAuth start flow did not produce a state token")
+	}
+	return &OAuthAttempt{
+		mgr:         m,
+		app:         app,
+		staging:     staging,
+		identifier:  identifier,
+		callbackURL: callbackURL,
+		clientID:    oauthCfg.ClientID,
+		state:       state,
+		loginURL:    loginURL,
+		useInsecure: useInsecureFileStore,
+	}, nil
 }
 
 // LoginWithPassword authenticates with an ATProto app password and persists the
-// session in the OS keyring (or <StateDir>/credentials.json when useInsecureFileStore is true).
+// session in the OS keyring (or <StateDir>/auth/credentials.json when
+// useInsecureFileStore is true), selecting the newly saved (source, DID).
 func (m *SessionManager) LoginWithPassword(ctx context.Context, identifier, password string, useInsecureFileStore bool) error {
 	if useInsecureFileStore && m.insecureStore == nil {
 		return errors.New("insecure credential storage is unavailable")
@@ -40,16 +191,9 @@ func (m *SessionManager) LoginWithPassword(ctx context.Context, identifier, pass
 	reqCtx, cancel := m.requestContext(ctx)
 	defer cancel()
 
-	savePasswordSession := func(data atclient.PasswordSessionData) error {
-		if useInsecureFileStore {
-			return m.insecureStore.SavePasswordSession(identifier, data)
-		}
-		return m.store.SavePasswordSession(context.Background(), data)
-	}
-	persist := func(_ context.Context, data atclient.PasswordSessionData) {
-		_ = savePasswordSession(data)
-	}
-	client, err := atclient.LoginWithPassword(reqCtx, m.directory, parsedIdentifier, password, "", persist)
+	// Perform network authentication outside the storage lock, then commit
+	// atomically under the shared cross-process lock.
+	client, err := atclient.LoginWithPassword(reqCtx, m.directory, parsedIdentifier, password, "", nil)
 	if err != nil {
 		return err
 	}
@@ -57,105 +201,32 @@ func (m *SessionManager) LoginWithPassword(ctx context.Context, identifier, pass
 	if !ok {
 		return errors.New("password login returned an unexpected auth type")
 	}
-	client.Client = m.httpClient
-	if err := savePasswordSession(passwordAuth.Session); err != nil {
+
+	unlock, err := acquireResourceLocks(ctx, m.allStoreLockKeys()...)
+	if err != nil {
 		return err
 	}
+	defer unlock()
+
 	did := passwordAuth.Session.AccountDID.String()
-	if !useInsecureFileStore {
-		if err := m.store.SetAccountHandle(did, identifier); err != nil {
-			return err
-		}
-	}
-	_, err = m.SelectAccount(did)
-	return err
-}
-
-// StartLogin initiates a loopback ATProto OAuth flow and returns the browser
-// authorization URL. SetCallbackURL must be called first.
-func (m *SessionManager) StartLogin(ctx context.Context, identifier string, useInsecureFileStore bool) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if useInsecureFileStore {
-		if m.insecureStore == nil {
-			return "", errors.New("insecure credential storage is unavailable")
-		}
-		m.app.Store = m.insecureStore
-	} else {
-		if m.store == nil {
-			return "", fmt.Errorf("OAuth login requires an OS keyring; run \"thimble auth login %s --insecure\" to store credentials in plaintext", identifier)
-		}
-		if _, _, err := m.store.Accounts(); err != nil && !errors.Is(err, keyring.ErrNotFound) {
-			return "", fmt.Errorf("OAuth login requires an OS keyring: %w; enable a Secret Service provider or run \"thimble auth login %s --insecure\" to store credentials in plaintext", err, identifier)
-		}
-		m.app.Store = m.store
-	}
-	loginURL, err := m.app.StartAuthFlow(ctx, identifier)
-	if err != nil {
-		return "", err
-	}
-	if !useInsecureFileStore {
-		if err := m.store.verifyPendingAuthRequest(); err != nil {
-			return "", fmt.Errorf("could not store OAuth login request in the OS keyring: %w; run \"thimble auth login %s --insecure\" to store credentials in plaintext", err, identifier)
-		}
-	}
-	m.pendingIdentifier = identifier
-	return loginURL, nil
-}
-
-// FinishLogin exchanges the OAuth callback query parameters for tokens, checks
-// granted scopes against DefaultScopes, and persists the loopback client identity.
-func (m *SessionManager) FinishLogin(ctx context.Context, query url.Values) error {
-	m.mu.Lock()
-	app := m.app
-	pendingHandle := m.pendingIdentifier
-	m.pendingIdentifier = ""
-	callbackURL := app.Config.CallbackURL
-	clientID := app.Config.ClientID
-	usedInsecure := app.Store == m.insecureStore
-	m.mu.Unlock()
-
-	session, err := app.ProcessCallback(ctx, query)
-	if err != nil {
-		return err
-	}
-	handle := pendingHandle
-	if handle == "" {
-		handle = session.AccountDID.String()
-	}
-	did := session.AccountDID.String()
-	if err := validateOAuthScopes(ctx, Account{DID: did, Handle: handle}, session.Scopes, app.Store); err != nil {
-		return err
-	}
-	if usedInsecure {
-		if err := m.insecureStore.finishOAuthLogin(handle, callbackURL, clientID); err != nil {
+		if err := m.insecureStore.SavePasswordLogin(identifier, passwordAuth.Session, true); err != nil {
 			return err
 		}
-		m.SetAccount(did)
+		m.setSelection(did, sessionSourceInsecureFile)
 		return nil
 	}
-	if err := m.store.SetAccountHandle(did, handle); err != nil {
-		return err
-	}
-	if err := m.store.SetAccountOAuthClient(did, callbackURL, clientID); err != nil {
-		return err
-	}
-	_, err = m.SelectAccount(did)
-	return err
-}
 
-// CancelLogin removes any abandoned OAuth auth request written by StartLogin.
-func (m *SessionManager) CancelLogin() {
-	m.mu.Lock()
-	m.pendingIdentifier = ""
-	m.mu.Unlock()
+	if err := m.store.SavePasswordLogin(ctx, passwordAuth.Session, identifier); err != nil {
+		return err
+	}
 	if m.insecureStore != nil {
-		m.insecureStore.cancelLogin()
+		if err := m.insecureStore.setActive(false); err != nil {
+			return err
+		}
 	}
-	if m.store != nil {
-		_ = m.store.DeletePendingAuthRequest()
-	}
+	m.setSelection(did, sessionSourceKeyring)
+	return nil
 }
 
 // CurrentDID returns the DID for the active authenticated account.
@@ -182,7 +253,7 @@ func (m *SessionManager) CurrentDID(ctx context.Context) (syntax.DID, error) {
 		return did, nil
 	}
 	if account.Method == AuthMethodOAuth {
-		session, err := m.resumeOAuthSession(ctx, account, source)
+		session, err := m.resumeOAuthSessionReadOnly(ctx, account, source)
 		if err != nil {
 			return "", err
 		}
@@ -190,7 +261,7 @@ func (m *SessionManager) CurrentDID(ctx context.Context) (syntax.DID, error) {
 	}
 	passwordSession, err := m.store.GetPasswordSession(ctx, did)
 	if err != nil {
-		if errors.Is(err, keyring.ErrNotFound) {
+		if errors.Is(err, secretstore.ErrNotFound) {
 			return "", ErrNotAuthenticated
 		}
 		return "", err
@@ -198,40 +269,46 @@ func (m *SessionManager) CurrentDID(ctx context.Context) (syntax.DID, error) {
 	return passwordSession.AccountDID, nil
 }
 
-// CurrentSession returns the active OAuth ClientSession, or ErrNotAuthenticated
-// when the active account uses an app password or no account is logged in.
-func (m *SessionManager) CurrentSession(ctx context.Context) (*oauth.ClientSession, error) {
-	if m.hasConfigPassword() {
-		return nil, ErrNotAuthenticated
-	}
-	account, source, err := m.activeAccount()
-	if err != nil {
-		return nil, err
-	}
-	if account.Method != AuthMethodOAuth {
-		return nil, ErrNotAuthenticated
-	}
-	return m.resumeOAuthSession(ctx, account, source)
-}
-
 // OAuthSessionHasScope reports whether the active OAuth session grants scope.
+// It is strictly read-only and never deletes or mutates stored credentials.
 // isOAuth is false for app-password and missing sessions.
 func (m *SessionManager) OAuthSessionHasScope(ctx context.Context, scope string) (hasScope, isOAuth bool, err error) {
-	session, err := m.CurrentSession(ctx)
+	if m.hasConfigPassword() {
+		return false, false, nil
+	}
+	account, source, err := m.activeAccount()
 	if errors.Is(err, ErrNotAuthenticated) {
 		return false, false, nil
 	}
 	if err != nil {
 		return false, false, err
 	}
-	return hasOAuthScopes(session.Data.Scopes, []string{scope}), true, nil
+	if account.Method != AuthMethodOAuth {
+		return false, false, nil
+	}
+	did, err := syntax.ParseDID(account.DID)
+	if err != nil {
+		return false, false, err
+	}
+	store := m.oauthStore(source)
+	if store == nil {
+		return false, false, nil
+	}
+	sessData, err := store.GetSession(ctx, did, "")
+	if errors.Is(err, secretstore.ErrNotFound) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return hasOAuthScopes(sessData.Scopes, []string{scope}), true, nil
 }
 
 // AccessToken returns the active session's current access token across OAuth,
 // stored app-password, and headless config app-password sessions.
 func (m *SessionManager) AccessToken(ctx context.Context) (string, error) {
 	if m.hasConfigPassword() {
-		client, _, _, err := m.ensureClient(ctx, false, 0)
+		client, _, _, _, err := m.ensureClient(ctx, false, 0, "")
 		if err != nil {
 			return "", err
 		}
@@ -246,25 +323,33 @@ func (m *SessionManager) AccessToken(ctx context.Context) (string, error) {
 		return token, nil
 	}
 
-	unlock, err := acquireAuthLock(ctx, m.authLockPath())
+	account, source, err := m.activeAccount()
+	if err != nil {
+		return "", err
+	}
+	unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
 
-	session, err := m.CurrentSession(ctx)
-	if err == nil {
+	account, source, err = m.activeAccount()
+	if err != nil {
+		return "", err
+	}
+	if account.Method == AuthMethodOAuth {
+		session, err := m.resumeOAuthSessionLocked(ctx, account, source, true)
+		if err != nil {
+			return "", fmt.Errorf("resume OAuth session: %w", err)
+		}
 		token, _ := session.GetHostAccessData()
 		if token == "" {
 			return "", errors.New("current session has no access token")
 		}
 		return token, nil
 	}
-	if !errors.Is(err, ErrNotAuthenticated) {
-		return "", fmt.Errorf("resume OAuth session: %w", err)
-	}
 
-	client, _, err := m.APIClient(ctx)
+	client, _, err := m.apiClientForAccountLocked(ctx, account, source, true)
 	if err != nil {
 		return "", err
 	}
@@ -298,84 +383,158 @@ func (m *SessionManager) ResolveHandle(ctx context.Context, did string) string {
 	return ident.Handle.String()
 }
 
-// APIClient returns an authenticated ATProto API client and account DID for the
-// active stored session (OAuth or app password, keyring or insecure file).
-func (m *SessionManager) APIClient(ctx context.Context) (*atclient.APIClient, syntax.DID, error) {
-	account, source, err := m.activeAccount()
-	if err != nil {
-		return nil, "", err
-	}
+func (m *SessionManager) apiClientForAccountLocked(
+	ctx context.Context,
+	account Account,
+	source sessionSource,
+	callerHoldsLock bool,
+) (*atclient.APIClient, syntax.DID, error) {
 	if source == sessionSourceInsecureFile && account.Method == AuthMethodPassword {
 		session, _, err := m.insecureStore.GetPasswordSession()
 		if err != nil {
-			if errors.Is(err, keyring.ErrNotFound) {
+			if errors.Is(err, secretstore.ErrNotFound) {
 				return nil, "", ErrNotAuthenticated
 			}
 			return nil, "", err
 		}
-		persist := func(_ context.Context, data atclient.PasswordSessionData) {
-			_ = m.insecureStore.SavePasswordSession(account.Handle, data)
-		}
+		persist := m.guardedPasswordPersist(source, session.RefreshToken, callerHoldsLock)
 		client := atclient.ResumePasswordSession(*session, persist)
 		client.Client = m.httpClient
 		return client, session.AccountDID, nil
 	}
+
 	did, err := syntax.ParseDID(account.DID)
 	if err != nil {
 		return nil, "", err
 	}
 	if account.Method == AuthMethodOAuth {
-		session, err := m.resumeOAuthSession(ctx, account, source)
+		var session *oauth.ClientSession
+		if callerHoldsLock {
+			session, err = m.resumeOAuthSessionLocked(ctx, account, source, true)
+		} else {
+			session, err = m.resumeOAuthSessionReadOnly(ctx, account, source)
+		}
 		if err != nil {
 			return nil, "", err
 		}
 		return session.APIClient(), session.Data.AccountDID, nil
 	}
+
 	passwordSession, err := m.store.GetPasswordSession(ctx, did)
 	if err != nil {
-		if errors.Is(err, keyring.ErrNotFound) {
+		if errors.Is(err, secretstore.ErrNotFound) {
 			return nil, "", ErrNotAuthenticated
 		}
 		return nil, "", err
 	}
-	persist := func(_ context.Context, data atclient.PasswordSessionData) {
-		_ = m.store.SavePasswordSession(context.Background(), data)
-	}
+	persist := m.guardedPasswordPersist(source, passwordSession.RefreshToken, callerHoldsLock)
 	client := atclient.ResumePasswordSession(*passwordSession, persist)
 	client.Client = m.httpClient
 	return client, passwordSession.AccountDID, nil
 }
 
+func (m *SessionManager) guardedPasswordPersist(source sessionSource, initialRefreshToken string, callerHoldsLock bool) func(context.Context, atclient.PasswordSessionData) {
+	var (
+		mu              sync.Mutex
+		expectedRefresh = initialRefreshToken
+	)
+	return func(ctx context.Context, updated atclient.PasswordSessionData) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if !callerHoldsLock {
+			unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
+			if err != nil {
+				return
+			}
+			defer unlock()
+		}
+
+		var err error
+		if source == sessionSourceInsecureFile {
+			err = m.insecureStore.RefreshPasswordSession(expectedRefresh, updated)
+		} else {
+			err = m.store.RefreshPasswordSession(expectedRefresh, updated)
+		}
+		if err == nil {
+			expectedRefresh = updated.RefreshToken
+		}
+	}
+}
+
 func (m *SessionManager) storedSessionStatus(ctx context.Context) (Status, error) {
-	unlock, err := acquireAuthLock(ctx, m.authLockPath())
+	account, source, err := m.activeAccount()
+	if err != nil {
+		if errors.Is(err, ErrNotAuthenticated) {
+			m.mu.Lock()
+			didStr := m.did.String()
+			m.mu.Unlock()
+			return Status{DID: didStr}, nil
+		}
+		m.mu.Lock()
+		configured := m.did != ""
+		didStr := m.did.String()
+		m.mu.Unlock()
+		return Status{Configured: configured, DID: didStr}, err
+	}
+
+	var (
+		out struct {
+			DID    string `json:"did"`
+			Handle string `json:"handle"`
+		}
+		did       syntax.DID
+		pdsHost   string
+		clientErr error
+		getErr    error
+	)
+
+	unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
 	if err != nil {
 		return Status{}, err
 	}
-	defer unlock()
 
-	account, _, err := m.activeAccount()
+	// Re-resolve active account once under lock, run the session probe, and
+	// release the lock before any optional ResolveHandle directory lookup.
+	account, source, err = m.activeAccount()
 	if err != nil {
+		unlock()
 		if errors.Is(err, ErrNotAuthenticated) {
-			return Status{DID: m.did.String()}, nil
+			m.mu.Lock()
+			didStr := m.did.String()
+			m.mu.Unlock()
+			return Status{DID: didStr}, nil
 		}
-		return Status{Configured: m.did != "", DID: m.did.String()}, err
+		return Status{}, err
 	}
-	client, did, err := m.APIClient(ctx)
-	if err != nil {
+
+	var client *atclient.APIClient
+	client, did, clientErr = m.apiClientForAccountLocked(ctx, account, source, true)
+	if clientErr == nil {
+		pdsHost = strings.TrimRight(client.Host, "/")
+		getErr = client.Get(ctx, syntax.NSID("com.atproto.server.getSession"), nil, &out)
+	}
+	unlock()
+
+	if clientErr != nil {
+		handle := account.Handle
+		if handle == "" {
+			handle = m.ResolveHandle(ctx, account.DID)
+		}
 		return Status{
 			Configured: true,
 			Method:     account.Method,
 			DID:        account.DID,
-			Handle:     cmp.Or(m.ResolveHandle(ctx, account.DID), account.Handle),
-		}, err
+			Handle:     handle,
+		}, clientErr
 	}
-	var out struct {
-		DID    string `json:"did"`
-		Handle string `json:"handle"`
+
+	handle := cmp.Or(out.Handle, account.Handle)
+	if handle == "" {
+		handle = m.ResolveHandle(ctx, did.String())
 	}
-	err = client.Get(ctx, syntax.NSID("com.atproto.server.getSession"), nil, &out)
-	handle := cmp.Or(out.Handle, m.ResolveHandle(ctx, did.String()), account.Handle)
-	if err == nil {
+
+	if getErr == nil {
 		return Status{
 			Configured:    true,
 			Authenticated: true,
@@ -383,22 +542,23 @@ func (m *SessionManager) storedSessionStatus(ctx context.Context) (Status, error
 			Method:        account.Method,
 			DID:           did.String(),
 			Handle:        handle,
-			PDSHost:       strings.TrimRight(client.Host, "/"),
+			PDSHost:       pdsHost,
 		}, nil
 	}
+
 	state := SessionStatusUnknown
-	if isAuthError(err) {
+	if isAuthError(getErr) {
 		state = SessionStatusExpired
-	} else if strings.Contains(err.Error(), "failed to refresh OAuth tokens") {
-		if strings.Contains(err.Error(), "invalid_client_metadata") {
+	} else {
+		switch classifyIndigoRefreshError(getErr) {
+		case indigoRefreshInvalidClient:
 			return Status{
 				Configured: true,
 				Method:     account.Method,
 				DID:        did.String(),
 				Handle:     handle,
-			}, fmt.Errorf("OAuth client identity does not match the stored session; run \"thimble auth login\" once to persist it: %w", err)
-		}
-		if strings.Contains(err.Error(), "token refresh failed (HTTP 401):") || strings.Contains(err.Error(), "invalid_grant") {
+			}, fmt.Errorf("OAuth client identity does not match the stored session; run \"thimble auth login\" once to persist it: %w", getErr)
+		case indigoRefreshExpired:
 			state = SessionStatusExpired
 		}
 	}
@@ -409,52 +569,109 @@ func (m *SessionManager) storedSessionStatus(ctx context.Context) (Status, error
 		Method:        account.Method,
 		DID:           did.String(),
 		Handle:        handle,
-		PDSHost:       strings.TrimRight(client.Host, "/"),
+		PDSHost:       pdsHost,
 	}, nil
 }
 
-func (m *SessionManager) oauthAppForAccount(account Account, source sessionSource) (*oauth.ClientApp, error) {
-	m.mu.Lock()
-	cfg := *m.app.Config
-	app := *m.app
-	m.mu.Unlock()
+type indigoRefreshErrKind int
 
+const (
+	indigoRefreshOther indigoRefreshErrKind = iota
+	indigoRefreshInvalidClient
+	indigoRefreshExpired
+)
+
+// classifyIndigoRefreshError isolates Indigo's untyped OAuth token-refresh
+// error strings in a single adapter.
+func classifyIndigoRefreshError(err error) indigoRefreshErrKind {
+	if err == nil {
+		return indigoRefreshOther
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "failed to refresh OAuth tokens") {
+		return indigoRefreshOther
+	}
+	if strings.Contains(msg, "invalid_client_metadata") {
+		return indigoRefreshInvalidClient
+	}
+	if strings.Contains(msg, "token refresh failed (HTTP 401):") || strings.Contains(msg, "invalid_grant") {
+		return indigoRefreshExpired
+	}
+	return indigoRefreshOther
+}
+
+func (m *SessionManager) oauthAppForAccount(account Account, store oauth.ClientAuthStore) (*oauth.ClientApp, error) {
+	var cfg oauth.ClientConfig
 	switch {
 	case account.ClientID != "":
+		cfg = oauth.NewLocalhostConfig(account.CallbackURL, DefaultScopes())
 		cfg.ClientID = account.ClientID
-		if account.CallbackURL != "" {
-			cfg.CallbackURL = account.CallbackURL
-		}
+		cfg.UserAgent = "thimble"
 	case account.CallbackURL != "":
-		rebuilt := oauth.NewLocalhostConfig(account.CallbackURL, DefaultScopes)
-		rebuilt.UserAgent = cfg.UserAgent
-		cfg = rebuilt
-	case cfg.CallbackURL == "" || cfg.ClientID == "":
+		cfg = oauth.NewLocalhostConfig(account.CallbackURL, DefaultScopes())
+		cfg.UserAgent = "thimble"
+	default:
 		return nil, errors.New("OAuth session is missing the login client identity; run \"thimble auth login\" once to persist it")
 	}
 
-	app.Config = &cfg
-	app.Store = m.oauthStore(source)
-	return &app, nil
+	app := oauth.NewClientApp(&cfg, store)
+	app.Client = m.httpClient
+	app.Resolver.Client = m.httpClient
+	app.Dir = m.directory
+	return app, nil
 }
 
-func (m *SessionManager) resumeOAuthSession(ctx context.Context, account Account, source sessionSource) (*oauth.ClientSession, error) {
+func (m *SessionManager) resumeOAuthSessionReadOnly(ctx context.Context, account Account, source sessionSource) (*oauth.ClientSession, error) {
+	return m.resumeOAuthSessionLocked(ctx, account, source, false)
+}
+
+func (m *SessionManager) resumeOAuthSessionLocked(
+	ctx context.Context,
+	account Account,
+	source sessionSource,
+	invalidateOnScopeMismatch bool,
+) (*oauth.ClientSession, error) {
 	did, err := syntax.ParseDID(account.DID)
 	if err != nil {
 		return nil, err
 	}
-	app, err := m.oauthAppForAccount(account, source)
+	rawStore := m.oauthStore(source)
+	if rawStore == nil {
+		return nil, ErrNotAuthenticated
+	}
+
+	existing, err := rawStore.GetSession(ctx, did, "")
+	if err != nil {
+		if errors.Is(err, secretstore.ErrNotFound) {
+			return nil, ErrNotAuthenticated
+		}
+		return nil, err
+	}
+
+	guarded := &guardedOAuthStore{
+		mgr:             m,
+		source:          source,
+		inner:           rawStore,
+		expectedRefresh: existing.RefreshToken,
+		callerHoldsLock: invalidateOnScopeMismatch,
+	}
+	app, err := m.oauthAppForAccount(account, guarded)
 	if err != nil {
 		return nil, err
 	}
 	session, err := app.ResumeSession(ctx, did, "")
 	if err != nil {
-		if errors.Is(err, keyring.ErrNotFound) {
+		if errors.Is(err, secretstore.ErrNotFound) {
 			return nil, ErrNotAuthenticated
 		}
 		return nil, err
 	}
-	if err := validateOAuthScopes(ctx, account, session.Data.Scopes, app.Store); err != nil {
+	if err := checkOAuthScopes(account, session.Data.Scopes); err != nil {
+		if invalidateOnScopeMismatch {
+			if derr := rawStore.DeleteSession(ctx, did, ""); derr != nil {
+				return nil, fmt.Errorf("%w; could not clear saved credentials: %w", err, derr)
+			}
+		}
 		return nil, err
 	}
 	return session, nil
@@ -472,4 +689,144 @@ func (m *SessionManager) requestContext(ctx context.Context) (context.Context, c
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, m.httpClient.Timeout)
+}
+
+// guardedOAuthStore wraps a persistent oauth.ClientAuthStore so OAuth token
+// refreshes serialize via resource locks and only update the session they loaded.
+type guardedOAuthStore struct {
+	mgr             *SessionManager
+	source          sessionSource
+	inner           oauth.ClientAuthStore
+	callerHoldsLock bool
+
+	mu              sync.Mutex
+	expectedRefresh string
+}
+
+var _ oauth.ClientAuthStore = (*guardedOAuthStore)(nil)
+
+func (g *guardedOAuthStore) GetSession(ctx context.Context, did syntax.DID, sessionID string) (*oauth.ClientSessionData, error) {
+	return g.inner.GetSession(ctx, did, sessionID)
+}
+
+func (g *guardedOAuthStore) SaveSession(ctx context.Context, sess oauth.ClientSessionData) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.callerHoldsLock {
+		unlock, err := acquireResourceLocks(ctx, g.mgr.lockKeysForSource(g.source)...)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+
+	var err error
+	if g.source == sessionSourceKeyring && g.mgr.store != nil {
+		err = g.mgr.store.RefreshSession(g.expectedRefresh, sess)
+	} else {
+		err = g.inner.SaveSession(ctx, sess)
+	}
+	if err == nil {
+		g.expectedRefresh = sess.RefreshToken
+	}
+	return err
+}
+
+func (g *guardedOAuthStore) DeleteSession(ctx context.Context, did syntax.DID, sessionID string) error {
+	return g.inner.DeleteSession(ctx, did, sessionID)
+}
+
+func (g *guardedOAuthStore) GetAuthRequestInfo(ctx context.Context, state string) (*oauth.AuthRequestData, error) {
+	return g.inner.GetAuthRequestInfo(ctx, state)
+}
+
+func (g *guardedOAuthStore) SaveAuthRequestInfo(ctx context.Context, info oauth.AuthRequestData) error {
+	return g.inner.SaveAuthRequestInfo(ctx, info)
+}
+
+func (g *guardedOAuthStore) DeleteAuthRequestInfo(ctx context.Context, state string) error {
+	return g.inner.DeleteAuthRequestInfo(ctx, state)
+}
+
+// stagingAuthStore is an in-memory oauth.ClientAuthStore used during one
+// OAuthAttempt so Indigo's ProcessCallback never mutates persistent stores
+// before scopes and identity are validated.
+type stagingAuthStore struct {
+	mu         sync.Mutex
+	requests   map[string]oauth.AuthRequestData
+	sessions   map[string]oauth.ClientSessionData
+	lastReqKey string
+}
+
+var _ oauth.ClientAuthStore = (*stagingAuthStore)(nil)
+
+func newStagingAuthStore() *stagingAuthStore {
+	return &stagingAuthStore{
+		requests: make(map[string]oauth.AuthRequestData),
+		sessions: make(map[string]oauth.ClientSessionData),
+	}
+}
+
+func (s *stagingAuthStore) latestState() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastReqKey
+}
+
+func (s *stagingAuthStore) clear() {
+	s.mu.Lock()
+	clear(s.requests)
+	clear(s.sessions)
+	s.lastReqKey = ""
+	s.mu.Unlock()
+}
+
+func (s *stagingAuthStore) GetSession(_ context.Context, did syntax.DID, _ string) (*oauth.ClientSessionData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[did.String()]
+	if !ok {
+		return nil, secretstore.ErrNotFound
+	}
+	return &sess, nil
+}
+
+func (s *stagingAuthStore) SaveSession(_ context.Context, sess oauth.ClientSessionData) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[sess.AccountDID.String()] = sess
+	return nil
+}
+
+func (s *stagingAuthStore) DeleteSession(_ context.Context, did syntax.DID, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, did.String())
+	return nil
+}
+
+func (s *stagingAuthStore) GetAuthRequestInfo(_ context.Context, state string) (*oauth.AuthRequestData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, ok := s.requests[state]
+	if !ok {
+		return nil, secretstore.ErrNotFound
+	}
+	return &info, nil
+}
+
+func (s *stagingAuthStore) SaveAuthRequestInfo(_ context.Context, info oauth.AuthRequestData) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests[info.State] = info
+	s.lastReqKey = info.State
+	return nil
+}
+
+func (s *stagingAuthStore) DeleteAuthRequestInfo(_ context.Context, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.requests, state)
+	return nil
 }

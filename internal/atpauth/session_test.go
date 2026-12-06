@@ -214,9 +214,9 @@ func TestSessionManagerLoginCacheRefreshAndConcurrentRelogin(t *testing.T) {
 	rejectToken.Store("access-v1")
 	if err := mgr2.PutRecord(ctx, atpauth.PutRecordInput{
 		Repo:       botDID,
-		Collection: atpauth.AttestationCollection,
+		Collection: "org.tangled.graph.attestation",
 		Rkey:       "3lf4test12345",
-		Record:     map[string]any{"$type": atpauth.AttestationCollection},
+		Record:     map[string]any{"$type": "org.tangled.graph.attestation"},
 	}); err != nil {
 		t.Fatalf("PutRecord after refresh failed: %v", err)
 	}

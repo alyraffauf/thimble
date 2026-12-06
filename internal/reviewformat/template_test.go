@@ -35,17 +35,17 @@ func TestRenderReviewFullAndFormat(t *testing.T) {
 		Verdict: reviewformat.VerdictNeedsChanges,
 	}
 
-	body, err := reviewformat.RenderReview(rev, reviewformat.RenderOptions{
+	body, verdict, err := reviewformat.RenderReview(rev, reviewformat.RenderOptions{
 		RequireWalkthrough: true,
 		DiffBaseURL:        "https://tangled.org/thimble.aly.social/thimble-e2e-test/pulls/4/1",
 	})
 	if err != nil {
 		t.Fatalf("RenderReview: %v", err)
 	}
-	full := reviewformat.Format(body, reviewformat.Meta{
+	full := reviewformat.FormatStructured(body, reviewformat.Meta{
 		ModelID: "gpt-6.2-sol",
 		HeadOID: "c4203af000000000",
-		Verdict: rev.Verdict,
+		Verdict: verdict,
 	})
 
 	for _, want := range []string{
@@ -66,8 +66,7 @@ func TestRenderReviewFullAndFormat(t *testing.T) {
 }
 
 func TestRenderReviewSingleAndZeroFindingsAndSkipWalkthrough(t *testing.T) {
-	body, err := reviewformat.RenderReview(reviewformat.StructuredReview{
-		Walkthrough:   "Should be omitted because SkipWalkthrough is set.",
+	body, _, err := reviewformat.RenderReview(reviewformat.StructuredReview{
 		ReviewSummary: "Checked the lock path; no bugs found.",
 		Findings:      nil,
 		Verdict:       reviewformat.VerdictMergeableAsIs,
@@ -84,12 +83,12 @@ func TestRenderReviewSingleAndZeroFindingsAndSkipWalkthrough(t *testing.T) {
 		t.Fatalf("expected 0 findings summary:\n%s", body)
 	}
 
-	single, err := reviewformat.RenderReview(reviewformat.StructuredReview{
+	single, _, err := reviewformat.RenderReview(reviewformat.StructuredReview{
 		ReviewSummary: "One bug found.",
 		Findings: []reviewformat.Finding{
 			{
 				Category: reviewformat.CategoryBug,
-				File:     "main.go",
+				File:     "app/[id]/main.go",
 				Line:     12,
 				Side:     "L",
 				Headline: "Removed cleanup leaks file descriptor.",
@@ -107,8 +106,8 @@ func TestRenderReviewSingleAndZeroFindingsAndSkipWalkthrough(t *testing.T) {
 	if !strings.Contains(single, "<summary>Review (1 finding)</summary>") {
 		t.Fatalf("expected singular finding count:\n%s", single)
 	}
-	if !strings.Contains(single, "[`main.go:12`](<https://tangled.org/a/b/pulls/1/0#file-main.go:L12>)") {
-		t.Fatalf("expected base-side diff link:\n%s", single)
+	if !strings.Contains(single, "[`app/[id]/main.go:12`](<https://tangled.org/a/b/pulls/1/0#file-app/%5Bid%5D/main.go:L12>)") {
+		t.Fatalf("expected encoded bracketed diff link:\n%s", single)
 	}
 }
 
@@ -245,11 +244,37 @@ func TestValidateReviewRejectsInvalidTemplates(t *testing.T) {
 			},
 			opts: reviewformat.RenderOptions{SkipWalkthrough: true},
 		},
+		{
+			name: "walkthrough supplied when SkipWalkthrough is set",
+			rev: reviewformat.StructuredReview{
+				Walkthrough:   "Should not be passed.",
+				ReviewSummary: "Checked the code.",
+				Verdict:       reviewformat.VerdictMergeableAsIs,
+			},
+			opts: reviewformat.RenderOptions{SkipWalkthrough: true},
+		},
+		{
+			name: "unclosed fence in review_summary",
+			rev: reviewformat.StructuredReview{
+				ReviewSummary: "Look at this:\n```go\nfunc broken() {",
+				Verdict:       reviewformat.VerdictMergeableAsIs,
+			},
+			opts: reviewformat.RenderOptions{SkipWalkthrough: true},
+		},
+		{
+			name: "unclosed fence in walkthrough",
+			rev: reviewformat.StructuredReview{
+				Walkthrough:   "1. **Step.**\n~~~sh\necho hi",
+				ReviewSummary: "Checked.",
+				Verdict:       reviewformat.VerdictMergeableAsIs,
+			},
+			opts: reviewformat.RenderOptions{RequireWalkthrough: true},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := reviewformat.ValidateReview(tc.rev, tc.opts); err == nil {
+			if _, err := reviewformat.ValidateReview(tc.rev, tc.opts); err == nil {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}
 		})
@@ -270,5 +295,8 @@ func TestRenderWalkthrough(t *testing.T) {
 	}
 	if _, err := reviewformat.RenderWalkthrough("Summary.\nVerdict: Mergeable as-is"); err == nil {
 		t.Fatal("expected error for Verdict line in RenderWalkthrough")
+	}
+	if _, err := reviewformat.RenderWalkthrough("```go\nunclosed"); err == nil {
+		t.Fatal("expected error for unclosed fence in RenderWalkthrough")
 	}
 }

@@ -8,8 +8,13 @@ import (
 	"text/tabwriter"
 
 	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/spf13/cobra"
 )
+
+type authLoginOutput struct {
+	DID string `json:"did"`
+}
 
 type authAccountOutput struct {
 	Active bool   `json:"active"`
@@ -27,8 +32,8 @@ type authTokenOutput struct {
 }
 
 type attestationListOutput struct {
-	Items    []atpauth.AttestationEntry `json:"items"`
-	Warnings []string                   `json:"warnings,omitempty"`
+	Items    []tangledclient.AttestationEntry `json:"items"`
+	Warnings []string                         `json:"warnings,omitempty"`
 }
 
 type attestationRetryOutput struct {
@@ -37,104 +42,136 @@ type attestationRetryOutput struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-func outputCommand[T any](cmd *cobra.Command, data T, human func(T)) error {
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (ew *errWriter) writeln(a ...any) {
+	if ew.err != nil {
+		return
+	}
+	_, ew.err = fmt.Fprintln(ew.w, a...)
+}
+
+func (ew *errWriter) writef(format string, a ...any) {
+	if ew.err != nil {
+		return
+	}
+	_, ew.err = fmt.Fprintf(ew.w, format, a...)
+}
+
+func outputCommand[T any](cmd *cobra.Command, data T, human func(T) error) error {
 	if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
 		return writeJSON(cmd.OutOrStdout(), data)
 	}
-	human(data)
-	return nil
+	return human(data)
 }
 
 func writeJSON(w io.Writer, value any) error {
 	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	return enc.Encode(value)
 }
 
-func renderAuthLogin(w io.Writer, did string) {
-	_, _ = fmt.Fprintln(w, "✓ Logged in")
-	_, _ = fmt.Fprintf(w, "  DID  %s\n", did)
+func renderAuthLogin(w io.Writer, did string) error {
+	ew := &errWriter{w: w}
+	ew.writeln("✓ Logged in")
+	ew.writef("  DID  %s\n", did)
+	return ew.err
 }
 
-func renderAuthLogout(w io.Writer, result authLogoutOutput) {
+func renderAuthLogout(w io.Writer, result authLogoutOutput) error {
+	ew := &errWriter{w: w}
 	if result.WasLoggedIn {
-		_, _ = fmt.Fprintln(w, "✓ Logged out")
-		return
+		ew.writeln("✓ Logged out")
+		return ew.err
 	}
-	_, _ = fmt.Fprintln(w, "○ Not logged in")
+	ew.writeln("○ Not logged in")
+	return ew.err
 }
 
-func renderAuthStatus(w io.Writer, status atpauth.Status) {
+func renderAuthStatus(w io.Writer, status atpauth.Status) error {
+	ew := &errWriter{w: w}
 	if !status.Configured {
-		_, _ = fmt.Fprintln(w, "○ Not logged in")
+		ew.writeln("○ Not logged in")
 		if status.DID != "" {
-			_, _ = fmt.Fprintf(w, "  DID     %s\n", status.DID)
+			ew.writef("  DID     %s\n", status.DID)
 		}
-		_, _ = fmt.Fprintln(w, "  Action  thimble auth login <handle>")
-		return
+		ew.writeln("  Action  thimble auth login <handle>")
+		return ew.err
 	}
 	switch status.Status {
 	case atpauth.SessionStatusActive:
-		_, _ = fmt.Fprintln(w, "✓ Authenticated")
-		renderAuthIdentity(w, status)
-		_, _ = fmt.Fprintln(w, "  Session  Active")
+		ew.writeln("✓ Authenticated")
+		renderAuthIdentity(ew, status)
+		ew.writeln("  Session  Active")
 	case atpauth.SessionStatusExpired:
-		_, _ = fmt.Fprintln(w, "! Session expired")
-		renderAuthIdentity(w, status)
+		ew.writeln("! Session expired")
+		renderAuthIdentity(ew, status)
 		if status.EnvManaged {
-			_, _ = fmt.Fprintln(w, "  Action   Check THIMBLE_ACCOUNT and THIMBLE_APP_PASSWORD / THIMBLE_APP_PASSWORD_FILE")
+			ew.writeln("  Action   Check THIMBLE_ACCOUNT and THIMBLE_APP_PASSWORD / THIMBLE_APP_PASSWORD_FILE")
 		} else {
 			target := cmp.Or(status.Handle, status.DID, "<handle>")
-			_, _ = fmt.Fprintf(w, "  Action   thimble auth login %s\n", target)
+			ew.writef("  Action   thimble auth login %s\n", target)
 		}
 	case atpauth.SessionStatusUnknown:
-		_, _ = fmt.Fprintln(w, "? Could not verify session")
-		renderAuthIdentity(w, status)
-		_, _ = fmt.Fprintln(w, "  Reason   Network error")
-		_, _ = fmt.Fprintln(w, "  Retry    thimble auth status")
+		ew.writeln("? Could not verify session")
+		renderAuthIdentity(ew, status)
+		ew.writeln("  Reason   Network error")
+		ew.writeln("  Retry    thimble auth status")
 	default:
-		_, _ = fmt.Fprintln(w, "○ Not logged in")
-		_, _ = fmt.Fprintln(w, "  Action  thimble auth login <handle>")
+		ew.writeln("○ Not logged in")
+		ew.writeln("  Action  thimble auth login <handle>")
 	}
+	return ew.err
 }
 
-func renderAuthIdentity(w io.Writer, status atpauth.Status) {
+func renderAuthIdentity(ew *errWriter, status atpauth.Status) {
 	if status.Handle != "" {
-		_, _ = fmt.Fprintf(w, "  Account  %s\n", status.Handle)
+		ew.writef("  Account  %s\n", status.Handle)
 	}
 	if status.DID != "" {
-		_, _ = fmt.Fprintf(w, "  DID      %s\n", status.DID)
+		ew.writef("  DID      %s\n", status.DID)
 	}
 	if status.Method != "" {
-		_, _ = fmt.Fprintf(w, "  Method   %s\n", status.Method)
+		ew.writef("  Method   %s\n", status.Method)
 	}
 	if status.PDSHost != "" {
-		_, _ = fmt.Fprintf(w, "  PDS      %s\n", status.PDSHost)
+		ew.writef("  PDS      %s\n", status.PDSHost)
 	}
 }
 
-func renderAuthAccountList(w io.Writer, items []authAccountOutput) {
+func renderAuthAccountList(w io.Writer, items []authAccountOutput) error {
+	ew := &errWriter{w: w}
 	if len(items) == 0 {
-		_, _ = fmt.Fprintln(w, "No accounts.")
-		return
+		ew.writeln("No accounts.")
+		return ew.err
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ACTIVE\tHANDLE\tDID\tMETHOD")
+	tew := &errWriter{w: tw}
+	tew.writeln("ACTIVE\tHANDLE\tDID\tMETHOD")
 	for _, item := range items {
 		active := ""
 		if item.Active {
 			active = "✓"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", active, item.Handle, item.DID, item.Method)
+		tew.writef("%s\t%s\t%s\t%s\n", active, item.Handle, item.DID, item.Method)
 	}
-	_ = tw.Flush()
+	if tew.err != nil {
+		return tew.err
+	}
+	return tw.Flush()
 }
 
-func renderAuthSwitch(w io.Writer, account authAccountOutput) {
-	_, _ = fmt.Fprintln(w, "✓ Active account changed")
+func renderAuthSwitch(w io.Writer, account authAccountOutput) error {
+	ew := &errWriter{w: w}
+	ew.writeln("✓ Active account changed")
 	if account.Handle != "" {
-		_, _ = fmt.Fprintf(w, "  Account  %s\n", account.Handle)
+		ew.writef("  Account  %s\n", account.Handle)
 	}
-	_, _ = fmt.Fprintf(w, "  DID      %s\n", account.DID)
-	_, _ = fmt.Fprintf(w, "  Method   %s\n", account.Method)
+	ew.writef("  DID      %s\n", account.DID)
+	ew.writef("  Method   %s\n", account.Method)
+	return ew.err
 }

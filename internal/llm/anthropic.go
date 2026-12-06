@@ -1,4 +1,4 @@
-package agent
+package llm
 
 import (
 	"context"
@@ -27,7 +27,7 @@ type AnthropicProvider struct {
 // NewAnthropicProvider constructs an Anthropic Messages API provider.
 func NewAnthropicProvider(apiKey, baseURL string, client *http.Client) *AnthropicProvider {
 	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
+		client = newProviderClient(defaultHTTPTimeout)
 	}
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
@@ -201,10 +201,10 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req ChatRequest) (ChatResp
 
 	stop := StopEndTurn
 	switch parsed.StopReason {
+	case "max_tokens", "model_context_window_exceeded":
+		stop = StopMaxTokens
 	case "tool_use":
 		stop = StopToolUse
-	case "max_tokens":
-		stop = StopMaxTokens
 	}
 
 	return ChatResponse{
@@ -270,15 +270,13 @@ func fromAnthropicBlock(b anthropicContentBlock) ContentBlock {
 	case BlockText:
 		return ContentBlock{Type: BlockText, Text: b.Text}
 	case BlockToolUse:
-		in := b.Input
-		if len(in) == 0 {
-			in = json.RawMessage(`{}`)
-		}
+		in, inErr := normalizeToolObjectInput(string(b.Input))
 		return ContentBlock{
-			Type:  BlockToolUse,
-			ID:    b.ID,
-			Name:  b.Name,
-			Input: in,
+			Type:       BlockToolUse,
+			ID:         strings.TrimSpace(b.ID),
+			Name:       strings.TrimSpace(b.Name),
+			Input:      in,
+			InputError: inErr,
 		}
 	case BlockThinking:
 		return ContentBlock{

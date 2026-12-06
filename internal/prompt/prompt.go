@@ -3,11 +3,12 @@ package prompt
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
+	"github.com/alyraffauf/thimble/internal/gitcmd"
+	"github.com/alyraffauf/thimble/internal/markdown"
 	"github.com/alyraffauf/thimble/internal/repoconfig"
+	"github.com/alyraffauf/thimble/internal/reviewformat"
 	"github.com/alyraffauf/thimble/internal/scope"
-	"github.com/alyraffauf/thimble/internal/tangledclient"
 )
 
 const (
@@ -18,7 +19,16 @@ const (
 	maxDiffStatBytes           = 16 * 1024
 	maxLinkedIssueBodyBytes    = 3 * 1024
 	maxFailingCILogBytes       = 4 * 1024
+	maxMatchedFilesPerRule     = 8
+	maxIgnoredFilesShown       = 20
 )
+
+// Comment is a value-level PR discussion entry rendered into the review prompt.
+type Comment struct {
+	EditorDID string
+	Body      string
+	CreatedAt string
+}
 
 // LinkedIssueContext holds a verified Tangled issue referenced by a PR.
 type LinkedIssueContext struct {
@@ -57,7 +67,8 @@ type ReviewInput struct {
 	SourceRepo           string // fork repo DID if different from RepoDID
 	SourceBranch         string
 	WorkspaceDir         string
-	BaseOID              string
+	BaseOID              string // effective comparison base for the diff
+	PolicyOID            string // verified target-branch commit used for repo policy docs
 	HeadOID              string
 	PreviousHeadOID      string
 	DiffStat             string
@@ -75,9 +86,8 @@ type ReviewInput struct {
 	SkipWalkthrough      bool
 	UpdatingSummary      bool
 	TriggerActor         string
-	PriorComments        []tangledclient.CommentInfo
+	PriorComments        []Comment
 	ResumedSession       bool
-	ExtraSystemPrompt    string
 }
 
 // Build constructs the prompt sent to the review agent for a PR review or follow-up.
@@ -88,11 +98,14 @@ func Build(in ReviewInput) string {
 	wantsWalkthrough := in.MentionCommand == scope.CommandWalkthrough ||
 		(isFullReview && !in.SkipWalkthrough)
 
+	categoriesList := joinBacktickList(reviewformat.ValidFindingCategories())
+	verdictsList := joinBacktickList(reviewformat.ValidVerdicts())
+
 	if in.ResumedSession {
 		b.WriteString("Continuing review on this Tangled pull request.\n")
 		b.WriteString("Use the `comment_on_pull_request` tool to post on `" + in.RepoTarget + "` (PR `" + in.TicketRkey + "`). ")
 		if isFullReview {
-			b.WriteString("Populate its structured fields (`review_summary`, `findings`, optional `minor_suggestions`, and `verdict` from `Do not merge`, `Needs changes`, `Mergeable with fixes`, or `Mergeable as-is`, plus `walkthrough` when present in the schema); thimble renders the bot header, `<details>` blocks, diff links, and verdict automatically.\n\n")
+			fmt.Fprintf(&b, "Populate its structured fields (`review_summary`, `findings`, optional `minor_suggestions`, and `verdict` from %s, plus `walkthrough` when present in the schema); thimble renders the bot header, `<details>` blocks, diff links, and verdict automatically.\n\n", verdictsList)
 		} else {
 			b.WriteString("Pass only the `walkthrough` content (no `<details>` tags or Verdict line); thimble wraps it and adds the bot header automatically.\n\n")
 		}
@@ -101,7 +114,7 @@ func Build(in ReviewInput) string {
 		b.WriteString("Review rules:\n")
 		b.WriteString("- Focus on real bugs, edge cases, security issues, concurrency hazards, error handling, and broken assumptions. Skip formatting or style nitpicks.\n")
 		if isFullReview {
-			b.WriteString("- Put each substantive finding in the `findings` array with `category` (`Bug`, `Security`, `Concurrency`, `Edge case`, or `Correctness`), repo-relative `file`, 1-based `line` (plus optional `end_line` and `side`: `R` for head lines or `L` for deleted base lines), a single-line `headline`, and `details` explaining why the issue matters with a concrete fix in a fenced code or diff block. Thimble formats finding bullets and Tangled diff links automatically.\n")
+			fmt.Fprintf(&b, "- Put each substantive finding in the `findings` array with `category` (%s), repo-relative `file`, optional 1-based `line` (omit only for whole-file findings; plus optional `end_line` and `side`: `R` for head lines or `L` for deleted base lines), a single-line `headline`, and `details` explaining why the issue matters with a concrete fix in a fenced code or diff block. Thimble formats finding bullets and Tangled diff links automatically.\n", categoriesList)
 			if wantsWalkthrough {
 				b.WriteString("- Populate `walkthrough` with a brief dependency-ordered guided reading of the change (1-2 sentence lead plus numbered stops).\n")
 			} else if in.SkipWalkthrough {
@@ -109,7 +122,7 @@ func Build(in ReviewInput) string {
 			}
 			b.WriteString("- Populate `review_summary` with 1-2 sentences leading with the conclusion (or what you checked when `findings` is empty).\n")
 			b.WriteString("- Put optional non-blocking suggestions (such as missing tests or API clarity improvements) in `minor_suggestions`.\n")
-			b.WriteString("- Choose `verdict` from `Do not merge`, `Needs changes`, `Mergeable with fixes`, or `Mergeable as-is` (`Mergeable as-is` is valid only when `findings` is empty). Never write `<details>` tags or a Verdict line inside any text field.\n")
+			fmt.Fprintf(&b, "- Choose `verdict` from %s (`%s` is valid only when `findings` is empty). Never write `<details>` tags or a Verdict line inside any text field.\n", verdictsList, reviewformat.VerdictMergeableAsIs)
 		} else {
 			b.WriteString("- Populate `walkthrough` with a clear, dependency-ordered guided reading of the change (1-2 sentence lead plus numbered stops). Never write `<details>` tags or a Verdict line inside `walkthrough`.\n")
 		}
@@ -118,27 +131,35 @@ func Build(in ReviewInput) string {
 		b.WriteString("- Post by calling `comment_on_pull_request` with `repo=\"" + in.RepoTarget + "\"`, `rkey=\"" + in.TicketRkey + "\"`, and its structured parameters.\n\n")
 	}
 
-	if extra := strings.TrimSpace(in.ExtraSystemPrompt); extra != "" {
-		b.WriteString("Additional reviewer instructions:\n")
-		b.WriteString(extra)
-		b.WriteString("\n\n")
+	policyCommit := strings.TrimSpace(in.PolicyOID)
+	if policyCommit == "" {
+		policyCommit = strings.TrimSpace(in.BaseOID)
 	}
 
 	if len(in.RepoInstructions) > 0 {
 		b.WriteString("Repository instructions (loaded from target branch; follow these rules when reviewing this PR):\n\n")
 		for _, doc := range in.RepoInstructions {
-			fmt.Fprintf(&b, "### %s\n```markdown\n%s\n```\n", doc.Path, doc.Content)
+			fmt.Fprintf(&b, "### %s\n%s\n", doc.Path, markdown.WrapFence(doc.Content, "markdown"))
 			if doc.Truncated {
-				b.WriteString("(truncated to fit prompt budget; if you inspect more, use `git_show` on the base commit rather than PR head files)\n")
+				if policyCommit != "" {
+					fmt.Fprintf(&b, "(truncated to fit prompt budget; if you inspect more, use `git_show` on commit `%s` rather than PR head files)\n", policyCommit)
+				} else {
+					b.WriteString("(truncated to fit prompt budget; if you inspect more, use `git_show` on the target branch commit rather than PR head files)\n")
+				}
 			}
 			b.WriteString("\n")
 		}
 	}
 
 	if len(in.PathInstructions) > 0 {
-		b.WriteString("Path-specific review rules (from base commit `.thimble.toml`):\n")
+		b.WriteString("Path-specific review rules (from target branch `.thimble.toml`):\n")
 		for _, rule := range in.PathInstructions {
-			fmt.Fprintf(&b, "- Pattern `%s` (matched: %s): %s\n", rule.Pattern, strings.Join(rule.MatchedFiles, ", "), rule.Instructions)
+			fmt.Fprintf(&b, "- Pattern `%s` (matched %d files: %s): %s\n",
+				rule.Pattern,
+				len(rule.MatchedFiles),
+				formatBoundedFileList(rule.MatchedFiles, maxMatchedFilesPerRule),
+				rule.Instructions,
+			)
 		}
 		b.WriteString("\n")
 	}
@@ -168,6 +189,9 @@ func Build(in ReviewInput) string {
 	if in.BaseOID != "" {
 		fmt.Fprintf(&b, "- Base commit: %s\n", in.BaseOID)
 	}
+	if policyCommit != "" && policyCommit != in.BaseOID {
+		fmt.Fprintf(&b, "- Target branch policy commit: %s\n", policyCommit)
+	}
 	if in.HeadOID != "" {
 		fmt.Fprintf(&b, "- Head commit: %s\n", in.HeadOID)
 	}
@@ -178,7 +202,10 @@ func Build(in ReviewInput) string {
 		fmt.Fprintf(&b, "- Checked-out workspace: %s\n", in.WorkspaceDir)
 	}
 	if len(in.IgnoredFiles) > 0 {
-		fmt.Fprintf(&b, "- Ignored files (excluded by `.thimble.toml` `ignore_paths`, %d): %s\n", len(in.IgnoredFiles), strings.Join(in.IgnoredFiles, ", "))
+		fmt.Fprintf(&b, "- Ignored files (excluded by `.thimble.toml` `ignore_paths`, %d): %s\n",
+			len(in.IgnoredFiles),
+			formatBoundedFileList(in.IgnoredFiles, maxIgnoredFilesShown),
+		)
 	}
 	b.WriteString("\n")
 
@@ -212,9 +239,9 @@ func Build(in ReviewInput) string {
 	}
 
 	if !in.ResumedSession && strings.TrimSpace(in.Body) != "" {
-		b.WriteString("PR description:\n```markdown\n")
-		b.WriteString(truncateUTF8(strings.TrimSpace(in.Body), maxPromptBodyBytes))
-		b.WriteString("\n```\n\n")
+		b.WriteString("PR description:\n")
+		b.WriteString(markdown.WrapFence(truncateUTF8(strings.TrimSpace(in.Body), maxPromptBodyBytes), "markdown"))
+		b.WriteString("\n\n")
 	}
 
 	if len(in.LinkedIssues) > 0 {
@@ -222,9 +249,8 @@ func Build(in ReviewInput) string {
 		for _, issue := range in.LinkedIssues {
 			fmt.Fprintf(&b, "- [%s#%s](<%s>): %s (state: %s)\n", issue.Repo, issue.Rkey, issue.URL, fallback(issue.Title, "untitled"), fallback(issue.State, "unknown"))
 			if body := strings.TrimSpace(issue.Body); body != "" {
-				b.WriteString("  ```markdown\n  ")
-				b.WriteString(indentLines(truncateUTF8(body, maxLinkedIssueBodyBytes)))
-				b.WriteString("\n  ```\n")
+				fenced := markdown.WrapFence(truncateUTF8(body, maxLinkedIssueBodyBytes), "markdown")
+				b.WriteString("  " + indentLines(fenced) + "\n")
 			}
 		}
 		b.WriteString("\n")
@@ -239,9 +265,8 @@ func Build(in ReviewInput) string {
 			}
 			b.WriteString("\n")
 			if tail := strings.TrimSpace(wf.LogTail); tail != "" {
-				b.WriteString("  ```text\n  ")
-				b.WriteString(indentLines(truncateUTF8(tail, maxFailingCILogBytes)))
-				b.WriteString("\n  ```\n")
+				fenced := markdown.WrapFence(truncateUTF8(tail, maxFailingCILogBytes), "text")
+				b.WriteString("  " + indentLines(fenced) + "\n")
 			}
 		}
 		b.WriteString("\n")
@@ -253,7 +278,6 @@ func Build(in ReviewInput) string {
 			start = len(in.PriorComments) - maxPriorComments
 		}
 		recent := in.PriorComments[start:]
-		// Keep the most recent comments that fit within the total byte budget.
 		selected := make([]string, 0, len(recent))
 		totalBytes := 0
 		for i := len(recent) - 1; i >= 0; i-- {
@@ -285,17 +309,12 @@ func Build(in ReviewInput) string {
 		}
 		b.WriteString(":\n")
 		if in.InterdiffStat != "" {
-			b.WriteString("```\n")
-			b.WriteString(truncateUTF8(in.InterdiffStat, maxDiffStatBytes))
-			b.WriteString("\n```\n")
+			b.WriteString(markdown.WrapFence(truncateUTF8(in.InterdiffStat, maxDiffStatBytes), ""))
+			b.WriteString("\n")
 		}
 		if in.InterdiffPatch != "" {
-			b.WriteString("```diff\n")
-			b.WriteString(in.InterdiffPatch)
-			if !strings.HasSuffix(in.InterdiffPatch, "\n") {
-				b.WriteString("\n")
-			}
-			b.WriteString("```\n")
+			b.WriteString(markdown.WrapFence(in.InterdiffPatch, "diff"))
+			b.WriteString("\n")
 			if in.InterdiffTruncated {
 				b.WriteString("Note: Interdiff output was truncated. Inspect full files in the workspace.\n")
 			}
@@ -306,24 +325,42 @@ func Build(in ReviewInput) string {
 	}
 
 	if in.DiffStat != "" {
-		b.WriteString("Diff stat (base..head):\n```\n")
-		b.WriteString(truncateUTF8(in.DiffStat, maxDiffStatBytes))
-		b.WriteString("\n```\n\n")
+		b.WriteString("Diff stat (base..head):\n")
+		b.WriteString(markdown.WrapFence(truncateUTF8(in.DiffStat, maxDiffStatBytes), ""))
+		b.WriteString("\n\n")
 	}
 
 	if in.DiffPatch != "" {
-		b.WriteString("Unified diff (base..head):\n```diff\n")
-		b.WriteString(in.DiffPatch)
-		if !strings.HasSuffix(in.DiffPatch, "\n") {
-			b.WriteString("\n")
-		}
-		b.WriteString("```\n")
+		b.WriteString("Unified diff (base..head):\n")
+		b.WriteString(markdown.WrapFence(in.DiffPatch, "diff"))
+		b.WriteString("\n")
 		if in.DiffTruncated {
 			b.WriteString("\nNote: Diff output was truncated. Inspect the full files directly in the workspace.\n")
 		}
 	}
 
 	return b.String()
+}
+
+func joinBacktickList(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = "`" + item + "`"
+	}
+	if len(quoted) == 1 {
+		return quoted[0]
+	}
+	return strings.Join(quoted[:len(quoted)-1], ", ") + ", or " + quoted[len(quoted)-1]
+}
+
+func formatBoundedFileList(files []string, limit int) string {
+	if len(files) <= limit {
+		return strings.Join(files, ", ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(files[:limit], ", "), len(files)-limit)
 }
 
 func shortSHA(oid string) string {
@@ -335,14 +372,8 @@ func shortSHA(oid string) string {
 }
 
 func truncateUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "\n... (truncated)"
+	clipped, _ := gitcmd.ClipUTF8WithNotice(s, maxBytes, "\n... (truncated)")
+	return clipped
 }
 
 func fallback(val, def string) string {

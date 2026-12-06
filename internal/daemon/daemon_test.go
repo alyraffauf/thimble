@@ -14,7 +14,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/reviewformat"
-	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
@@ -40,19 +39,48 @@ type postedDirectComment struct {
 }
 
 type fakeTangledAPI struct {
-	mu              sync.Mutex
-	accounts        map[string][2]string
-	tickets         map[string]*tangled.TrackDefs_TicketViewDetailed
-	issues          map[string]*tangledclient.TicketDetailView
-	patches         map[string][]tangledclient.PatchInfo
-	comments        map[string][]tangledclient.CommentInfo
-	editors         map[string]string
-	collaborators   map[string]map[string]struct{}
-	repos           map[string]tangledclient.RepoMeta
-	pipelines       map[string]*tangledclient.PipelineListView
-	pipelineLogs    map[string]*spindle.LogCollectionResult
-	pipelineLogOpts []spindle.LogCollectionOptions
-	postedComments  []postedDirectComment
+	mu               sync.Mutex
+	accounts         map[string][2]string
+	tickets          map[string]*tangled.TrackDefs_TicketViewDetailed
+	issues           map[string]*tangledclient.TicketDetailView
+	patches          map[string][]tangledclient.PatchInfo
+	patchTotals      map[string]int
+	comments         map[string][]tangledclient.CommentInfo
+	liveComments     map[string]*tangledclient.CommentInfo
+	editors          map[string]string
+	editorCIDs       map[string]string
+	collaborators    map[string]map[string]struct{}
+	repos            map[string]tangledclient.RepoMeta
+	pipelines        map[string]*tangledclient.PipelineListView
+	pipelineLogs     map[string]*spindle.LogCollectionResult
+	pipelineLogOpts  []spindle.LogCollectionOptions
+	postedComments   []postedDirectComment
+	listCommentsHits int
+	commentPostErr   error
+}
+
+func (f *fakeTangledAPI) setComment(ticketURI, rkey, cid, editorDID, body string) string {
+	uri := fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionComment, rkey)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.editors == nil {
+		f.editors = map[string]string{}
+	}
+	if f.editorCIDs == nil {
+		f.editorCIDs = map[string]string{}
+	}
+	if f.liveComments == nil {
+		f.liveComments = map[string]*tangledclient.CommentInfo{}
+	}
+	f.editors[uri] = editorDID
+	f.editorCIDs[uri] = cid
+	f.liveComments[uri] = &tangledclient.CommentInfo{
+		URI:       uri,
+		CID:       cid,
+		EditorDID: editorDID,
+		Body:      body,
+	}
+	return uri
 }
 
 func (f *fakeTangledAPI) ResolveAccount(_ context.Context, raw string) (string, string, error) {
@@ -62,12 +90,14 @@ func (f *fakeTangledAPI) ResolveAccount(_ context.Context, raw string) (string, 
 	}
 	return "", "", fmt.Errorf("unknown account %q", raw)
 }
+
 func (f *fakeTangledAPI) GetRepoByName(_ context.Context, ownerDID, name string) (tangledclient.RepoMeta, error) {
 	if r, ok := f.repos[ownerDID+"/"+strings.ToLower(name)]; ok {
 		return r, nil
 	}
 	return tangledclient.RepoMeta{}, fmt.Errorf("repo not found")
 }
+
 func (f *fakeTangledAPI) GetRepoManifest(_ context.Context, repoDID string) (tangledclient.RepoMeta, error) {
 	for _, r := range f.repos {
 		if r.RepoDID == repoDID {
@@ -76,19 +106,26 @@ func (f *fakeTangledAPI) GetRepoManifest(_ context.Context, repoDID string) (tan
 	}
 	return tangledclient.RepoMeta{}, fmt.Errorf("manifest not found")
 }
+
 func (f *fakeTangledAPI) GetTicketView(_ context.Context, ticketURI string) (*tangled.TrackDefs_TicketViewDetailed, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if v, ok := f.tickets[ticketURI]; ok {
 		return v, nil
 	}
-	return nil, fmt.Errorf("ticket %q not found", ticketURI)
+	return nil, fmt.Errorf("%w: %s", tangledclient.ErrRecordNotFound, ticketURI)
 }
-func (f *fakeTangledAPI) ViewIssue(_ context.Context, repoRef, rkey string) (*tangledclient.TicketDetailView, error) {
+
+func (f *fakeTangledAPI) ViewTicket(_ context.Context, repoRef, rkey string) (*tangledclient.TicketDetailView, error) {
 	if v, ok := f.issues[repoRef+"#"+rkey]; ok {
 		return v, nil
 	}
 	return nil, fmt.Errorf("issue %s#%s not found", repoRef, rkey)
 }
+
 func (f *fakeTangledAPI) GetPatch(_ context.Context, patchURI string) (*tangled.ReviewPatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, list := range f.patches {
 		for _, p := range list {
 			if p.URI == patchURI {
@@ -96,29 +133,72 @@ func (f *fakeTangledAPI) GetPatch(_ context.Context, patchURI string) (*tangled.
 			}
 		}
 	}
-	return nil, fmt.Errorf("patch %q not found", patchURI)
+	return nil, fmt.Errorf("%w: %s", tangledclient.ErrRecordNotFound, patchURI)
 }
-func (f *fakeTangledAPI) ListPatches(_ context.Context, ticketURI string, _ int64) ([]tangledclient.PatchInfo, error) {
-	return f.patches[ticketURI], nil
-}
-func (f *fakeTangledAPI) ListComments(_ context.Context, ticketURI string, _ int64) ([]tangledclient.CommentInfo, error) {
-	return f.comments[ticketURI], nil
-}
-func (f *fakeTangledAPI) GetRecordEditor(_ context.Context, recordURI string, _ bool) (string, error) {
-	if ed, ok := f.editors[recordURI]; ok {
-		return ed, nil
+
+func (f *fakeTangledAPI) ListPatches(_ context.Context, ticketURI string, _ int64) (*tangledclient.PatchList, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	items := append([]tangledclient.PatchInfo(nil), f.patches[ticketURI]...)
+	res := &tangledclient.PatchList{Items: items}
+	if total, ok := f.patchTotals[ticketURI]; ok {
+		res.Total = total
+		res.HasTotal = true
 	}
-	return "", fmt.Errorf("editor not found for %q", recordURI)
+	return res, nil
 }
-func (f *fakeTangledAPI) ListCollaborators(_ context.Context, repoDID string) (map[string]struct{}, error) {
-	return f.collaborators[repoDID], nil
+
+func (f *fakeTangledAPI) ListComments(_ context.Context, ticketURI string, _ int64) ([]tangledclient.CommentInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCommentsHits++
+	return append([]tangledclient.CommentInfo(nil), f.comments[ticketURI]...), nil
 }
-func (f *fakeTangledAPI) ListPipelines(_ context.Context, repoRef string) (*tangledclient.PipelineListView, error) {
+
+func (f *fakeTangledAPI) GetCommentByURI(_ context.Context, commentURI string) (*tangledclient.CommentInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.liveComments[commentURI]; ok {
+		if c == nil {
+			return nil, fmt.Errorf("%w: %s", tangledclient.ErrRecordNotFound, commentURI)
+		}
+		cp := *c
+		return &cp, nil
+	}
+	for _, list := range f.comments {
+		for _, c := range list {
+			if c.URI == commentURI {
+				cp := c
+				return &cp, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("%w: %s", tangledclient.ErrRecordNotFound, commentURI)
+}
+
+func (f *fakeTangledAPI) GetRecordEditor(_ context.Context, recordURI string, _ bool) (string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ed, ok := f.editors[recordURI]; ok {
+		return ed, f.editorCIDs[recordURI], nil
+	}
+	return "", "", fmt.Errorf("editor not found for %q", recordURI)
+}
+
+func (f *fakeTangledAPI) IsCollaborator(_ context.Context, repoDID, actorDID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.collaborators[repoDID][actorDID]
+	return ok, nil
+}
+
+func (f *fakeTangledAPI) ListPipelinesForCommit(_ context.Context, repoRef, _ string) (*tangledclient.PipelineListView, error) {
 	if v, ok := f.pipelines[repoRef]; ok {
 		return v, nil
 	}
 	return nil, fmt.Errorf("no pipelines for %q", repoRef)
 }
+
 func (f *fakeTangledAPI) CollectPipelineLogs(_ context.Context, _ string, pipelineID string, opts spindle.LogCollectionOptions) (*spindle.LogCollectionResult, error) {
 	f.mu.Lock()
 	f.pipelineLogOpts = append(f.pipelineLogOpts, opts)
@@ -128,12 +208,21 @@ func (f *fakeTangledAPI) CollectPipelineLogs(_ context.Context, _ string, pipeli
 	}
 	return nil, fmt.Errorf("no logs for %q", pipelineID)
 }
+
 func (f *fakeTangledAPI) CommentOnPullRequest(_ context.Context, repoRef, rkey, body string, opts tangledclient.CommentOptions) (*tangledclient.CreatedRecordResult, error) {
 	f.mu.Lock()
+	err := f.commentPostErr
+	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
 	f.postedComments = append(f.postedComments, postedDirectComment{repo: repoRef, rkey: rkey, body: body, opts: opts})
 	n := len(f.postedComments)
 	f.mu.Unlock()
-	rk := fmt.Sprintf("3lf4ctrl%d", n)
+	rk := opts.CreateRkey
+	if rk == "" {
+		rk = fmt.Sprintf("3lf4ctrl%d", n)
+	}
 	return &tangledclient.CreatedRecordResult{
 		URI:  fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionComment, rk),
 		CID:  fmt.Sprintf("bafyctrl%d", n),
@@ -141,13 +230,20 @@ func (f *fakeTangledAPI) CommentOnPullRequest(_ context.Context, repoRef, rkey, 
 	}, nil
 }
 
-type fakeWorkspace struct{ dir string }
+type fakeWorkspace struct {
+	dir          string
+	overrideHead string
+}
 
 func (w *fakeWorkspace) Prepare(_ context.Context, req workspace.Request) (workspace.Prepared, error) {
+	head := req.HeadOID
+	if w.overrideHead != "" {
+		head = w.overrideHead
+	}
 	return workspace.Prepared{
 		Dir:          w.dir,
 		BaseOID:      req.BaseOID,
-		HeadOID:      req.HeadOID,
+		HeadOID:      head,
 		DiffStat:     "main.go | 2 +-",
 		ChangedFiles: []string{"main.go", "other.go"},
 		AddedLines:   25,
@@ -155,18 +251,21 @@ func (w *fakeWorkspace) Prepare(_ context.Context, req workspace.Request) (works
 }
 
 type recordedReview struct {
-	resumeID          string
-	prompt            string
-	reviewMeta        reviewformat.Meta
-	allowedRkey       string
-	replyToURI        string
-	replyToCID        string
-	updateSummaryRkey string
+	resumeID             string
+	prompt               string
+	reviewMeta           reviewformat.Meta
+	allowedRkey          string
+	replyToURI           string
+	replyToCID           string
+	createRkey           string
+	updateSummaryRkey    string
+	skipConversationSave bool
 }
 
 type fakeRunner struct {
-	mu      sync.Mutex
-	reviews []recordedReview
+	mu         sync.Mutex
+	reviews    []recordedReview
+	noReceipts bool
 }
 
 func (r *fakeRunner) RunReview(_ context.Context, req agent.ReviewRequest) (agent.ReviewResult, error) {
@@ -179,16 +278,23 @@ func (r *fakeRunner) RunReview(_ context.Context, req agent.ReviewRequest) (agen
 
 	r.mu.Lock()
 	r.reviews = append(r.reviews, recordedReview{
-		resumeID:          req.ResumeSessionID,
-		prompt:            p,
-		reviewMeta:        req.ReviewMeta,
-		allowedRkey:       req.AllowedRkey,
-		replyToURI:        req.ReplyToURI,
-		replyToCID:        req.ReplyToCID,
-		updateSummaryRkey: req.UpdateSummaryRkey,
+		resumeID:             req.ResumeSessionID,
+		prompt:               p,
+		reviewMeta:           req.ReviewMeta,
+		allowedRkey:          req.AllowedRkey,
+		replyToURI:           req.ReplyToURI,
+		replyToCID:           req.ReplyToCID,
+		createRkey:           req.CreateRkey,
+		updateSummaryRkey:    req.UpdateSummaryRkey,
+		skipConversationSave: req.SkipConversationSave,
 	})
 	n := len(r.reviews)
+	noReceipts := r.noReceipts
 	r.mu.Unlock()
+
+	if noReceipts {
+		return agent.ReviewResult{SessionID: sid, Resumed: resumed}, nil
+	}
 
 	commentRkey := fmt.Sprintf("3lf4comm%d", n)
 	return agent.ReviewResult{
@@ -233,7 +339,6 @@ func newFixtureAPI(ticketRkey, authorDID, authorHandle string) (*fakeTangledAPI,
 		patches: map[string][]tangledclient.PatchInfo{
 			ticketURI: {{
 				URI: "at://" + testRepoDID + "/" + lex.CollectionPatch + "/bafypatch1",
-				CID: "bafypatch1",
 				Patch: &tangled.ReviewPatch{
 					Ticket: ticketRkey,
 					Base:   &tangled.GitOid{Oid: testBaseOID},
@@ -242,6 +347,8 @@ func newFixtureAPI(ticketRkey, authorDID, authorHandle string) (*fakeTangledAPI,
 			}},
 		},
 		editors:       map[string]string{},
+		editorCIDs:    map[string]string{},
+		liveComments:  map[string]*tangledclient.CommentInfo{},
 		collaborators: map[string]map[string]struct{}{},
 	}, ticketURI
 }
@@ -260,6 +367,13 @@ func commitEvent(collection, rkey, cid string, record map[string]any) *jetstream
 	}
 }
 
+func testConfig(t *testing.T) config.Config {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Daemon.DataDir = t.TempDir()
+	return cfg
+}
+
 func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, ":memory:")
@@ -271,12 +385,12 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	ticketRkey := "3lf4abcd12345"
 	commentRkey := "3lf4comm12345"
 	api, ticketURI := newFixtureAPI(ticketRkey, testAuthorDID, "bob.example.com")
-	api.editors[fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionComment, commentRkey)] = testOwnerDID
+	api.setComment(ticketURI, commentRkey, "bafycomm1", testOwnerDID, "@thimble.example.com walkthrough")
 
-	cfg := config.DefaultConfig()
-	cfg.Scope.Authors = []string{"bob.example.com"}
+	cfg := testConfig(t)
+	cfg.Scope.Authors = []string{testAuthorDID}
 	cfg.Mentions.Enabled = true
-	cfg.Mentions.Accounts = []string{"thimble.example.com"}
+	cfg.Mentions.Accounts = []string{testBotDID}
 	cfg.Mentions.Scope = config.MentionScopeConfigured
 	cfg.Mentions.AllowedCallers = config.CallersCollaborators
 
@@ -302,7 +416,7 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	d.Wait()
 
 	// Freeform @mention without an explicit command must be ignored outside the LLM layer.
-	api.editors[fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionComment, "3lf4freeform1")] = testOwnerDID
+	api.setComment(ticketURI, "3lf4freeform1", "bafycomm0", testOwnerDID, "@thimble.example.com please double-check the lock ordering")
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4freeform1", "bafycomm0", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -321,7 +435,9 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 		t.Fatalf("freeform @mention triggered review: ran %d reviews, want 1", len(runner.reviews))
 	}
 
-	// Explicit `@thimble.example.com walkthrough` command resumes the saved review session.
+	// Explicit `@thimble.example.com walkthrough` command resumes the saved review session
+	// without re-fetching prior comments.
+	hitsBeforeResume := api.listCommentsHits
 	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, commentRkey, "bafycomm1", map[string]any{
 		"$type": lex.CollectionComment,
 		"subject": map[string]any{
@@ -340,12 +456,17 @@ func TestDaemonHandlesNewPRDedupAndFollowUpMentionResume(t *testing.T) {
 	if len(runner.reviews) != 2 {
 		t.Fatalf("ran %d reviews, want 2", len(runner.reviews))
 	}
-	if runner.reviews[0].resumeID != "" || runner.reviews[0].reviewMeta.Trigger != scope.TriggerNewPR {
+	if api.listCommentsHits != hitsBeforeResume {
+		t.Fatalf("resumed review unexpectedly called ListComments (%d -> %d)", hitsBeforeResume, api.listCommentsHits)
+	}
+	if !runner.reviews[1].skipConversationSave {
+		t.Fatalf("walkthrough should set SkipConversationSave=true")
+	}
+	if runner.reviews[0].resumeID != "" || !strings.Contains(runner.reviews[0].prompt, "Trigger: New pull request opened.") {
 		t.Fatalf("unexpected first review: %+v", runner.reviews[0])
 	}
 	if runner.reviews[1].resumeID != "session-1" ||
-		runner.reviews[1].reviewMeta.Trigger != scope.TriggerMention ||
-		runner.reviews[1].reviewMeta.TriggerActor != "alice.example.com" ||
+		!strings.Contains(runner.reviews[1].prompt, "alice.example.com") ||
 		!strings.Contains(runner.reviews[1].prompt, "Command: `@thimble walkthrough`") {
 		t.Fatalf("unexpected second review: %+v", runner.reviews[1])
 	}
@@ -360,10 +481,10 @@ func TestDaemonSkipsDuplicateRound1PatchTrigger(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	ticketRkey := "3lf4dedup1234"
-	api, _ := newFixtureAPI(ticketRkey, testOwnerDID, "alice.example.com")
+	api, ticketURI := newFixtureAPI(ticketRkey, testOwnerDID, "alice.example.com")
 
-	cfg := config.DefaultConfig()
-	cfg.Scope.Owners = []string{"alice.example.com"}
+	cfg := testConfig(t)
+	cfg.Scope.Owners = []string{testOwnerDID}
 	cfg.Triggers.OnNewPR = true
 	cfg.Triggers.OnNewPatch = true
 
@@ -395,7 +516,15 @@ func TestDaemonSkipsDuplicateRound1PatchTrigger(t *testing.T) {
 		t.Fatalf("after round-1 duplicate patch: ran %d reviews, want 1", len(runner.reviews))
 	}
 
-	// Round-2 patch with new head2 triggers a resumed review.
+	// Round-2 patch confirmed in Bobbin patch list triggers a resumed review.
+	api.patches[ticketURI] = append([]tangledclient.PatchInfo{{
+		URI: "at://" + testRepoDID + "/" + lex.CollectionPatch + "/bafypatch2",
+		Patch: &tangled.ReviewPatch{
+			Ticket: ticketRkey,
+			Base:   &tangled.GitOid{Oid: testBaseOID},
+			Head:   &tangled.GitOid{Oid: testHead2OID},
+		},
+	}}, api.patches[ticketURI]...)
 	d.HandleEvent(ctx, commitEvent(lex.CollectionPatch, "bafypatch2", "bafypatch2", map[string]any{
 		"$type": lex.CollectionPatch, "ticket": ticketRkey,
 		"base": map[string]any{"oid": testBaseOID}, "head": map[string]any{"oid": testHead2OID},
@@ -417,8 +546,8 @@ func TestSubscribeJetstreamCursorModes(t *testing.T) {
 
 	api, _ := newFixtureAPI("rkey1", testOwnerDID, "alice.example.com")
 
-	cfgFailover := config.DefaultConfig()
-	cfgFailover.Scope.Owners = []string{"alice.example.com"}
+	cfgFailover := testConfig(t)
+	cfgFailover.Scope.Owners = []string{testOwnerDID}
 	d1, err := daemon.New(ctx, daemon.Dependencies{Config: cfgFailover, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: &fakeRunner{}})
 	if err != nil {
 		t.Fatal(err)
@@ -432,9 +561,9 @@ func TestSubscribeJetstreamCursorModes(t *testing.T) {
 		t.Fatalf("failover streamKey = %q, want jetstream-v2-time", key1)
 	}
 
-	cfgSingle := config.DefaultConfig()
+	cfgSingle := testConfig(t)
 	cfgSingle.Jetstream.FailoverHosts = nil
-	cfgSingle.Scope.Owners = []string{"alice.example.com"}
+	cfgSingle.Scope.Owners = []string{testOwnerDID}
 	d2, err := daemon.New(ctx, daemon.Dependencies{Config: cfgSingle, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: &fakeRunner{}})
 	if err != nil {
 		t.Fatal(err)
@@ -464,10 +593,14 @@ func (r *retryingFakeTangledAPI) RetryPendingAttestations(context.Context) (int,
 }
 
 func TestDaemonRunRetriesPendingAttestationsOnStartup(t *testing.T) {
-	// Compile-time check that tangledclient.Client satisfies Daemon.Run's retry interface.
-	var _ interface {
-		RetryPendingAttestations(context.Context) (int, int, []string, error)
-	} = (*tangledclient.Client)(nil)
+	// Compile-time checks that tangledclient.Client satisfies Daemon interfaces.
+	var (
+		_ daemon.TangledAPI         = (*tangledclient.Client)(nil)
+		_ daemon.SpindleOpener      = (*tangledclient.Client)(nil)
+		_ daemon.AttestationRetrier = (*tangledclient.Client)(nil)
+		_ daemon.WorktreeCleaner    = (*workspace.Manager)(nil)
+		_ daemon.WorkspacePruner    = (*workspace.Manager)(nil)
+	)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -484,17 +617,18 @@ func TestDaemonRunRetriesPendingAttestationsOnStartup(t *testing.T) {
 		onCall:         cancel,
 	}
 
-	cfg := config.DefaultConfig()
-	cfg.Scope.Owners = []string{"alice.example.com"}
+	cfg := testConfig(t)
+	cfg.Scope.Owners = []string{testOwnerDID}
 	cfg.Jetstream.Host = "127.0.0.1:1"
 	cfg.Jetstream.FailoverHosts = nil
 
 	d, err := daemon.New(ctx, daemon.Dependencies{
-		Config:    cfg,
-		Store:     st,
-		Tangled:   api,
-		Workspace: &fakeWorkspace{dir: t.TempDir()},
-		Runner:    &fakeRunner{},
+		Config:       cfg,
+		Store:        st,
+		Tangled:      api,
+		Attestations: api,
+		Workspace:    &fakeWorkspace{dir: t.TempDir()},
+		Runner:       &fakeRunner{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -519,8 +653,8 @@ func TestDaemonSkipsDuplicateNewPRAfterPatchFirstDelivery(t *testing.T) {
 	ticketRkey := "3lf4patchfirst"
 	api, _ := newFixtureAPI(ticketRkey, testOwnerDID, "alice.example.com")
 
-	cfg := config.DefaultConfig()
-	cfg.Scope.Owners = []string{"alice.example.com"}
+	cfg := testConfig(t)
+	cfg.Scope.Owners = []string{testOwnerDID}
 	cfg.Triggers.OnNewPR = true
 	cfg.Triggers.OnNewPatch = true
 
@@ -557,5 +691,156 @@ func TestDaemonSkipsDuplicateNewPRAfterPatchFirstDelivery(t *testing.T) {
 	}
 	if !strings.Contains(runner.reviews[0].prompt, "https://tangled.org/alice.example.com/widget/pulls/"+ticketRkey+"/0") {
 		t.Fatalf("expected Tangled diff base URL in prompt:\n%s", runner.reviews[0].prompt)
+	}
+}
+
+func TestDaemonSecurityAndDurabilityGuards(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ticketRkey := "88"
+	api, ticketURI := newFixtureAPI(ticketRkey, testAuthorDID, "bob.example.com")
+
+	cfg := testConfig(t)
+	cfg.Scope.Authors = []string{testAuthorDID}
+	cfg.Triggers.OnNewPR = true
+	cfg.Mentions.Enabled = true
+	cfg.Mentions.Accounts = []string{testBotDID}
+	cfg.Mentions.Scope = config.MentionScopeConfigured
+	cfg.Mentions.AllowedCallers = config.CallersCollaborators
+
+	// 1. Runner returning zero posted comments must fail ReviewOnce (never silent success).
+	noReceiptRunner := &fakeRunner{noReceipts: true}
+	dFail, err := daemon.New(ctx, daemon.Dependencies{
+		Config:           cfg,
+		Store:            st,
+		Tangled:          api,
+		Workspace:        &fakeWorkspace{dir: t.TempDir()},
+		Runner:           noReceiptRunner,
+		SkipScopeResolve: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dFail.ReviewOnce(ctx, testRepoDID, ticketRkey); !errors.Is(err, agent.ErrNoSubmission) {
+		t.Fatalf("ReviewOnce with no posted comments = %v, want ErrNoSubmission", err)
+	}
+
+	// 2. Prepared workspace head mismatch must fail ReviewOnce.
+	dMismatch, err := daemon.New(ctx, daemon.Dependencies{
+		Config:           cfg,
+		Store:            st,
+		Tangled:          api,
+		Workspace:        &fakeWorkspace{dir: t.TempDir(), overrideHead: "1111111111111111111111111111111111111111"},
+		Runner:           &fakeRunner{},
+		SkipScopeResolve: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dMismatch.ReviewOnce(ctx, testRepoDID, ticketRkey); err == nil || !strings.Contains(err.Error(), "does not match requested patch head") {
+		t.Fatalf("expected head mismatch error, got %v", err)
+	}
+
+	// 3. Unverified RepoDeclaration must NOT poison repo_cache.
+	runner := &fakeRunner{}
+	d, err := daemon.New(ctx, daemon.Dependencies{
+		Config: cfg, Store: st, Tangled: api, Workspace: &fakeWorkspace{dir: t.TempDir()}, Runner: runner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofDecl := &jetstream.Event{
+		DID:  "did:plc:attacker111111111111111",
+		Kind: jetstream.KindCommit,
+		Commit: &jetstream.Commit{
+			Operation:  jetstream.OpCreate,
+			Collection: lex.CollectionRepoDeclaration,
+			Rkey:       "hijacked-fork",
+			CID:        "bafyspoofdecl",
+			Record: map[string]any{
+				"$type":     lex.CollectionRepoDeclaration,
+				"repo":      "did:plc:victimfork1111111111111",
+				"createdAt": "2026-12-05T12:00:00Z",
+			},
+		},
+	}
+	d.HandleEvent(ctx, spoofDecl)
+	if _, err := st.GetRepo(ctx, "did:plc:victimfork1111111111111"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unverified repo declaration polluted repo_cache: err=%v", err)
+	}
+
+	// 4. CID mismatch on comment editor must skip superseded version.
+	mismatchURI := "at://" + testRepoDID + "/" + lex.CollectionComment + "/3lf4cidmis"
+	api.editors[mismatchURI] = testOwnerDID
+	api.editorCIDs[mismatchURI] = "bafynewer-cid"
+	d.HandleEvent(ctx, commitEvent(lex.CollectionComment, "3lf4cidmis", "bafyolder-cid", map[string]any{
+		"$type": lex.CollectionComment,
+		"subject": map[string]any{
+			"$type": "com.atproto.repo.strongRef",
+			"uri":   ticketURI,
+			"cid":   "bafyticket1",
+		},
+		"body": map[string]any{
+			"$type": "org.tangled.markup.markdown",
+			"text":  "@thimble.example.com pause",
+		},
+		"createdAt": "2026-12-05T12:00:00Z",
+	}))
+	d.Wait()
+	if _, err := st.GetPRSession(ctx, ticketURI); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("CID-mismatched comment unexpectedly paused PR: err=%v", err)
+	}
+
+	// 5. Adjacent-version PR-body command transition:
+	//    v1 "@thimble pause" -> pauses
+	//    v2 title edit keeping "@thimble pause" -> deduplicated
+	//    v3 remove "@thimble pause" -> clears stored command
+	//    v4 restore "@thimble pause" -> runs again (new transition)
+	ticketUpdate := func(rev, cid, title, body string) *jetstream.Event {
+		ev := commitEvent(lex.CollectionTicket, ticketRkey, cid, map[string]any{
+			"$type":        lex.CollectionTicket,
+			"title":        map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": title},
+			"body":         map[string]any{"$type": "org.tangled.markup.markdown", "text": body},
+			"state":        "open",
+			"targetBranch": "main",
+			"createdAt":    "2026-12-05T12:00:00Z",
+		})
+		ev.Commit.Operation = jetstream.OpUpdate
+		ev.Commit.Rev = rev
+		api.tickets[ticketURI].Cid = cid
+		api.tickets[ticketURI].Body = &tangled.TrackDefs_TicketViewDetailed_Body{
+			MarkupMarkdown: &tangled.MarkupMarkdown{Text: body},
+		}
+		api.editors[ticketURI] = testOwnerDID
+		api.editorCIDs[ticketURI] = cid
+		return ev
+	}
+
+	d.HandleEvent(ctx, ticketUpdate("3lf4abc000001", "bafyt-v1", "Fix race", "@thimble.example.com pause"))
+	d.Wait()
+	if len(api.postedComments) != 1 {
+		t.Fatalf("v1 pause expected 1 confirmation, got %d", len(api.postedComments))
+	}
+
+	// Title-only edit keeping the same body command must NOT re-trigger.
+	d.HandleEvent(ctx, ticketUpdate("3lf4abc000002", "bafyt-v2", "Fix race (updated title)", "@thimble.example.com pause"))
+	d.Wait()
+	if len(api.postedComments) != 1 {
+		t.Fatalf("v2 title-only edit unexpectedly re-triggered pause: confirmations=%d", len(api.postedComments))
+	}
+
+	// Removing command clears tracked state, then restoring identical bytes
+	// (same CID bafyt-v1 at a new commit rev) triggers again.
+	d.HandleEvent(ctx, ticketUpdate("3lf4abc000003", "bafyt-v3", "Fix race", "No command anymore"))
+	d.Wait()
+	d.HandleEvent(ctx, ticketUpdate("3lf4abc000004", "bafyt-v1", "Fix race", "@thimble.example.com pause"))
+	d.Wait()
+	if len(api.postedComments) != 2 {
+		t.Fatalf("v4 restored pause expected 2 confirmations, got %d", len(api.postedComments))
 	}
 }

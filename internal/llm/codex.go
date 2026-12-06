@@ -1,4 +1,4 @@
-package agent
+package llm
 
 import (
 	"bufio"
@@ -26,7 +26,7 @@ const (
 // the Codex backend. *codexauth.TokenManager implements this interface.
 type CodexTokenSource interface {
 	AccessToken(ctx context.Context) (accessToken string, accountID string, err error)
-	ForceRefresh(ctx context.Context) (accessToken string, accountID string, err error)
+	ForceRefresh(ctx context.Context, rejectedAccessToken, rejectedAccountID string) (accessToken string, accountID string, err error)
 }
 
 type codexAPIError struct {
@@ -57,7 +57,7 @@ func NewCodexProvider(tokens CodexTokenSource, baseURL string, httpClient *http.
 		baseURL = defaultCodexBaseURL
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+		httpClient = newProviderClient(0)
 	}
 	return &CodexProvider{
 		tokens:     tokens,
@@ -95,21 +95,11 @@ func (p *CodexProvider) Chat(ctx context.Context, req ChatRequest) (ChatResponse
 
 	endpoint := p.endpointURL()
 	refreshed := false
-	var (
-		lastErr   error
-		nextDelay time.Duration
-	)
 
-	for attempt := 0; attempt < maxRetryAttempts; attempt++ {
-		if attempt > 0 && nextDelay > 0 {
-			if err := sleepCtx(ctx, nextDelay); err != nil {
-				return ChatResponse{}, err
-			}
-		}
-
+	return retryLoop(ctx, maxRetryAttempts, func(ctx context.Context, attempt int) (ChatResponse, retryDecision, error) {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
-			return ChatResponse{}, fmt.Errorf("build codex request: %w", err)
+			return ChatResponse{}, retryDecision{}, fmt.Errorf("build codex request: %w", err)
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+token)
 		httpReq.Header.Set("chatgpt-account-id", accountID)
@@ -124,64 +114,68 @@ func (p *CodexProvider) Chat(ctx context.Context, req ChatRequest) (ChatResponse
 
 		resp, err := p.httpClient.Do(httpReq)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ChatResponse{}, ctx.Err()
-			}
-			lastErr = err
-			nextDelay = retryDelay(attempt+1, nil)
-			continue
+			return ChatResponse{}, retryDecision{
+				Retryable:      true,
+				Delay:          retryDelay(attempt, nil),
+				ConsumeAttempt: true,
+			}, err
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized && !refreshed {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			refreshed = true
-			newTok, newAcct, rerr := p.tokens.ForceRefresh(ctx)
+			newTok, newAcct, rerr := p.tokens.ForceRefresh(ctx, token, accountID)
 			if rerr != nil {
-				return ChatResponse{}, fmt.Errorf("codex 401 refresh failed: %w", rerr)
+				return ChatResponse{}, retryDecision{}, fmt.Errorf("codex 401 refresh failed: %w", rerr)
 			}
 			token, accountID = newTok, newAcct
-			nextDelay = 0
-			attempt-- // Do not consume a transient retry attempt for a one-time 401 refresh.
-			continue
+			return ChatResponse{}, retryDecision{
+				Retryable:      true,
+				Delay:          0,
+				ConsumeAttempt: false,
+			}, errors.New("codex 401 unauthorized; refreshed credentials")
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 			_ = resp.Body.Close()
 
-			apiErr := classifyCodexHTTPError(resp.StatusCode, errBody, resp.Header, attempt+1)
-			if apiErr.Retryable {
-				lastErr = apiErr
-				nextDelay = apiErr.RetryAfter
-				continue
-			}
-			return ChatResponse{}, apiErr
+			apiErr := classifyCodexHTTPError(resp.StatusCode, errBody, resp.Header, attempt)
+			return ChatResponse{}, retryDecision{
+				Retryable:      apiErr.Retryable,
+				Delay:          apiErr.RetryAfter,
+				ConsumeAttempt: true,
+			}, apiErr
 		}
 
-		chatResp, parseErr := parseCodexSSE(io.LimitReader(resp.Body, maxCodexSSEBytes), attempt+1)
+		chatResp, parseErr := parseCodexSSE(io.LimitReader(resp.Body, maxCodexSSEBytes))
 		_ = resp.Body.Close()
 		if parseErr != nil {
 			var apiErr *codexAPIError
 			if errors.As(parseErr, &apiErr) && apiErr.Retryable {
-				lastErr = apiErr
-				nextDelay = apiErr.RetryAfter
-				continue
+				delay := apiErr.RetryAfter
+				if delay <= 0 {
+					delay = retryDelay(attempt, nil)
+				}
+				return ChatResponse{}, retryDecision{
+					Retryable:      true,
+					Delay:          delay,
+					ConsumeAttempt: true,
+				}, apiErr
 			}
-			return ChatResponse{}, parseErr
+			return ChatResponse{}, retryDecision{}, parseErr
 		}
 		if strings.TrimSpace(chatResp.Model) == "" {
 			chatResp.Model = req.Model
 		}
-		return chatResp, nil
-	}
-
-	if lastErr != nil {
-		return ChatResponse{}, lastErr
-	}
-	return ChatResponse{}, errors.New("codex request failed after retries")
+		return chatResp, retryDecision{}, nil
+	})
 }
 
+// encodeCodexRequest serializes ChatRequest into the Codex Responses wire
+// payload. Note: ChatGPT's Codex backend rejects max_output_tokens, so
+// req.MaxTokens is intentionally omitted.
 func encodeCodexRequest(sessionID string, req ChatRequest) ([]byte, error) {
 	input := make([]any, 0, len(req.Messages)+1)
 	if strings.TrimSpace(req.System) != "" {
@@ -289,7 +283,7 @@ func encodeCodexRequest(sessionID string, req ChatRequest) ([]byte, error) {
 	return json.Marshal(body)
 }
 
-func parseCodexSSE(r io.Reader, attempt int) (ChatResponse, error) {
+func parseCodexSSE(r io.Reader) (ChatResponse, error) {
 	reader := bufio.NewReaderSize(r, 64*1024)
 	var (
 		dataLines   []string
@@ -317,21 +311,21 @@ func parseCodexSSE(r io.Reader, attempt int) (ChatResponse, error) {
 			Message  string                `json:"message"`
 		}
 		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
-			return nil // Ignore non-JSON keepalive frames.
+			return fmt.Errorf("codex SSE protocol error: invalid JSON event: %w", err)
 		}
 
 		switch ev.Type {
 		case "response.output_item.done":
-			if len(ev.Item) > 0 {
-				cp := make(json.RawMessage, len(ev.Item))
-				copy(cp, ev.Item)
-				fallbackOut = append(fallbackOut, cp)
+			if len(bytes.TrimSpace(ev.Item)) == 0 {
+				return errors.New("codex SSE protocol error: response.output_item.done missing item")
 			}
+			fallbackOut = append(fallbackOut, ev.Item)
 		case "response.completed":
-			if ev.Response != nil {
-				completed = ev.Response
-				terminal = true
+			if ev.Response == nil {
+				return errors.New("codex SSE protocol error: response.completed missing response payload")
 			}
+			completed = ev.Response
+			terminal = true
 		case "response.incomplete":
 			reason := "unknown"
 			if ev.Response != nil && ev.Response.IncompleteDetails != nil && strings.TrimSpace(ev.Response.IncompleteDetails.Reason) != "" {
@@ -343,17 +337,17 @@ func parseCodexSSE(r io.Reader, attempt int) (ChatResponse, error) {
 			}
 		case "response.failed":
 			if ev.Response != nil && ev.Response.Error != nil {
-				return classifyCodexStreamError(ev.Response.Error, attempt)
+				return classifyCodexStreamError(ev.Response.Error)
 			}
 			return &codexAPIError{Retryable: false, Message: "codex response failed"}
 		case "error":
 			if ev.Error != nil {
-				return classifyCodexStreamError(ev.Error, attempt)
+				return classifyCodexStreamError(ev.Error)
 			}
 			return classifyCodexStreamError(&codexStreamError{
 				Code:    ev.Code,
 				Message: ev.Message,
-			}, attempt)
+			})
 		}
 		return nil
 	}
@@ -361,14 +355,17 @@ func parseCodexSSE(r io.Reader, attempt int) (ChatResponse, error) {
 	for {
 		line, err := reader.ReadString('\n')
 		trimmed := strings.TrimRight(line, "\r\n")
-		if trimmed == "" {
+		switch {
+		case trimmed == "":
 			if ferr := flush(); ferr != nil {
 				return ChatResponse{}, ferr
 			}
 			if terminal {
-				break
+				goto done
 			}
-		} else if strings.HasPrefix(trimmed, "data:") {
+		case strings.HasPrefix(trimmed, ":"):
+			// SSE comment / keepalive line.
+		case strings.HasPrefix(trimmed, "data:"):
 			val := strings.TrimPrefix(trimmed, "data:")
 			val = strings.TrimPrefix(val, " ")
 			dataLines = append(dataLines, val)
@@ -381,12 +378,19 @@ func parseCodexSSE(r io.Reader, attempt int) (ChatResponse, error) {
 				}
 				break
 			}
-			return ChatResponse{}, fmt.Errorf("read codex SSE stream: %w", err)
+			return ChatResponse{}, &codexAPIError{
+				Retryable: true,
+				Message:   fmt.Sprintf("read codex SSE stream: %v", err),
+			}
 		}
 	}
 
+done:
 	if !terminal || completed == nil {
-		return ChatResponse{}, errors.New("codex stream ended without response.completed event")
+		return ChatResponse{}, &codexAPIError{
+			Retryable: true,
+			Message:   "codex stream ended without response.completed event",
+		}
 	}
 
 	outputItems := completed.Output
@@ -445,7 +449,7 @@ func decodeCodexOutputItems(items []json.RawMessage) ([]ContentBlock, bool, erro
 		blocks      []ContentBlock
 		hasToolCall bool
 	)
-	for _, raw := range items {
+	for i, raw := range items {
 		var head struct {
 			Type             string `json:"type"`
 			Status           string `json:"status"`
@@ -460,7 +464,7 @@ func decodeCodexOutputItems(items []json.RawMessage) ([]ContentBlock, bool, erro
 			} `json:"content"`
 		}
 		if err := json.Unmarshal(raw, &head); err != nil {
-			continue
+			return nil, false, fmt.Errorf("codex output item %d is malformed JSON: %w", i, err)
 		}
 
 		switch head.Type {
@@ -540,7 +544,7 @@ func classifyCodexHTTPError(status int, body []byte, hdr http.Header, attempt in
 	}
 }
 
-func classifyCodexStreamError(e *codexStreamError, attempt int) *codexAPIError {
+func classifyCodexStreamError(e *codexStreamError) *codexAPIError {
 	if e == nil {
 		return &codexAPIError{Retryable: false, Message: "codex stream error"}
 	}
@@ -561,12 +565,16 @@ func classifyCodexStreamError(e *codexStreamError, attempt int) *codexAPIError {
 			Message:   fmt.Sprintf("codex usage limit reached: %s", msg),
 		}
 	case errType == "rate_limit_exceeded" || code == "rate_limit_exceeded":
-		return classifyCodexRateLimit(errType, code, msg, e.ResetsInSeconds, attempt, nil)
-	case code == "server_error" || code == "overloaded":
+		return classifyCodexRateLimit(errType, code, msg, e.ResetsInSeconds, 1, nil)
+	case code == "server_error" || code == "overloaded" || code == "server_is_overloaded" || code == "slow_down" ||
+		errType == "server_is_overloaded" || errType == "slow_down":
+		label := code
+		if label == "" {
+			label = errType
+		}
 		return &codexAPIError{
-			Retryable:  true,
-			RetryAfter: retryDelay(attempt, nil),
-			Message:    fmt.Sprintf("codex transient stream error (%s): %s", code, msg),
+			Retryable: true,
+			Message:   fmt.Sprintf("codex transient stream error (%s): %s", label, msg),
 		}
 	default:
 		if code != "" {

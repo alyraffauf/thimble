@@ -43,9 +43,9 @@ type PipelineLogEvent struct {
 }
 
 // LogCollectionOptions bounds how many log events, bytes, and seconds CollectLogs gathers.
-// When Tail is true, CollectLogs retains a rolling tail of the most recent
-// events within MaxEvents and MaxBytes while capping total streamed volume with
-// MaxReadEvents and MaxReadBytes.
+// MaxEvents and MaxBytes bound the retained JSON output. MaxReadEvents and
+// MaxReadBytes bound total raw WebSocket frames and wire bytes read in both
+// head and tail modes (including skipped unknown frames).
 type LogCollectionOptions struct {
 	Workflows     []string
 	MaxEvents     int
@@ -56,7 +56,7 @@ type LogCollectionOptions struct {
 	Timeout       time.Duration
 }
 
-// LogCollectionResult is returned by CollectLogs for MCP callers.
+// LogCollectionResult is returned by CollectLogs for callers.
 type LogCollectionResult struct {
 	Events      []PipelineLogEvent `json:"events"`
 	EventCount  int                `json:"event_count"`
@@ -68,7 +68,7 @@ type LogCollectionResult struct {
 }
 
 // CollectLogs streams CBOR pipeline log events over WebSocket until the stream
-// finishes, the timeout elapses, or maxEvents / maxBytes limits are reached.
+// finishes, the timeout elapses, or output / read limits are reached.
 func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, opts LogCollectionOptions) (*LogCollectionResult, error) {
 	maxEvents := opts.MaxEvents
 	if maxEvents <= 0 {
@@ -115,14 +115,14 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 	}
 
 	var (
-		retainedSizes []int
-		retainedBytes int
-		totalEvents   int
-		totalBytes    int
+		retainedSizes  []int
+		retainedBytes  int
+		totalFrames    int
+		totalWireBytes int
 	)
 
 	for {
-		_, data, err := conn.Read(streamCtx)
+		msgType, data, err := conn.Read(streamCtx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -144,12 +144,41 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 			}
 			return nil, fmt.Errorf("read pipeline log stream: %w", err)
 		}
+		if msgType != websocket.MessageBinary {
+			return nil, fmt.Errorf("read pipeline log stream: expected binary frame, got %s", msgType.String())
+		}
+
+		// Account for every raw frame and wire byte before decoding so unknown
+		// frames and both head/tail modes honor the stream read budgets.
+		totalFrames++
+		totalWireBytes += len(data)
+		result.BytesRead = totalWireBytes
+		if totalWireBytes > maxReadBytes {
+			result.Truncated = true
+			result.StopReason = "max_read_bytes"
+			break
+		}
+		if totalFrames > maxReadEvents {
+			result.Truncated = true
+			result.StopReason = "max_read_events"
+			break
+		}
 
 		event, err := DecodeLogEvent(data)
 		if err != nil {
 			return nil, err
 		}
 		if event == nil {
+			if totalWireBytes >= maxReadBytes {
+				result.Truncated = true
+				result.StopReason = "max_read_bytes"
+				break
+			}
+			if totalFrames >= maxReadEvents {
+				result.Truncated = true
+				result.StopReason = "max_read_events"
+				break
+			}
 			continue
 		}
 
@@ -160,10 +189,9 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 		evBytes := len(encoded)
 
 		if opts.Tail {
-			totalEvents++
-			totalBytes += evBytes
 			if evBytes <= maxBytes {
 				for len(result.Events) > 0 && (len(result.Events) >= maxEvents || retainedBytes+evBytes > maxBytes) {
+					result.Events[0] = PipelineLogEvent{}
 					result.Events = result.Events[1:]
 					retainedBytes -= retainedSizes[0]
 					retainedSizes = retainedSizes[1:]
@@ -175,13 +203,12 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 			} else {
 				result.Truncated = true
 			}
-			result.BytesRead = retainedBytes
-			if totalBytes >= maxReadBytes {
+			if totalWireBytes >= maxReadBytes {
 				result.Truncated = true
 				result.StopReason = "max_read_bytes"
 				break
 			}
-			if totalEvents >= maxReadEvents {
+			if totalFrames >= maxReadEvents {
 				result.Truncated = true
 				result.StopReason = "max_read_events"
 				break
@@ -189,16 +216,26 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 			continue
 		}
 
-		if result.BytesRead+evBytes > maxBytes {
+		if retainedBytes+evBytes > maxBytes {
 			result.Truncated = true
 			result.StopReason = "max_bytes"
 			break
 		}
 		result.Events = append(result.Events, *event)
-		result.BytesRead += evBytes
+		retainedBytes += evBytes
 		if len(result.Events) >= maxEvents {
 			result.Truncated = true
 			result.StopReason = "max_events"
+			break
+		}
+		if totalWireBytes >= maxReadBytes {
+			result.Truncated = true
+			result.StopReason = "max_read_bytes"
+			break
+		}
+		if totalFrames >= maxReadEvents {
+			result.Truncated = true
+			result.StopReason = "max_read_events"
 			break
 		}
 	}

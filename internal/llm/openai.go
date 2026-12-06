@@ -1,4 +1,4 @@
-package agent
+package llm
 
 import (
 	"context"
@@ -27,7 +27,7 @@ type OpenAIProvider struct {
 // NewOpenAIProvider constructs an OpenAI-compatible Chat Completions provider.
 func NewOpenAIProvider(name, apiKey, baseURL string, client *http.Client) *OpenAIProvider {
 	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
+		client = newProviderClient(defaultHTTPTimeout)
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -89,10 +89,32 @@ type openAIRequest struct {
 	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
 }
 
+type openAIError struct {
+	Code    any    `json:"code"`
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+func (e *openAIError) format(provider string) error {
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" {
+		msg = "provider returned an error payload"
+	}
+	if strings.TrimSpace(e.Type) != "" {
+		return fmt.Errorf("%s error (%s): %s", provider, strings.TrimSpace(e.Type), msg)
+	}
+	if e.Code != nil {
+		return fmt.Errorf("%s error (%v): %s", provider, e.Code, msg)
+	}
+	return fmt.Errorf("%s error: %s", provider, msg)
+}
+
 type openAIResponse struct {
-	Model   string `json:"model"`
+	Model   string       `json:"model"`
+	Error   *openAIError `json:"error,omitempty"`
 	Choices []struct {
-		FinishReason string `json:"finish_reason"`
+		FinishReason string       `json:"finish_reason"`
+		Error        *openAIError `json:"error,omitempty"`
 		Message      struct {
 			Role      string           `json:"role"`
 			Content   string           `json:"content"`
@@ -178,11 +200,20 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req ChatRequest) (ChatRespons
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return ChatResponse{}, fmt.Errorf("decode %s response: %w", p.name, err)
 	}
+	if parsed.Error != nil {
+		return ChatResponse{}, parsed.Error.format(p.name)
+	}
 	if len(parsed.Choices) == 0 {
 		return ChatResponse{}, fmt.Errorf("%s response returned no choices", p.name)
 	}
 
 	choice := parsed.Choices[0]
+	if choice.Error != nil {
+		return ChatResponse{}, choice.Error.format(p.name)
+	}
+	if choice.FinishReason == "error" {
+		return ChatResponse{}, fmt.Errorf("%s response choice finished with error", p.name)
+	}
 	blocks := make([]ContentBlock, 0, 1+len(choice.Message.ToolCalls))
 	if choice.Message.Content != "" {
 		blocks = append(blocks, ContentBlock{
@@ -191,30 +222,24 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req ChatRequest) (ChatRespons
 		})
 	}
 	for _, tc := range choice.Message.ToolCalls {
-		args := strings.TrimSpace(tc.Function.Arguments)
-		if args == "" {
-			args = "{}"
-		}
-		if !json.Valid([]byte(args)) {
-			// Preserve raw invalid arguments as a JSON string wrapper so tool
-			// dispatch returns a clear error the model can fix on the next turn.
-			quoted, _ := json.Marshal(map[string]string{"_invalid_json": args})
-			args = string(quoted)
-		}
+		in, inErr := normalizeToolObjectInput(tc.Function.Arguments)
 		blocks = append(blocks, ContentBlock{
-			Type:  BlockToolUse,
-			ID:    tc.ID,
-			Name:  tc.Function.Name,
-			Input: json.RawMessage(args),
+			Type:       BlockToolUse,
+			ID:         strings.TrimSpace(tc.ID),
+			Name:       strings.TrimSpace(tc.Function.Name),
+			Input:      in,
+			InputError: inErr,
 		})
 	}
 
+	// Preserve StopMaxTokens when the model hit the output token limit even if
+	// partial tool_calls were emitted, so callers never execute truncated calls.
 	stop := StopEndTurn
 	switch {
-	case len(choice.Message.ToolCalls) > 0 || choice.FinishReason == "tool_calls":
-		stop = StopToolUse
 	case choice.FinishReason == "length":
 		stop = StopMaxTokens
+	case len(choice.Message.ToolCalls) > 0 || choice.FinishReason == "tool_calls":
+		stop = StopToolUse
 	}
 
 	return ChatResponse{

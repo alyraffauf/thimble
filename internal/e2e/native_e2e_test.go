@@ -1,23 +1,28 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/alyraffauf/thimble/internal/agent"
+	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/cli"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/llm"
 )
 
 func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	ctx := context.Background()
 	env := newTangledEnv(t)
-	defer env.close()
 
 	dataDir := t.TempDir()
 
@@ -209,7 +214,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 			})
 		}
 	}))
-	defer llmSrv.Close()
+	t.Cleanup(llmSrv.Close)
 
 	agentCfg := config.AgentConfig{
 		Provider:       config.ProviderAnthropic,
@@ -219,7 +224,7 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 		MaxTokens:      2048,
 		ResumeSessions: true,
 	}
-	provider := agent.NewAnthropicProvider("sk-ant-e2e", llmSrv.URL, llmSrv.Client())
+	provider := llm.NewAnthropicProvider("sk-ant-e2e", llmSrv.URL, llmSrv.Client())
 	d, st, _ := env.buildStack(ctx, dataDir, agentCfg, provider)
 
 	// --- Step 1: PR ticket created on Jetstream -> full fork checkout + review + Knot/PDS/Bobbin write ---
@@ -280,6 +285,9 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 
 	if atts := env.snapshotAttestations(); len(atts) != 1 || atts[0] != c1.ReceiptURI {
 		t.Fatalf("attestations = %v, want [%s]", atts, c1.ReceiptURI)
+	}
+	if awaited := env.snapshotAwaitedURIs(); len(awaited) != 1 || awaited[0] != c1.ReceiptURI {
+		t.Fatalf("awaited URIs = %v, want [%s]", awaited, c1.ReceiptURI)
 	}
 
 	// --- Step 2: Companion round-1 patch event with same head1OID must be skipped ---
@@ -357,44 +365,19 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close store before restart: %v", err)
 	}
-	d2, st2, tclient2 := env.buildStack(ctx, dataDir, agentCfg, provider)
-	defer func() { _ = st2.Close() }()
+	d2, _, tclient2 := env.buildStack(ctx, dataDir, agentCfg, provider)
 
 	// 4a. Non-collaborator @mention command must be rejected before calling LLM.
-	env.recordCommentEditor("3lf4strang001", strangerDID)
-	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4strang001", cidMention, map[string]any{
-		"$type": lex.CollectionComment,
-		"subject": map[string]any{
-			"$type": "com.atproto.repo.strongRef",
-			"uri":   env.ticketURI(),
-			"cid":   cidTicket,
-		},
-		"body": map[string]any{
-			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " review",
-		},
-		"createdAt": "2026-12-05T09:15:00Z",
-	}))
+	strangerRec := env.addMentionComment("3lf4strang001", cidMention, strangerDID, "@"+botHandle+" review", "2026-12-05T09:15:00Z")
+	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4strang001", cidMention, strangerRec))
 	d2.Wait()
 	if got := len(env.snapshotPosted()); got != 2 {
 		t.Fatalf("unauthorized @mention posted a comment: total=%d, want 2", got)
 	}
 
 	// 4b. Collaborator @mention walkthrough command resumes persisted SQLite conversation across the restart.
-	env.recordCommentEditor("3lf4collab001", collabDID)
-	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4collab001", cidMention, map[string]any{
-		"$type": lex.CollectionComment,
-		"subject": map[string]any{
-			"$type": "com.atproto.repo.strongRef",
-			"uri":   env.ticketURI(),
-			"cid":   cidTicket,
-		},
-		"body": map[string]any{
-			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " walkthrough",
-		},
-		"createdAt": "2026-12-05T09:20:00Z",
-	}))
+	collabRec1 := env.addMentionComment("3lf4collab001", cidMention, collabDID, "@"+botHandle+" walkthrough", "2026-12-05T09:20:00Z")
+	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4collab001", cidMention, collabRec1))
 	d2.Wait()
 
 	posted = env.snapshotPosted()
@@ -427,27 +410,15 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 
 	// --- Step 5: PDS attestation outage queues to disk; recovery retries and drains queue ---
 	env.failAttest.Store(true)
-	env.recordCommentEditor("3lf4collab002", collabDID)
-	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4collab002", cidComm4, map[string]any{
-		"$type": lex.CollectionComment,
-		"subject": map[string]any{
-			"$type": "com.atproto.repo.strongRef",
-			"uri":   env.ticketURI(),
-			"cid":   cidTicket,
-		},
-		"body": map[string]any{
-			"$type": "org.tangled.markup.markdown",
-			"text":  "@" + botHandle + " walkthrough",
-		},
-		"createdAt": "2026-12-05T09:25:00Z",
-	}))
+	collabRec2 := env.addMentionComment("3lf4collab002", cidComm4, collabDID, "@"+botHandle+" walkthrough", "2026-12-05T09:25:00Z")
+	d2.HandleEvent(ctx, makeCommitEvent(lex.CollectionComment, "3lf4collab002", cidComm4, collabRec2))
 	d2.Wait()
 
 	posted = env.snapshotPosted()
 	if len(posted) != 4 {
 		t.Fatalf("after outage mention: posted = %d, want 4", len(posted))
 	}
-	pending, _, err := tclient2.ListPendingAttestations()
+	pending, _, err := tclient2.ListPendingAttestations(ctx)
 	if err != nil {
 		t.Fatalf("ListPendingAttestations: %v", err)
 	}
@@ -464,12 +435,14 @@ func TestEndToEndPRLifecycleNewPRPatchUpdateRestartAndMention(t *testing.T) {
 	if atts := env.snapshotAttestations(); len(atts) != 4 {
 		t.Fatalf("total submitted attestations = %d, want 4", len(atts))
 	}
+	if awaited := env.snapshotAwaitedURIs(); len(awaited) != 4 {
+		t.Fatalf("awaited URIs count = %d, want 4 (%v)", len(awaited), awaited)
+	}
 }
 
 func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 	ctx := context.Background()
 	env := newTangledEnv(t)
-	defer env.close()
 
 	var (
 		mu   sync.Mutex
@@ -571,9 +544,8 @@ func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 			})
 		}
 	}))
-	defer openaiSrv.Close()
+	t.Cleanup(openaiSrv.Close)
 
-	t.Setenv("OPENAI_API_KEY", "")
 	agentCfg := config.AgentConfig{
 		Provider:       config.ProviderOpenAI,
 		Model:          "qwen2.5-coder:32b",
@@ -582,13 +554,12 @@ func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 		MaxTokens:      2048,
 		ResumeSessions: true,
 	}
-	provider, err := agent.NewProvider(agentCfg, agent.ProviderOptions{HTTPClient: openaiSrv.Client()})
+	provider, err := llm.NewProvider(agentCfg, llm.ProviderOptions{HTTPClient: openaiSrv.Client()})
 	if err != nil {
-		t.Fatalf("agent.NewProvider: %v", err)
+		t.Fatalf("llm.NewProvider: %v", err)
 	}
 
-	d, st, _ := env.buildStack(ctx, t.TempDir(), agentCfg, provider)
-	defer func() { _ = st.Close() }()
+	d, _, _ := env.buildStack(ctx, t.TempDir(), agentCfg, provider)
 
 	if err := d.ReviewOnce(ctx, ownerHandle+"/"+repoSlug, ticketRkey); err != nil {
 		t.Fatalf("ReviewOnce() error = %v", err)
@@ -609,5 +580,187 @@ func TestEndToEndReviewOnceOpenAICompatible(t *testing.T) {
 		if !strings.Contains(posted[0].Body, want) {
 			t.Fatalf("OpenAI review comment missing %q:\n%s", want, posted[0].Body)
 		}
+	}
+}
+
+// TestEndToEndCLIReviewAndAttestations exercises the real production Cobra CLI
+// startup wiring (`config validate --resolve`, `review`, `auth attestations
+// list`, and `auth attestations retry`) with a handle-configured headless
+// account against the local fake Tangled + Anthropic stack.
+func TestEndToEndCLIReviewAndAttestations(t *testing.T) {
+	ctx := context.Background()
+	env := newTangledEnv(t)
+
+	var (
+		llmMu   sync.Mutex
+		llmStep int
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "sk-ant-cli-e2e" {
+			http.Error(w, "unexpected api key", http.StatusUnauthorized)
+			return
+		}
+		llmMu.Lock()
+		llmStep++
+		step := llmStep
+		llmMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if step == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "msg_cli_1",
+				"model":       "claude-sonnet-4-5-20250929",
+				"stop_reason": "tool_use",
+				"content": []map[string]any{{
+					"type": "tool_use",
+					"id":   "tu_cli_post",
+					"name": "comment_on_pull_request",
+					"input": map[string]any{
+						"repo":           ownerHandle + "/" + repoSlug,
+						"rkey":           ticketRkey,
+						"review_summary": "CLI startup E2E: guard against `b == 0` in `Ratio`.",
+						"findings": []map[string]any{{
+							"category": "Bug",
+							"file":     "calc.go",
+							"line":     8,
+							"headline": "Divide by zero when b == 0.",
+							"details":  "Return early when b == 0.",
+						}},
+						"verdict": "Needs changes",
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          "msg_cli_2",
+			"model":       "claude-sonnet-4-5-20250929",
+			"stop_reason": "end_turn",
+			"content":     []map[string]any{{"type": "text", "text": "Done."}},
+		})
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	dataDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgTOML := fmt.Sprintf(`
+[daemon]
+data_dir = %q
+concurrency = 2
+
+[tangled]
+appview_url = %q
+git_host = %q
+
+[scope]
+owners = [%q]
+repos = [%q]
+
+[agent]
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+base_url = %q
+max_turns = 4
+max_tokens = 1024
+`, dataDir, env.bobbinSrv.URL, env.gitHTTPURL(), ownerDID, ownerDID+"/"+repoSlug, llmSrv.URL)
+	writeFile(t, cfgPath, cfgTOML)
+
+	// Scrub any ambient THIMBLE_* env vars from the developer's shell so Viper
+	// reads only the test's explicit config and env overrides.
+	for _, entry := range os.Environ() {
+		if key, _, ok := strings.Cut(entry, "="); ok && strings.HasPrefix(key, "THIMBLE_") {
+			t.Setenv(key, "")
+		}
+	}
+
+	// Configure headless auth using a handle (not a raw DID) to exercise
+	// handle -> DID resolution across CLI review and attestation commands.
+	t.Setenv(atpauth.EnvAccountVar, botHandle)
+	t.Setenv(atpauth.EnvAppPasswordVar, "e2e-app-password")
+	t.Setenv(atpauth.EnvAppPasswordFileVar, "")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-cli-e2e")
+
+	runCLI := func(args ...string) (string, string, error) {
+		cmd := cli.NewRootCmdWithOptions(cli.Options{
+			HTTPClient:            env.bobbinSrv.Client(),
+			Directory:             env.dir,
+			AllowInsecureLoopback: true,
+		})
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs(append([]string{"--config", cfgPath}, args...))
+		err := cmd.ExecuteContext(ctx)
+		return stdout.String(), stderr.String(), err
+	}
+
+	// 1. Validate config with remote resolution.
+	stdout, stderr, err := runCLI("config", "validate", "--resolve", "--json")
+	if err != nil {
+		t.Fatalf("config validate --resolve failed: %v\nstderr=%s", err, stderr)
+	}
+	var valOut struct {
+		Valid            bool `json:"valid"`
+		Owners           int  `json:"owners"`
+		ResolvedRepoDIDs int  `json:"resolvedRepoDids"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &valOut); err != nil {
+		t.Fatalf("unmarshal config validate output %q: %v", stdout, err)
+	}
+	if !valOut.Valid || valOut.Owners != 1 || valOut.ResolvedRepoDIDs != 1 {
+		t.Fatalf("config validate output = %+v, want valid=true owners=1 resolvedRepoDids=1", valOut)
+	}
+
+	// 2. Run `thimble review` while PDS attestation fails so one pending item is queued.
+	env.failAttest.Store(true)
+	_, stderr, err = runCLI("review", ownerHandle+"/"+repoSlug, ticketRkey)
+	if err != nil {
+		t.Fatalf("thimble review failed: %v\nstderr=%s", err, stderr)
+	}
+	posted := env.snapshotPosted()
+	if len(posted) != 1 || !strings.Contains(posted[0].Body, "CLI startup E2E") {
+		t.Fatalf("CLI review posted = %+v, want 1 review comment", posted)
+	}
+	if entries, rerr := os.ReadDir(filepath.Join(dataDir, "workspaces", "checkouts")); rerr == nil && len(entries) != 0 {
+		t.Fatalf("expected completed review to remove PR worktree, found leftover checkouts: %v", entries)
+	}
+
+	// 3. `thimble auth attestations list --json` must find the queued attestation for the handle-configured bot.
+	stdout, stderr, err = runCLI("auth", "attestations", "list", "--json")
+	if err != nil {
+		t.Fatalf("auth attestations list failed: %v\nstderr=%s", err, stderr)
+	}
+	var listOut struct {
+		Items []struct {
+			Subject struct {
+				URI string `json:"uri"`
+			} `json:"subject"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &listOut); err != nil {
+		t.Fatalf("unmarshal attestations list %q: %v", stdout, err)
+	}
+	if len(listOut.Items) != 1 || listOut.Items[0].Subject.URI != posted[0].ReceiptURI {
+		t.Fatalf("attestations list = %+v, want [%s]", listOut.Items, posted[0].ReceiptURI)
+	}
+
+	// 4. Restore PDS and run `thimble auth attestations retry --json`.
+	env.failAttest.Store(false)
+	stdout, stderr, err = runCLI("auth", "attestations", "retry", "--json")
+	if err != nil {
+		t.Fatalf("auth attestations retry failed: %v\nstderr=%s", err, stderr)
+	}
+	var retryOut struct {
+		Retried int `json:"retried"`
+		Pending int `json:"pending"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &retryOut); err != nil {
+		t.Fatalf("unmarshal attestations retry %q: %v", stdout, err)
+	}
+	if retryOut.Retried != 1 || retryOut.Pending != 0 {
+		t.Fatalf("attestations retry = %+v, want retried=1 pending=0", retryOut)
+	}
+	if atts := env.snapshotAttestations(); len(atts) != 1 || atts[0] != posted[0].ReceiptURI {
+		t.Fatalf("submitted attestations = %v, want [%s]", atts, posted[0].ReceiptURI)
 	}
 }
