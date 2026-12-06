@@ -28,8 +28,6 @@ func WatchedCollections() []string {
 		CollectionTicket,
 		CollectionPatch,
 		CollectionComment,
-		CollectionRepoManifest,
-		CollectionRepoDeclaration,
 	}
 }
 
@@ -62,9 +60,24 @@ func NewValidator() (*Validator, error) {
 	}, nil
 }
 
-// ValidateMap validates a generic ATProto data map against the given collection
-// schema.
-func (v *Validator) ValidateMap(collection string, data map[string]any) error {
+func newCollectionTarget(collection string) (cbg.CBORUnmarshaler, error) {
+	switch collection {
+	case CollectionTicket:
+		return new(tangled.TrackTicket), nil
+	case CollectionPatch:
+		return new(tangled.ReviewPatch), nil
+	case CollectionComment:
+		return new(tangled.FeedComment), nil
+	case CollectionRepoManifest:
+		return new(tangled.RepoManifest), nil
+	case CollectionRepoDeclaration:
+		return new(tangled.RepoDeclaration), nil
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrUnknownCollection, collection)
+	}
+}
+
+func (v *Validator) validateMap(collection string, data map[string]any) error {
 	if data == nil {
 		return fmt.Errorf("%w: %s: nil record", ErrInvalidRecord, collection)
 	}
@@ -74,48 +87,56 @@ func (v *Validator) ValidateMap(collection string, data map[string]any) error {
 	return nil
 }
 
+// ValidateJSON validates a JSON-encoded record against its lexicon schema
+// without allocating or returning the typed Go struct.
+func (v *Validator) ValidateJSON(collection string, raw []byte) error {
+	if _, err := newCollectionTarget(collection); err != nil {
+		return err
+	}
+	_, err := v.validateAndNormalizeJSON(collection, raw)
+	return err
+}
+
 // DecodeRecord validates a record from raw DAG-CBOR bytes (preferred) or a
 // decoded JSON map and returns the corresponding generated Tangled struct.
 func (v *Validator) DecodeRecord(collection string, recordCBOR []byte, recordMap map[string]any) (any, error) {
-	switch collection {
-	case CollectionTicket:
-		var out tangled.TrackTicket
-		if err := v.decode(collection, recordCBOR, recordMap, &out); err != nil {
-			return nil, err
-		}
-		return &out, nil
-	case CollectionPatch:
-		var out tangled.ReviewPatch
-		if err := v.decode(collection, recordCBOR, recordMap, &out); err != nil {
-			return nil, err
-		}
-		return &out, nil
-	case CollectionComment:
-		var out tangled.FeedComment
-		if err := v.decode(collection, recordCBOR, recordMap, &out); err != nil {
-			return nil, err
-		}
-		return &out, nil
-	case CollectionRepoManifest:
-		var out tangled.RepoManifest
-		if err := v.decode(collection, recordCBOR, recordMap, &out); err != nil {
-			return nil, err
-		}
-		return &out, nil
-	case CollectionRepoDeclaration:
-		var out tangled.RepoDeclaration
-		if err := v.decode(collection, recordCBOR, recordMap, &out); err != nil {
-			return nil, err
-		}
-		return &out, nil
-	default:
-		return nil, fmt.Errorf("%w: %s", ErrUnknownCollection, collection)
+	target, err := newCollectionTarget(collection)
+	if err != nil {
+		return nil, err
 	}
+	if len(recordCBOR) > 0 {
+		if err := v.decodeCBOR(collection, recordCBOR, target); err != nil {
+			return nil, err
+		}
+		return target, nil
+	}
+	if recordMap == nil {
+		return nil, fmt.Errorf("%w: %s: empty record payload", ErrInvalidRecord, collection)
+	}
+	raw, err := json.Marshal(recordMap)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: marshal map: %w", ErrInvalidRecord, collection, err)
+	}
+	if err := v.decodeJSONInto(collection, raw, target); err != nil {
+		return nil, err
+	}
+	return target, nil
 }
 
 // DecodeJSON validates a JSON-encoded record against its lexicon schema and
 // decodes it into the matching generated Tangled struct.
 func (v *Validator) DecodeJSON(collection string, raw []byte) (any, error) {
+	target, err := newCollectionTarget(collection)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.decodeJSONInto(collection, raw, target); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+func (v *Validator) validateAndNormalizeJSON(collection string, raw []byte) ([]byte, error) {
 	data, err := atdata.UnmarshalJSON(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: parse atdata json: %w", ErrInvalidRecord, collection, err)
@@ -127,94 +148,44 @@ func (v *Validator) DecodeJSON(collection string, raw []byte) (any, error) {
 			return nil, fmt.Errorf("%w: %s: marshal normalized json: %w", ErrInvalidRecord, collection, err)
 		}
 	}
-	if err := v.ValidateMap(collection, data); err != nil {
+	if err := v.validateMap(collection, data); err != nil {
 		return nil, err
 	}
-	switch collection {
-	case CollectionTicket:
-		var out tangled.TrackTicket
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, fmt.Errorf("%w: %s: decode struct: %w", ErrInvalidRecord, collection, err)
-		}
-		return &out, nil
-	case CollectionPatch:
-		var out tangled.ReviewPatch
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, fmt.Errorf("%w: %s: decode struct: %w", ErrInvalidRecord, collection, err)
-		}
-		return &out, nil
-	case CollectionComment:
-		var out tangled.FeedComment
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, fmt.Errorf("%w: %s: decode struct: %w", ErrInvalidRecord, collection, err)
-		}
-		return &out, nil
-	case CollectionRepoManifest:
-		var out tangled.RepoManifest
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, fmt.Errorf("%w: %s: decode struct: %w", ErrInvalidRecord, collection, err)
-		}
-		return &out, nil
-	case CollectionRepoDeclaration:
-		var out tangled.RepoDeclaration
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, fmt.Errorf("%w: %s: decode struct: %w", ErrInvalidRecord, collection, err)
-		}
-		return &out, nil
-	default:
-		return nil, fmt.Errorf("%w: %s", ErrUnknownCollection, collection)
-	}
+	return raw, nil
 }
 
-func (v *Validator) decode(collection string, recordCBOR []byte, recordMap map[string]any, target cbg.CBORUnmarshaler) error {
-	if len(recordCBOR) > 0 {
-		data, err := atdata.UnmarshalCBOR(recordCBOR)
-		if err != nil {
-			return fmt.Errorf("%w: %s: parse atdata cbor: %w", ErrInvalidRecord, collection, err)
-		}
-		normalized, changed := normalizeLegacyRecord(collection, data)
-		if err := v.ValidateMap(collection, normalized); err != nil {
-			return err
-		}
-		if !changed {
-			if err := target.UnmarshalCBOR(bytes.NewReader(recordCBOR)); err != nil {
-				return fmt.Errorf("%w: %s: decode cbor struct: %w", ErrInvalidRecord, collection, err)
-			}
-			return nil
-		}
-		raw, err := json.Marshal(normalized)
-		if err != nil {
-			return fmt.Errorf("%w: %s: marshal normalized cbor: %w", ErrInvalidRecord, collection, err)
-		}
-		if err := json.Unmarshal(raw, target); err != nil {
-			return fmt.Errorf("%w: %s: decode normalized struct: %w", ErrInvalidRecord, collection, err)
+func (v *Validator) decodeJSONInto(collection string, raw []byte, target any) error {
+	normalizedRaw, err := v.validateAndNormalizeJSON(collection, raw)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(normalizedRaw, target); err != nil {
+		return fmt.Errorf("%w: %s: decode struct: %w", ErrInvalidRecord, collection, err)
+	}
+	return nil
+}
+
+func (v *Validator) decodeCBOR(collection string, recordCBOR []byte, target cbg.CBORUnmarshaler) error {
+	data, err := atdata.UnmarshalCBOR(recordCBOR)
+	if err != nil {
+		return fmt.Errorf("%w: %s: parse atdata cbor: %w", ErrInvalidRecord, collection, err)
+	}
+	normalized, changed := normalizeLegacyRecord(collection, data)
+	if err := v.validateMap(collection, normalized); err != nil {
+		return err
+	}
+	if !changed {
+		if err := target.UnmarshalCBOR(bytes.NewReader(recordCBOR)); err != nil {
+			return fmt.Errorf("%w: %s: decode cbor struct: %w", ErrInvalidRecord, collection, err)
 		}
 		return nil
 	}
-
-	if recordMap == nil {
-		return fmt.Errorf("%w: %s: empty record payload", ErrInvalidRecord, collection)
-	}
-	raw, err := json.Marshal(recordMap)
+	raw, err := json.Marshal(normalized)
 	if err != nil {
-		return fmt.Errorf("%w: %s: marshal map: %w", ErrInvalidRecord, collection, err)
-	}
-	data, err := atdata.UnmarshalJSON(raw)
-	if err != nil {
-		return fmt.Errorf("%w: %s: parse atdata json: %w", ErrInvalidRecord, collection, err)
-	}
-	if normalized, changed := normalizeLegacyRecord(collection, data); changed {
-		data = normalized
-		raw, err = json.Marshal(data)
-		if err != nil {
-			return fmt.Errorf("%w: %s: marshal normalized map: %w", ErrInvalidRecord, collection, err)
-		}
-	}
-	if err := v.ValidateMap(collection, data); err != nil {
-		return err
+		return fmt.Errorf("%w: %s: marshal normalized cbor: %w", ErrInvalidRecord, collection, err)
 	}
 	if err := json.Unmarshal(raw, target); err != nil {
-		return fmt.Errorf("%w: %s: decode json struct: %w", ErrInvalidRecord, collection, err)
+		return fmt.Errorf("%w: %s: decode normalized struct: %w", ErrInvalidRecord, collection, err)
 	}
 	return nil
 }

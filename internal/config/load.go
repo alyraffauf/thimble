@@ -3,24 +3,34 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"time"
 
-	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/atpref"
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
 )
 
-// RegisterDefaults registers all default keys on a Viper instance so env vars
-// and config files unmarshal predictably.
-func RegisterDefaults(v *viper.Viper) {
+const envJetstreamAPIKeyFile = "THIMBLE_JETSTREAM_API_KEY_FILE"
+
+func registerDefaults(v *viper.Viper) {
 	def := DefaultConfig()
 
-	v.SetDefault("daemon.data_dir", def.Daemon.DataDir)
+	v.SetDefault("daemon.data_dir", "")
 	v.SetDefault("daemon.state_db", "")
 	v.SetDefault("daemon.workspaces_dir", "")
 	v.SetDefault("daemon.concurrency", def.Daemon.Concurrency)
 	v.SetDefault("daemon.review_timeout", def.Daemon.ReviewTimeout)
+	v.SetDefault("daemon.shutdown_timeout", def.Daemon.ShutdownTimeout)
+	v.SetDefault("daemon.retention_days", def.Daemon.RetentionDays)
+	v.SetDefault("daemon.worktree_ttl", def.Daemon.WorktreeTTL)
+	v.SetDefault("daemon.mirror_ttl", def.Daemon.MirrorTTL)
+	v.SetDefault("daemon.max_workspace_mb", def.Daemon.MaxWorkspaceMB)
+	v.SetDefault("daemon.health_addr", def.Daemon.HealthAddr)
 	v.SetDefault("daemon.log_level", def.Daemon.LogLevel)
 	v.SetDefault("daemon.log_format", def.Daemon.LogFormat)
 
@@ -62,10 +72,7 @@ func RegisterDefaults(v *viper.Viper) {
 // Load reads configuration from the given file (or default search locations),
 // environment variables prefixed with THIMBLE_, and defaults registered on v.
 func Load(v *viper.Viper, configFile string) (*Config, error) {
-	RegisterDefaults(v)
-	v.SetEnvPrefix("THIMBLE")
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
-	v.AutomaticEnv()
+	registerDefaults(v)
 
 	if configFile != "" {
 		v.SetConfigFile(configFile)
@@ -87,15 +94,86 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 		}
 	}
 
+	// Capture the file's agent.provider before enabling THIMBLE_ env overrides
+	// so switching provider via THIMBLE_AGENT_PROVIDER cannot inherit another
+	// provider's base_url or model (e.g. leaking Codex tokens to a local OpenAI server).
+	fileProvider := strings.ToLower(strings.TrimSpace(v.GetString("agent.provider")))
+
+	v.SetEnvPrefix("THIMBLE")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
+	v.AutomaticEnv()
+
 	var cfg Config
-	if err := v.Unmarshal(&cfg); err != nil {
+	decodeHook := mapstructure.ComposeDecodeHookFunc(
+		mapstructure.StringToTimeDurationHookFunc(),
+		mapstructure.StringToSliceHookFunc(","),
+	)
+	if err := v.Unmarshal(&cfg, viper.DecodeHook(decodeHook)); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
-	cfg.normalize()
+
+	if path := strings.TrimSpace(os.Getenv(envJetstreamAPIKeyFile)); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s %q: %w", envJetstreamAPIKeyFile, path, err)
+		}
+		key := strings.TrimSpace(string(raw))
+		if key == "" {
+			return nil, fmt.Errorf("%s %q is empty", envJetstreamAPIKeyFile, path)
+		}
+		cfg.Jetstream.APIKey = key
+	}
+
+	if envProvider, ok := os.LookupEnv("THIMBLE_AGENT_PROVIDER"); ok {
+		nextProvider := strings.ToLower(strings.TrimSpace(envProvider))
+		if nextProvider != "" && nextProvider != fileProvider {
+			envModel, hasEnvModel := os.LookupEnv("THIMBLE_AGENT_MODEL")
+			envBaseURL, hasEnvBaseURL := os.LookupEnv("THIMBLE_AGENT_BASE_URL")
+			if !hasEnvModel {
+				cfg.Agent.Model = ""
+			} else {
+				cfg.Agent.Model = envModel
+			}
+			if !hasEnvBaseURL {
+				cfg.Agent.BaseURL = ""
+			} else {
+				cfg.Agent.BaseURL = envBaseURL
+			}
+		}
+	}
+
+	explicitDataDir := strings.TrimSpace(cfg.Daemon.DataDir) != ""
+	cfg.normalize(explicitDataDir)
 	return &cfg, nil
 }
 
-func (c *Config) normalize() {
+// ApplyProviderOverride applies a CLI provider override, clearing inherited
+// base_url and model from a previous provider unless explicitly supplied.
+func (c *Config) ApplyProviderOverride(provider, model, baseURL string) {
+	nextProvider := strings.ToLower(strings.TrimSpace(provider))
+	if nextProvider != "" && nextProvider != strings.ToLower(strings.TrimSpace(c.Agent.Provider)) {
+		c.Agent.Provider = nextProvider
+		if strings.TrimSpace(baseURL) == "" {
+			c.Agent.BaseURL = ""
+		}
+		if strings.TrimSpace(model) == "" {
+			c.Agent.Model = DefaultModel(nextProvider)
+		}
+	}
+	if strings.TrimSpace(model) != "" {
+		c.Agent.Model = strings.TrimSpace(model)
+	}
+	if strings.TrimSpace(baseURL) != "" {
+		c.Agent.BaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+}
+
+func (c *Config) normalize(explicitDataDir bool) {
+	c.Daemon.DataDir = strings.TrimSpace(c.Daemon.DataDir)
+	c.Daemon.StateDB = strings.TrimSpace(c.Daemon.StateDB)
+	c.Daemon.WorkspacesDir = strings.TrimSpace(c.Daemon.WorkspacesDir)
+	c.Daemon.HealthAddr = strings.TrimSpace(c.Daemon.HealthAddr)
+
 	if c.Daemon.DataDir == "" {
 		c.Daemon.DataDir = defaultDataDir()
 	}
@@ -103,16 +181,27 @@ func (c *Config) normalize() {
 		c.Daemon.StateDB = filepath.Join(c.Daemon.DataDir, "thimble.db")
 	}
 	if c.Daemon.WorkspacesDir == "" {
-		c.Daemon.WorkspacesDir = filepath.Join(c.Daemon.DataDir, "workspaces")
+		if cacheDir := firstEnvDir("CACHE_DIRECTORY"); cacheDir != "" {
+			c.Daemon.WorkspacesDir = filepath.Join(cacheDir, "workspaces")
+		} else if explicitDataDir {
+			// Preserve self-contained layout when --data-dir / data_dir is set explicitly.
+			c.Daemon.WorkspacesDir = filepath.Join(c.Daemon.DataDir, "workspaces")
+		} else {
+			c.Daemon.WorkspacesDir = filepath.Join(defaultCacheDir(), "workspaces")
+		}
 	}
-	if len(c.Jetstream.Collections) == 0 {
-		c.Jetstream.Collections = lex.WatchedCollections()
-	}
-	c.Tangled.AppViewURL = strings.TrimRight(c.Tangled.AppViewURL, "/")
-	c.Tangled.GitHost = strings.TrimRight(c.Tangled.GitHost, "/")
-	if c.Tangled.Timeout == 0 {
-		c.Tangled.Timeout = 30 * time.Second
-	}
+
+	c.Jetstream.FailoverHosts = cleanStringSlice(c.Jetstream.FailoverHosts)
+	c.Jetstream.Collections = cleanStringSlice(c.Jetstream.Collections)
+	c.Scope.Owners = cleanStringSlice(c.Scope.Owners)
+	c.Scope.Repos = cleanStringSlice(c.Scope.Repos)
+	c.Scope.Authors = cleanStringSlice(c.Scope.Authors)
+	c.Scope.IgnoreAuthors = cleanStringSlice(c.Scope.IgnoreAuthors)
+	c.Mentions.Accounts = cleanStringSlice(c.Mentions.Accounts)
+	c.Mentions.Allowlist = cleanStringSlice(c.Mentions.Allowlist)
+
+	c.Tangled.AppViewURL = strings.TrimRight(strings.TrimSpace(c.Tangled.AppViewURL), "/")
+	c.Tangled.GitHost = strings.TrimRight(strings.TrimSpace(c.Tangled.GitHost), "/")
 	c.Agent.Provider = strings.ToLower(strings.TrimSpace(c.Agent.Provider))
 	if c.Agent.Provider == "" {
 		c.Agent.Provider = ProviderAnthropic
@@ -125,6 +214,54 @@ func (c *Config) normalize() {
 	c.Agent.ReasoningEffort = strings.ToLower(strings.TrimSpace(c.Agent.ReasoningEffort))
 }
 
+func cleanStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, item := range in {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func validateHTTPURL(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s must be a valid http(s) URL with host, got %q", field, raw)
+	}
+	return nil
+}
+
+func validateListenAddr(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	_, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("%s must be host:port, got %q: %w", field, raw, err)
+	}
+	if strings.TrimSpace(portStr) == "" {
+		return fmt.Errorf("%s must include a port, got %q", field, raw)
+	}
+	if port, err := strconv.Atoi(portStr); err == nil {
+		if port < 0 || port > 65535 {
+			return fmt.Errorf("%s port must be between 0 and 65535, got %d", field, port)
+		}
+	}
+	return nil
+}
+
 // Validate checks invariants required to run thimble reviews or the daemon.
 func (c *Config) Validate() error {
 	var errs []error
@@ -134,6 +271,24 @@ func (c *Config) Validate() error {
 	}
 	if c.Daemon.ReviewTimeout <= 0 {
 		errs = append(errs, fmt.Errorf("daemon.review_timeout must be > 0, got %s", c.Daemon.ReviewTimeout))
+	}
+	if c.Daemon.ShutdownTimeout < 0 {
+		errs = append(errs, fmt.Errorf("daemon.shutdown_timeout must be >= 0, got %s", c.Daemon.ShutdownTimeout))
+	}
+	if c.Daemon.RetentionDays < 0 {
+		errs = append(errs, fmt.Errorf("daemon.retention_days must be >= 0, got %d", c.Daemon.RetentionDays))
+	}
+	if c.Daemon.WorktreeTTL < 0 {
+		errs = append(errs, fmt.Errorf("daemon.worktree_ttl must be >= 0, got %s", c.Daemon.WorktreeTTL))
+	}
+	if c.Daemon.MirrorTTL < 0 {
+		errs = append(errs, fmt.Errorf("daemon.mirror_ttl must be >= 0, got %s", c.Daemon.MirrorTTL))
+	}
+	if c.Daemon.MaxWorkspaceMB < 0 {
+		errs = append(errs, fmt.Errorf("daemon.max_workspace_mb must be >= 0, got %d", c.Daemon.MaxWorkspaceMB))
+	}
+	if err := validateListenAddr("daemon.health_addr", c.Daemon.HealthAddr); err != nil {
+		errs = append(errs, err)
 	}
 	switch strings.ToLower(c.Daemon.LogLevel) {
 	case "debug", "info", "warn", "error":
@@ -149,14 +304,33 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Jetstream.Host) == "" {
 		errs = append(errs, errors.New("jetstream.host must not be empty"))
 	}
-	if strings.TrimSpace(c.Tangled.AppViewURL) == "" {
-		errs = append(errs, errors.New("tangled.appview_url must not be empty"))
+	if err := validateHTTPURL("tangled.appview_url", c.Tangled.AppViewURL); err != nil {
+		errs = append(errs, err)
 	}
-	if strings.TrimSpace(c.Tangled.GitHost) == "" {
-		errs = append(errs, errors.New("tangled.git_host must not be empty"))
+	if err := validateHTTPURL("tangled.git_host", c.Tangled.GitHost); err != nil {
+		errs = append(errs, err)
 	}
 	if c.Tangled.Timeout <= 0 {
 		errs = append(errs, fmt.Errorf("tangled.timeout must be > 0, got %s", c.Tangled.Timeout))
+	}
+
+	validateDIDList := func(field string, items []string) {
+		for _, item := range items {
+			if _, err := atpref.ParseDID(item); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", field, err))
+			}
+		}
+	}
+	validateDIDList("scope.owners", c.Scope.Owners)
+	validateDIDList("scope.authors", c.Scope.Authors)
+	validateDIDList("scope.ignore_authors", c.Scope.IgnoreAuthors)
+	validateDIDList("mentions.accounts", c.Mentions.Accounts)
+	validateDIDList("mentions.allowlist", c.Mentions.Allowlist)
+
+	for _, repo := range c.Scope.Repos {
+		if _, err := atpref.ParseDIDRepoRef(repo); err != nil {
+			errs = append(errs, fmt.Errorf("scope.repos: %w", err))
+		}
 	}
 
 	switch c.Mentions.Scope {
@@ -179,6 +353,11 @@ func (c *Config) Validate() error {
 	case ProviderAnthropic, ProviderOpenAI, ProviderOpenRouter, ProviderCodex:
 		if strings.TrimSpace(c.Agent.Model) == "" {
 			errs = append(errs, errors.New("agent.model must not be empty"))
+		}
+		if strings.TrimSpace(c.Agent.BaseURL) != "" {
+			if err := validateHTTPURL("agent.base_url", c.Agent.BaseURL); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if c.Agent.MaxTurns < 1 {
 			errs = append(errs, fmt.Errorf("agent.max_turns must be >= 1, got %d", c.Agent.MaxTurns))

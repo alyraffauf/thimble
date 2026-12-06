@@ -6,6 +6,7 @@ import (
 
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
+	"github.com/alyraffauf/thimble/internal/markdown"
 )
 
 // EventKind identifies the Tangled record lifecycle event being evaluated.
@@ -55,15 +56,17 @@ type EventFacts struct {
 	PRAuthorDID         string
 	ActorDID            string
 	ActorIsCollaborator bool
+	CollaboratorKnown   bool
 	MentionedDIDs       []string
 	MentionedHandles    []string
 }
 
 // Decision is the deterministic output of evaluating an event against scope rules.
 type Decision struct {
-	ShouldReview bool
-	Trigger      TriggerKind
-	Reason       string
+	ShouldReview      bool
+	NeedsCollaborator bool
+	Trigger           TriggerKind
+	Reason            string
 }
 
 func skip(reason string) Decision {
@@ -72,6 +75,10 @@ func skip(reason string) Decision {
 
 func review(trigger TriggerKind, reason string) Decision {
 	return Decision{ShouldReview: true, Trigger: trigger, Reason: reason}
+}
+
+func needsCollaborator() Decision {
+	return Decision{NeedsCollaborator: true, Reason: "collaborator membership check required"}
 }
 
 // Matcher evaluates Tangled PR and comment events against a Resolved scope policy.
@@ -118,6 +125,9 @@ func (m *Matcher) MatchesAutoScope(repoDID, ownerDID, repoSlug, prAuthorDID stri
 }
 
 // Evaluate decides whether an event should trigger an AI PR review.
+// When facts.CollaboratorKnown is false and collaborator membership is required
+// to decide a mention trigger, Evaluate returns NeedsCollaborator=true so the
+// caller only runs remote collaborator lookups when strictly necessary.
 func (m *Matcher) Evaluate(facts EventFacts) Decision {
 	if facts.ActorDID != "" && contains(m.cfg.IgnoreAuthorDIDs, facts.ActorDID) {
 		return skip("actor is ignored")
@@ -166,7 +176,12 @@ func (m *Matcher) evaluateMention(facts EventFacts) Decision {
 		return skip("no bot mention")
 	case !m.matchesMentionScope(facts):
 		return skip("mention outside configured mention scope")
-	case !m.callerAllowed(facts):
+	}
+	allowed, needLookup := m.callerAllowed(facts)
+	if needLookup {
+		return needsCollaborator()
+	}
+	if !allowed {
 		return skip("mention caller not allowed")
 	}
 	return review(TriggerMention, "matched @mention")
@@ -188,17 +203,31 @@ func (m *Matcher) matchesMentionScope(facts EventFacts) bool {
 	}
 }
 
-func (m *Matcher) callerAllowed(facts EventFacts) bool {
+func (m *Matcher) callerAllowed(facts EventFacts) (allowed, needsLookup bool) {
 	switch m.cfg.AllowedCallers {
 	case config.CallersAnyone:
-		return true
+		return true, false
 	case config.CallersAllowlist:
-		return contains(m.cfg.AllowlistDIDs, facts.ActorDID)
+		return facts.ActorDID != "" && contains(m.cfg.AllowlistDIDs, facts.ActorDID), false
 	case config.CallersCollaborators, "":
-		isOwner := facts.ActorDID != "" && facts.ActorDID == facts.OwnerDID
-		return isOwner || facts.ActorIsCollaborator || contains(m.cfg.AllowlistDIDs, facts.ActorDID)
+		if facts.ActorDID == "" {
+			return false, false
+		}
+		if facts.ActorDID == facts.OwnerDID {
+			return true, false
+		}
+		if contains(m.cfg.AllowlistDIDs, facts.ActorDID) {
+			return true, false
+		}
+		if facts.ActorIsCollaborator {
+			return true, false
+		}
+		if facts.CollaboratorKnown {
+			return false, false
+		}
+		return false, true
 	default:
-		return false
+		return false, false
 	}
 }
 
@@ -272,43 +301,19 @@ func ExtractMentions(md *tangled.MarkupMarkdown) (dids []string, handles []strin
 }
 
 // ExtractTextHandles finds `@handle` tokens in markdown text while skipping
-// fenced code blocks and inline code spans.
+// CommonMark fenced code blocks and multi-backtick/multiline inline code spans.
 func ExtractTextHandles(text string) []string {
-	var (
-		handles     orderedSet
-		inFence     bool
-		fenceMarker byte
-	)
-
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			marker := trimmed[0]
-			if !inFence {
-				inFence = true
-				fenceMarker = marker
-			} else if marker == fenceMarker {
-				inFence = false
-			}
-			continue
-		}
-		if !inFence {
-			scanLineHandles(line, &handles)
-		}
+	var handles orderedSet
+	prose := markdown.StripCode(text)
+	for _, line := range strings.Split(prose, "\n") {
+		scanLineHandles(line, &handles)
 	}
 	return handles.items
 }
 
-// scanLineHandles adds plausible `@handle` tokens found outside inline
-// backtick spans in a single line.
 func scanLineHandles(line string, handles *orderedSet) {
-	inCode := false
 	for i := 0; i < len(line); i++ {
-		if line[i] == '`' {
-			inCode = !inCode
-			continue
-		}
-		if inCode || line[i] != '@' {
+		if line[i] != '@' {
 			continue
 		}
 		// Require a non-identifier boundary before '@' so emails do not match.

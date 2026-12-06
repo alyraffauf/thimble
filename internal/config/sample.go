@@ -5,16 +5,27 @@ func SampleTOML() string {
 	return `# thimble configuration
 
 [daemon]
+# Persistent state (thimble.db, attestations/, auth/) defaults to $STATE_DIRECTORY
+# or $XDG_DATA_HOME/thimble. Ephemeral git mirrors/worktrees default to
+# $CACHE_DIRECTORY/workspaces or $XDG_CACHE_HOME/thimble/workspaces.
+# data_dir = ""
+# workspaces_dir = ""
 concurrency = 2
 review_timeout = "10m"
-log_level = "info"   # debug | info | warn | error
-log_format = "text"  # text | json
+shutdown_timeout = "45s"   # grace period for in-flight reviews on SIGTERM
+retention_days = 30
+worktree_ttl = "24h"
+mirror_ttl = "336h"        # 14d; 0 disables idle mirror eviction
+max_workspace_mb = 2048    # LRU mirror disk cap in MiB; 0 disables
+# health_addr = "127.0.0.1:8080" # optional HTTP listener for /healthz, /readyz, /metrics
+log_level = "info"         # debug | info | warn | error
+log_format = "text"        # text | json
 
 [jetstream]
 host = "jetstream.us-east.bsky.network"
 failover_hosts = ["jetstream.us-west.bsky.network"]
 zstd = true
-# api_key = ""
+# api_key = ""             # or set THIMBLE_JETSTREAM_API_KEY / THIMBLE_JETSTREAM_API_KEY_FILE
 
 [tangled]
 # Authentication lives outside config.toml:
@@ -25,9 +36,9 @@ git_host = "https://tangled.org"
 timeout = "30s"
 
 [scope]
-# Review PRs targeting any repository owned by these DIDs (handles also accepted).
+# Review PRs targeting any repository owned by these DIDs (handles are not allowed).
 owners = []
-# Review PRs targeting specific repositories (repo DID or "owner/repo").
+# Review PRs targeting specific repositories (repo DID or "<owner-did>/repo").
 repos = []
 # Review PRs authored by these DIDs on any repository (including third-party repos).
 authors = []
@@ -46,14 +57,15 @@ accounts = []
 scope = "configured"
 # Who may invoke thimble via @mention: "collaborators" | "allowlist" | "anyone"
 allowed_callers = "collaborators"
+# Account DIDs allowed to invoke thimble when allowed_callers = "allowlist" (handles are not allowed).
 allowlist = []
 
 [agent]
 # Review agent backend: "anthropic" | "openai" | "openrouter" | "codex"
-# Credentials live outside config.toml:
-#   anthropic  -> ANTHROPIC_API_KEY
-#   openai     -> OPENAI_API_KEY (optional when base_url points to a local server)
-#   openrouter -> OPENROUTER_API_KEY
+# Credentials live outside config.toml (each *_API_KEY also accepts *_API_KEY_FILE):
+#   anthropic  -> ANTHROPIC_API_KEY or ANTHROPIC_API_KEY_FILE
+#   openai     -> OPENAI_API_KEY or OPENAI_API_KEY_FILE (optional when base_url points to a local server)
+#   openrouter -> OPENROUTER_API_KEY or OPENROUTER_API_KEY_FILE
 #   codex      -> ChatGPT OAuth ("thimble auth codex login", THIMBLE_CODEX_AUTH_FILE, or ~/.codex/auth.json)
 provider = "anthropic"
 # model = ""                   # defaults per provider (claude-sonnet-4-5, gpt-5.4, anthropic/claude-sonnet-4-5, gpt-6.2-sol)

@@ -105,13 +105,43 @@ func (m *storeStateMachine) ClaimEvent(t *rapid.T) {
 	}
 }
 
-func (m *storeStateMachine) CompleteEvent(t *rapid.T) {
+func (m *storeStateMachine) CompleteEventWithSession(t *rapid.T) {
 	key := rapid.SampledFrom(m.eventKeys).Draw(t, "eventKey")
-	if err := m.sut.CompleteEvent(m.ctx, key); err != nil {
-		t.Fatalf("CompleteEvent: %v", err)
+	withSess := rapid.Bool().Draw(t, "withSess")
+	var sess *store.PRSession
+	if withSess {
+		uri := rapid.SampledFrom(m.ticketURIs).Draw(t, "ticketURI")
+		s := store.PRSession{
+			TicketURI:           uri,
+			RepoDID:             rapid.SampledFrom(m.repoDIDs).Draw(t, "repoDID"),
+			TicketRkey:          rapid.StringMatching(`[a-z0-9]{4,10}`).Draw(t, "rkey"),
+			SessionID:           rapid.StringMatching(`sess-[a-z0-9]{1,8}`).Draw(t, "sessID"),
+			WorkspacePath:       "/tmp/ws/" + rapid.StringMatching(`[a-z]{1,6}`).Draw(t, "ws"),
+			RunnerKey:           rapid.SampledFrom([]string{"native:codex:gpt-6.2-sol", "native:anthropic:claude-sonnet-4-5"}).Draw(t, "cmd"),
+			LastReviewedHeadOID: rapid.StringMatching(`[0-9a-f]{7,12}`).Draw(t, "head"),
+		}
+		sess = &s
 	}
-	if _, exists := m.events[key]; exists {
-		m.events[key] = store.EventStatusCompleted
+
+	err := m.sut.CompleteEventWithSession(m.ctx, key, sess)
+	status, exists := m.events[key]
+	if !exists || status != store.EventStatusPending {
+		if !errors.Is(err, store.ErrEventNotPending) {
+			t.Fatalf("CompleteEventWithSession(%q) with status=%q: got %v, want ErrEventNotPending", key, status, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("CompleteEventWithSession(%q) unexpected error: %v", key, err)
+	}
+	m.events[key] = store.EventStatusCompleted
+	if sess != nil {
+		s := *sess
+		if prev, ok := m.sessions[s.TicketURI]; ok {
+			s.RepoDID = prev.RepoDID
+			s.TicketRkey = prev.TicketRkey
+		}
+		m.sessions[s.TicketURI] = s
 	}
 }
 
@@ -122,12 +152,18 @@ func (m *storeStateMachine) FailEvent(t *rapid.T) {
 	if msg != "" {
 		cause = errors.New(msg)
 	}
-	if err := m.sut.FailEvent(m.ctx, key, cause); err != nil {
-		t.Fatalf("FailEvent: %v", err)
+	err := m.sut.FailEvent(m.ctx, key, cause)
+	status, exists := m.events[key]
+	if !exists || status != store.EventStatusPending {
+		if !errors.Is(err, store.ErrEventNotPending) {
+			t.Fatalf("FailEvent(%q) with status=%q: got %v, want ErrEventNotPending", key, status, err)
+		}
+		return
 	}
-	if _, exists := m.events[key]; exists {
-		m.events[key] = store.EventStatusFailed
+	if err != nil {
+		t.Fatalf("FailEvent(%q) unexpected error: %v", key, err)
 	}
+	m.events[key] = store.EventStatusFailed
 }
 
 func (m *storeStateMachine) RequeuePending(t *rapid.T) {
@@ -162,19 +198,10 @@ func (m *storeStateMachine) UpsertPRSession(t *rapid.T) {
 		t.Fatalf("UpsertPRSession: %v", err)
 	}
 	if prev, exists := m.sessions[uri]; exists {
-		// ON CONFLICT preserves repo_did and ticket_rkey from original insert.
 		sess.RepoDID = prev.RepoDID
 		sess.TicketRkey = prev.TicketRkey
 	}
 	m.sessions[uri] = sess
-}
-
-func (m *storeStateMachine) DeletePRSession(t *rapid.T) {
-	uri := rapid.SampledFrom(m.ticketURIs).Draw(t, "ticketURI")
-	if err := m.sut.DeletePRSession(m.ctx, uri); err != nil {
-		t.Fatalf("DeletePRSession: %v", err)
-	}
-	delete(m.sessions, uri)
 }
 
 func (m *storeStateMachine) UpsertRepo(t *rapid.T) {
@@ -270,16 +297,6 @@ func (m *storeStateMachine) Check(t *rapid.T) {
 			got.KnotHost != want.knotHost ||
 			got.Visibility != want.visibility {
 			t.Fatalf("GetRepo(%q) = (%+v, %v), want %+v", repoDID, got, err, want)
-		}
-
-		// Case-insensitive owner+slug lookup must return one of the matching repos in the model.
-		found, ferr := m.sut.FindRepoByOwnerSlug(m.ctx, want.ownerDID, strings.ToUpper(want.slug))
-		if ferr != nil {
-			t.Fatalf("FindRepoByOwnerSlug(%s, %s) error = %v", want.ownerDID, want.slug, ferr)
-		}
-		match, ok := m.repos[found.RepoDID]
-		if !ok || match.ownerDID != want.ownerDID || match.slug != want.slug {
-			t.Fatalf("FindRepoByOwnerSlug returned unexpected repo %+v", found)
 		}
 	}
 }

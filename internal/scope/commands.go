@@ -3,6 +3,8 @@ package scope
 import (
 	"slices"
 	"strings"
+
+	"github.com/alyraffauf/thimble/internal/markdown"
 )
 
 // MentionCommand identifies a recognized slash/keyword directive inside an
@@ -18,8 +20,8 @@ const (
 )
 
 // ParseMentionCommand extracts a recognized `@bot <command>` directive from
-// top-level Markdown comment text while ignoring fenced code blocks, indented
-// code blocks, and blockquotes.
+// top-level Markdown comment text while ignoring fenced code blocks, multiline
+// inline code spans, indented code blocks, and blockquotes.
 //
 // Only standalone single-word commands (`review`, `rereview`, `full`,
 // `walkthrough`, `pause`, `resume`, with optional leading `/`) at the start of
@@ -33,38 +35,17 @@ func ParseMentionCommand(text string, botHandles []string) MentionCommand {
 		}
 	}
 
-	var (
-		inFence     bool
-		fenceMarker byte
-		fenceLen    int
-	)
-	for _, rawLine := range strings.Split(text, "\n") {
+	prose := markdown.StripCode(text)
+	for _, rawLine := range strings.Split(prose, "\n") {
 		line := strings.TrimRight(rawLine, "\r")
-		// Ignore indented code blocks (4+ spaces or leading tab) outside fences.
-		if !inFence && isIndentedCode(line) {
+		// Ignore indented code blocks (4+ spaces or leading tab).
+		if isIndentedCode(line) {
 			continue
 		}
 		trimmed := strings.TrimSpace(line)
-		if marker, n, ok := parseFence(trimmed); ok {
-			if !inFence {
-				inFence = true
-				fenceMarker = marker
-				fenceLen = n
-			} else if marker == fenceMarker && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
-				inFence = false
-				fenceMarker = 0
-				fenceLen = 0
-			}
+		if trimmed == "" || strings.HasPrefix(trimmed, ">") {
 			continue
 		}
-		if inFence || trimmed == "" {
-			continue
-		}
-		// Never execute quoted directives (e.g. `> @thimble pause`).
-		if strings.HasPrefix(trimmed, ">") {
-			continue
-		}
-
 		rest, ok := leadingBotMention(trimmed, normalizedBots)
 		if !ok {
 			continue
@@ -87,31 +68,6 @@ func isIndentedCode(line string) bool {
 	return spaces >= 4
 }
 
-func parseFence(trimmed string) (byte, int, bool) {
-	if len(trimmed) < 3 {
-		return 0, 0, false
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, false
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
-		n++
-	}
-	if n < 3 {
-		return 0, 0, false
-	}
-	// Backtick fence info strings cannot contain backticks per CommonMark.
-	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
-		return 0, 0, false
-	}
-	return ch, n, true
-}
-
-// leadingBotMention checks that line starts with a `@handle` token matching
-// botHandles (or any `@handle` if botHandles is empty) and returns the
-// remaining text on the line after stripping leading separator punctuation.
 func leadingBotMention(line string, botHandles map[string]struct{}) (string, bool) {
 	if !strings.HasPrefix(line, "@") {
 		return "", false

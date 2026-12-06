@@ -149,9 +149,9 @@ func referenceEvaluate(cfg scope.Resolved, f scope.EventFacts) (bool, scope.Trig
 		case config.CallersAnyone:
 			callerOK = true
 		case config.CallersAllowlist:
-			callerOK = has(cfg.AllowlistDIDs, f.ActorDID)
+			callerOK = f.ActorDID != "" && has(cfg.AllowlistDIDs, f.ActorDID)
 		case config.CallersCollaborators, "":
-			callerOK = (f.ActorDID != "" && f.ActorDID == f.OwnerDID) || f.ActorIsCollaborator || has(cfg.AllowlistDIDs, f.ActorDID)
+			callerOK = f.ActorDID != "" && (f.ActorDID == f.OwnerDID || f.ActorIsCollaborator || has(cfg.AllowlistDIDs, f.ActorDID))
 		}
 		if !callerOK {
 			return false, scope.TriggerNone
@@ -216,6 +216,25 @@ func TestMatcherMatchesReferenceOracleAndSecurityInvariants(t *testing.T) {
 		}
 		if !got.ShouldReview && got.Trigger != scope.TriggerNone {
 			t.Fatalf("ShouldReview=false had non-empty Trigger %q", got.Trigger)
+		}
+		if got.NeedsCollaborator {
+			if got.ShouldReview {
+				t.Fatal("NeedsCollaborator=true must have ShouldReview=false")
+			}
+			yes := facts
+			yes.CollaboratorKnown = true
+			yes.ActorIsCollaborator = true
+			yesDec := m.Evaluate(yes)
+			if !yesDec.ShouldReview || yesDec.Trigger != scope.TriggerMention || yesDec.NeedsCollaborator {
+				t.Fatalf("re-evaluating NeedsCollaborator with true yielded %+v", yesDec)
+			}
+			no := facts
+			no.CollaboratorKnown = true
+			no.ActorIsCollaborator = false
+			noDec := m.Evaluate(no)
+			if noDec.ShouldReview || noDec.NeedsCollaborator {
+				t.Fatalf("re-evaluating NeedsCollaborator with false yielded %+v", noDec)
+			}
 		}
 	})
 }

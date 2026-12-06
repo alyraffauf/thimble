@@ -20,8 +20,14 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// ErrNotFound is returned when a requested record does not exist.
-var ErrNotFound = errors.New("not found")
+var (
+	// ErrNotFound is returned when a requested record does not exist.
+	ErrNotFound = errors.New("not found")
+
+	// ErrEventNotPending is returned when finalizing an event whose stored
+	// status is missing or no longer pending.
+	ErrEventNotPending = errors.New("event is not pending")
+)
 
 const (
 	EventStatusPending   = "pending"
@@ -77,6 +83,15 @@ type AgentConversation struct {
 	UpdatedAt    time.Time
 }
 
+// PruneStats summarizes rows removed by PruneRetention.
+type PruneStats struct {
+	Events        int64
+	Sessions      int64
+	Conversations int64
+	Commands      int64
+	Repos         int64
+}
+
 // Store owns the local SQLite database and goose schema migrations.
 type Store struct {
 	db  *sql.DB
@@ -88,7 +103,7 @@ type Store struct {
 func Open(ctx context.Context, path string) (*Store, error) {
 	inMemory := path == ":memory:"
 	if !inMemory && !strings.HasPrefix(path, "file:") {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("create store directory: %w", err)
 		}
 	}
@@ -228,32 +243,28 @@ func (s *Store) ClaimEvent(ctx context.Context, eventKey, eventType, ticketURI s
 	return rows > 0, nil
 }
 
-// CompleteEvent marks a claimed event as successfully completed.
-func (s *Store) CompleteEvent(ctx context.Context, eventKey string) error {
-	if err := s.setEventStatus(ctx, eventKey, EventStatusCompleted, ""); err != nil {
-		return fmt.Errorf("complete event %q: %w", eventKey, err)
-	}
-	return nil
-}
-
-// FailEvent marks a claimed event as failed so it can be retried on replay.
+// FailEvent transitions a pending event to failed so it can be retried on
+// replay. Returns ErrEventNotPending if eventKey is missing or not pending.
 func (s *Store) FailEvent(ctx context.Context, eventKey string, cause error) error {
 	message := ""
 	if cause != nil {
 		message = cause.Error()
 	}
-	if err := s.setEventStatus(ctx, eventKey, EventStatusFailed, message); err != nil {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE processed_events SET status = ?, error = ?, updated_at = ?
+		WHERE event_key = ? AND status = ?
+	`, EventStatusFailed, message, s.timestamp(), eventKey, EventStatusPending)
+	if err != nil {
 		return fmt.Errorf("fail event %q: %w", eventKey, err)
 	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("fail event %q rows affected: %w", eventKey, err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("fail event %q: %w", eventKey, ErrEventNotPending)
+	}
 	return nil
-}
-
-func (s *Store) setEventStatus(ctx context.Context, eventKey, status, message string) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE processed_events SET status = ?, error = ?, updated_at = ?
-		WHERE event_key = ?
-	`, status, message, s.timestamp(), eventKey)
-	return err
 }
 
 // RequeuePendingEvents transitions any stale pending events left behind by an
@@ -345,40 +356,12 @@ func (s *Store) upsertPRSessionExec(ctx context.Context, execer sqlExecer, sess 
 	return nil
 }
 
-// CompleteEventWithSession atomically persists an optional PR session update
-// and marks eventKey as completed in a single SQLite transaction.
-func (s *Store) CompleteEventWithSession(ctx context.Context, eventKey string, sess *PRSession) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin complete event transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if sess != nil {
-		if err := s.upsertPRSessionExec(ctx, tx, *sess); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE processed_events SET status = ?, error = '', updated_at = ?
-		WHERE event_key = ?
-	`, EventStatusCompleted, s.timestamp(), eventKey); err != nil {
-		return fmt.Errorf("complete event %q: %w", eventKey, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit complete event %q: %w", eventKey, err)
-	}
-	return nil
-}
-
-// SetPRPaused sets or clears the automatic-review pause flag for ticketURI
-// without disturbing existing session or summary comment fields.
-func (s *Store) SetPRPaused(ctx context.Context, ticketURI, repoDID, ticketRkey string, paused bool) error {
+func (s *Store) setPRPausedExec(ctx context.Context, execer sqlExecer, ticketURI, repoDID, ticketRkey string, paused bool) error {
 	pausedInt := 0
 	if paused {
 		pausedInt = 1
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := execer.ExecContext(ctx, `
 		INSERT INTO pr_sessions (ticket_uri, repo_did, ticket_rkey, acp_session_id, workspace_path, harness_command, last_patch_cid, summary_comment_rkey, summary_comment_uri, paused, updated_at)
 		VALUES (?, ?, ?, '', '', '', '', '', '', ?, ?)
 		ON CONFLICT(ticket_uri) DO UPDATE SET
@@ -391,11 +374,106 @@ func (s *Store) SetPRPaused(ctx context.Context, ticketURI, repoDID, ticketRkey 
 	return nil
 }
 
-// DeletePRSession removes a stored review session for a PR.
-func (s *Store) DeletePRSession(ctx context.Context, ticketURI string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_sessions WHERE ticket_uri = ?`, ticketURI)
+func (s *Store) completePendingEventExec(ctx context.Context, execer sqlExecer, eventKey string) error {
+	res, err := execer.ExecContext(ctx, `
+		UPDATE processed_events SET status = ?, error = '', updated_at = ?
+		WHERE event_key = ? AND status = ?
+	`, EventStatusCompleted, s.timestamp(), eventKey, EventStatusPending)
 	if err != nil {
-		return fmt.Errorf("delete pr session %q: %w", ticketURI, err)
+		return fmt.Errorf("complete event %q: %w", eventKey, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("complete event %q rows affected: %w", eventKey, err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("complete event %q: %w", eventKey, ErrEventNotPending)
+	}
+	return nil
+}
+
+// CompleteEventWithSession atomically persists an optional PR session update
+// and transitions a pending eventKey to completed in a single SQLite
+// transaction. If eventKey is not pending, the transaction is rolled back and
+// ErrEventNotPending is returned.
+func (s *Store) CompleteEventWithSession(ctx context.Context, eventKey string, sess *PRSession) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin complete event transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if sess != nil {
+		if err := s.upsertPRSessionExec(ctx, tx, *sess); err != nil {
+			return err
+		}
+	}
+	if err := s.completePendingEventExec(ctx, tx, eventKey); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit complete event %q: %w", eventKey, err)
+	}
+	return nil
+}
+
+// CompleteEventWithPause atomically persists a PR pause/resume transition and
+// marks its pending event completed in one SQLite transaction.
+func (s *Store) CompleteEventWithPause(ctx context.Context, eventKey, ticketURI, repoDID, ticketRkey string, paused bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin complete pause transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.setPRPausedExec(ctx, tx, ticketURI, repoDID, ticketRkey, paused); err != nil {
+		return err
+	}
+	if err := s.completePendingEventExec(ctx, tx, eventKey); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit complete pause %q: %w", eventKey, err)
+	}
+	return nil
+}
+
+// SetPRPaused sets or clears the automatic-review pause flag for ticketURI
+// without disturbing existing session or summary comment fields.
+func (s *Store) SetPRPaused(ctx context.Context, ticketURI, repoDID, ticketRkey string, paused bool) error {
+	return s.setPRPausedExec(ctx, s.db, ticketURI, repoDID, ticketRkey, paused)
+}
+
+// GetTicketBodyCommand returns the last observed normalized command signature
+// and ticket CID seen in ticketURI's PR body, or ("", "") if none has been
+// recorded.
+func (s *Store) GetTicketBodyCommand(ctx context.Context, ticketURI string) (commandSig string, lastCID string, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT last_command, last_cid FROM ticket_body_commands WHERE ticket_uri = ?`,
+		ticketURI,
+	).Scan(&commandSig, &lastCID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("get ticket body command %q: %w", ticketURI, err)
+	}
+	return commandSig, lastCID, nil
+}
+
+// SetTicketBodyCommand records the latest normalized command signature and
+// ticket CID seen in ticketURI's PR body for adjacent-version deduplication.
+func (s *Store) SetTicketBodyCommand(ctx context.Context, ticketURI, commandSig, cid string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO ticket_body_commands (ticket_uri, last_command, last_cid, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(ticket_uri) DO UPDATE SET
+			last_command = excluded.last_command,
+			last_cid = excluded.last_cid,
+			updated_at = excluded.updated_at
+	`, ticketURI, commandSig, cid, s.timestamp())
+	if err != nil {
+		return fmt.Errorf("set ticket body command %q: %w", ticketURI, err)
 	}
 	return nil
 }
@@ -434,38 +512,19 @@ func (s *Store) UpsertRepo(ctx context.Context, repo RepoRecord) error {
 
 // GetRepo looks up cached metadata for repoDID, or returns ErrNotFound.
 func (s *Store) GetRepo(ctx context.Context, repoDID string) (RepoRecord, error) {
-	rec, err := s.queryRepo(ctx, `WHERE repo_did = ?`, repoDID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return RepoRecord{}, fmt.Errorf("get repo %q: %w", repoDID, err)
-	}
-	return rec, err
-}
-
-// FindRepoByOwnerSlug looks up a cached repository by owner DID and lowercase slug.
-func (s *Store) FindRepoByOwnerSlug(ctx context.Context, ownerDID, slug string) (RepoRecord, error) {
-	rec, err := s.queryRepo(ctx, `WHERE owner_did = ? AND slug = ? LIMIT 1`, ownerDID, normalizeSlug(slug))
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return RepoRecord{}, fmt.Errorf("find repo %s/%s: %w", ownerDID, slug, err)
-	}
-	return rec, err
-}
-
-// queryRepo scans a single repo_cache row selected by filter, mapping a missing
-// row to ErrNotFound.
-func (s *Store) queryRepo(ctx context.Context, filter string, args ...any) (RepoRecord, error) {
 	var (
 		rec       RepoRecord
 		updatedAt string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT repo_did, owner_did, slug, name, knot_host, visibility, updated_at FROM repo_cache `+filter,
-		args...,
+		`SELECT repo_did, owner_did, slug, name, knot_host, visibility, updated_at FROM repo_cache WHERE repo_did = ?`,
+		repoDID,
 	).Scan(&rec.RepoDID, &rec.OwnerDID, &rec.Slug, &rec.Name, &rec.KnotHost, &rec.Visibility, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RepoRecord{}, ErrNotFound
 	}
 	if err != nil {
-		return RepoRecord{}, err
+		return RepoRecord{}, fmt.Errorf("get repo %q: %w", repoDID, err)
 	}
 	rec.UpdatedAt = parseTimestamp(updatedAt)
 	return rec, nil
@@ -519,11 +578,71 @@ func (s *Store) UpsertAgentConversation(ctx context.Context, conv AgentConversat
 	return nil
 }
 
-// DeleteAgentConversation removes a persisted native agent conversation.
-func (s *Store) DeleteAgentConversation(ctx context.Context, sessionID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM agent_conversations WHERE session_id = ?`, sessionID)
+// PruneRetention deletes expired state older than cutoff while preserving all
+// pending events and any conversations or repository cache entries still
+// referenced by surviving PR sessions.
+func (s *Store) PruneRetention(ctx context.Context, cutoff time.Time) (PruneStats, error) {
+	cutoffStr := cutoff.UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("delete agent conversation %q: %w", sessionID, err)
+		return PruneStats{}, fmt.Errorf("begin retention prune: %w", err)
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }()
+
+	var stats PruneStats
+	execCount := func(query string, args ...any) (int64, error) {
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+
+	if stats.Events, err = execCount(`
+		DELETE FROM processed_events
+		WHERE status != ? AND julianday(updated_at) < julianday(?)
+	`, EventStatusPending, cutoffStr); err != nil {
+		return PruneStats{}, fmt.Errorf("prune processed_events: %w", err)
+	}
+
+	if stats.Sessions, err = execCount(`
+		DELETE FROM pr_sessions
+		WHERE paused = 0
+		  AND julianday(updated_at) < julianday(?)
+		  AND ticket_uri NOT IN (SELECT ticket_uri FROM processed_events WHERE status = ?)
+	`, cutoffStr, EventStatusPending); err != nil {
+		return PruneStats{}, fmt.Errorf("prune pr_sessions: %w", err)
+	}
+
+	if stats.Conversations, err = execCount(`
+		DELETE FROM agent_conversations
+		WHERE julianday(updated_at) < julianday(?)
+		  AND session_id NOT IN (SELECT acp_session_id FROM pr_sessions WHERE acp_session_id != '')
+	`, cutoffStr); err != nil {
+		return PruneStats{}, fmt.Errorf("prune agent_conversations: %w", err)
+	}
+
+	if stats.Commands, err = execCount(`
+		DELETE FROM ticket_body_commands
+		WHERE julianday(updated_at) < julianday(?)
+		  AND ticket_uri NOT IN (SELECT ticket_uri FROM pr_sessions)
+	`, cutoffStr); err != nil {
+		return PruneStats{}, fmt.Errorf("prune ticket_body_commands: %w", err)
+	}
+
+	if stats.Repos, err = execCount(`
+		DELETE FROM repo_cache
+		WHERE julianday(updated_at) < julianday(?)
+		  AND repo_did NOT IN (SELECT repo_did FROM pr_sessions)
+	`, cutoffStr); err != nil {
+		return PruneStats{}, fmt.Errorf("prune repo_cache: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return PruneStats{}, fmt.Errorf("commit retention prune: %w", err)
+	}
+	if stats.Events+stats.Sessions+stats.Conversations+stats.Commands+stats.Repos > 0 {
+		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return stats, nil
 }

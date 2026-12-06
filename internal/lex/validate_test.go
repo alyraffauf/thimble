@@ -162,7 +162,7 @@ func TestValidatorRejectsInvalidRecords(t *testing.T) {
 			name:       "unknown collection",
 			collection: "org.tangled.nonexistent.record",
 			payload:    `{"$type":"org.tangled.nonexistent.record"}`,
-			wantErr:    lex.ErrInvalidRecord,
+			wantErr:    lex.ErrUnknownCollection,
 		},
 	}
 

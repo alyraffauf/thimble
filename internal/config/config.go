@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"github.com/alyraffauf/thimble/internal/lex"
 )
 
 const (
@@ -39,15 +37,21 @@ type Config struct {
 	Agent     AgentConfig     `mapstructure:"agent" toml:"agent"`
 }
 
-// DaemonConfig controls local storage, worker concurrency, and logging.
+// DaemonConfig controls local storage, worker concurrency, retention, observability, and logging.
 type DaemonConfig struct {
-	DataDir       string        `mapstructure:"data_dir" toml:"data_dir"`
-	StateDB       string        `mapstructure:"state_db" toml:"state_db"`
-	WorkspacesDir string        `mapstructure:"workspaces_dir" toml:"workspaces_dir"`
-	Concurrency   int           `mapstructure:"concurrency" toml:"concurrency"`
-	ReviewTimeout time.Duration `mapstructure:"review_timeout" toml:"review_timeout"`
-	LogLevel      string        `mapstructure:"log_level" toml:"log_level"`
-	LogFormat     string        `mapstructure:"log_format" toml:"log_format"`
+	DataDir         string        `mapstructure:"data_dir" toml:"data_dir"`
+	StateDB         string        `mapstructure:"state_db" toml:"state_db"`
+	WorkspacesDir   string        `mapstructure:"workspaces_dir" toml:"workspaces_dir"`
+	Concurrency     int           `mapstructure:"concurrency" toml:"concurrency"`
+	ReviewTimeout   time.Duration `mapstructure:"review_timeout" toml:"review_timeout"`
+	ShutdownTimeout time.Duration `mapstructure:"shutdown_timeout" toml:"shutdown_timeout"`
+	RetentionDays   int           `mapstructure:"retention_days" toml:"retention_days"`
+	WorktreeTTL     time.Duration `mapstructure:"worktree_ttl" toml:"worktree_ttl"`
+	MirrorTTL       time.Duration `mapstructure:"mirror_ttl" toml:"mirror_ttl"`
+	MaxWorkspaceMB  int           `mapstructure:"max_workspace_mb" toml:"max_workspace_mb"`
+	HealthAddr      string        `mapstructure:"health_addr" toml:"health_addr"`
+	LogLevel        string        `mapstructure:"log_level" toml:"log_level"`
+	LogFormat       string        `mapstructure:"log_format" toml:"log_format"`
 }
 
 // JetstreamConfig controls the Jetstream v2 stream connection.
@@ -91,9 +95,9 @@ type MentionsConfig struct {
 }
 
 // AgentConfig controls the built-in LLM review agent backend. Provider API
-// keys are read from environment variables (ANTHROPIC_API_KEY, OPENAI_API_KEY,
-// OPENROUTER_API_KEY); provider = "codex" uses ChatGPT OAuth credentials stored
-// via `thimble auth codex login` (or ~/.codex/auth.json).
+// keys are read from environment variables or *_FILE paths (ANTHROPIC_API_KEY,
+// OPENAI_API_KEY, OPENROUTER_API_KEY); provider = "codex" uses ChatGPT OAuth
+// credentials stored via `thimble auth codex login` (or ~/.codex/auth.json).
 type AgentConfig struct {
 	Provider        string `mapstructure:"provider" toml:"provider"`
 	Model           string `mapstructure:"model" toml:"model"`
@@ -124,18 +128,23 @@ func DefaultConfig() Config {
 	dataDir := defaultDataDir()
 	return Config{
 		Daemon: DaemonConfig{
-			DataDir:       dataDir,
-			StateDB:       filepath.Join(dataDir, "thimble.db"),
-			WorkspacesDir: filepath.Join(dataDir, "workspaces"),
-			Concurrency:   2,
-			ReviewTimeout: 10 * time.Minute,
-			LogLevel:      "info",
-			LogFormat:     "text",
+			DataDir:         dataDir,
+			StateDB:         filepath.Join(dataDir, "thimble.db"),
+			WorkspacesDir:   filepath.Join(defaultCacheDir(), "workspaces"),
+			Concurrency:     2,
+			ReviewTimeout:   10 * time.Minute,
+			ShutdownTimeout: 45 * time.Second,
+			RetentionDays:   30,
+			WorktreeTTL:     24 * time.Hour,
+			MirrorTTL:       14 * 24 * time.Hour,
+			MaxWorkspaceMB:  2048,
+			HealthAddr:      "",
+			LogLevel:        "info",
+			LogFormat:       "text",
 		},
 		Jetstream: JetstreamConfig{
 			Host:          "jetstream.us-east.bsky.network",
 			FailoverHosts: []string{"jetstream.us-west.bsky.network"},
-			Collections:   lex.WatchedCollections(),
 			Zstd:          true,
 		},
 		Tangled: TangledConfig{
@@ -162,8 +171,11 @@ func DefaultConfig() Config {
 	}
 }
 
-// DefaultConfigPath returns the standard XDG config path for thimble.
+// DefaultConfigPath returns the standard systemd or XDG config path for thimble.
 func DefaultConfigPath() string {
+	if base := firstEnvDir("CONFIGURATION_DIRECTORY"); base != "" {
+		return filepath.Join(base, "config.toml")
+	}
 	if base := os.Getenv("XDG_CONFIG_HOME"); base != "" {
 		return filepath.Join(base, "thimble", "config.toml")
 	}
@@ -175,6 +187,9 @@ func DefaultConfigPath() string {
 }
 
 func defaultDataDir() string {
+	if base := firstEnvDir("STATE_DIRECTORY"); base != "" {
+		return base
+	}
 	if base := os.Getenv("XDG_DATA_HOME"); base != "" {
 		return filepath.Join(base, "thimble")
 	}
@@ -183,6 +198,33 @@ func defaultDataDir() string {
 		return ".thimble"
 	}
 	return filepath.Join(home, ".local", "share", "thimble")
+}
+
+func defaultCacheDir() string {
+	if base := firstEnvDir("CACHE_DIRECTORY"); base != "" {
+		return base
+	}
+	if base := os.Getenv("XDG_CACHE_HOME"); base != "" {
+		return filepath.Join(base, "thimble")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".thimble-cache"
+	}
+	return filepath.Join(home, ".cache", "thimble")
+}
+
+func firstEnvDir(name string) string {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return ""
+	}
+	for _, entry := range filepath.SplitList(raw) {
+		if entry != "" {
+			return entry
+		}
+	}
+	return ""
 }
 
 // HasActiveScope reports whether any auto-review scope or @mention trigger is configured.
