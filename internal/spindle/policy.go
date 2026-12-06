@@ -40,9 +40,8 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("2002::/16"),       // 6to4
 }
 
-func isPublicIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
+func isPublicAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	addr = addr.Unmap()
@@ -64,13 +63,21 @@ func isPublicIP(ip net.IP) bool {
 	return true
 }
 
+func isPublicIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	return isPublicAddr(addr)
+}
+
 func isDisallowedHostname(host string) bool {
 	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if lower == "" || lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
 		return true
 	}
-	if ip := net.ParseIP(lower); ip != nil {
-		return !isPublicIP(ip)
+	if addr, err := netip.ParseAddr(lower); err == nil {
+		return !isPublicAddr(addr)
 	}
 	return false
 }

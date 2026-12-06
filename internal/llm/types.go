@@ -322,7 +322,9 @@ func retryDelay(attempt int, hdr http.Header) time.Duration {
 	return d
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) error {
+var sleepCtx = defaultSleepCtx
+
+func defaultSleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {

@@ -3,6 +3,7 @@ package atpref
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
@@ -36,7 +37,7 @@ func ParseRepoRef(raw string) (RepoRef, error) {
 	if trimmed == "" {
 		return RepoRef{}, fmt.Errorf("repository reference is empty")
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n") {
+	if strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
 		return RepoRef{}, fmt.Errorf("invalid repository reference %q: contains whitespace", raw)
 	}
 	if strings.HasPrefix(trimmed, "did:") && !strings.Contains(trimmed, "/") {
@@ -76,7 +77,7 @@ func ParseDID(raw string) (string, error) {
 	if trimmed == "" {
 		return "", fmt.Errorf("account DID is empty")
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n") {
+	if strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
 		return "", fmt.Errorf("invalid account DID %q: contains whitespace", raw)
 	}
 	did, err := syntax.ParseDID(trimmed)

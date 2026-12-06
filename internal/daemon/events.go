@@ -103,15 +103,16 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 		parsedCmd = scope.ParseMentionCommand(bodyMD.Text, d.matcher.MentionHandles())
 	}
 
+	versionToken := ticketVersionToken(commit.Rev, commit.CID)
 	if commit.Operation == jetstream.OpUpdate {
-		prevCmd, prevCID, err := d.store.GetTicketBodyCommand(ctx, ticketURI)
+		prevCmd, prevToken, err := d.store.GetTicketBodyCommand(ctx, ticketURI)
 		if err != nil {
 			d.logger.Warn("failed to read stored ticket body command", "ticket_uri", ticketURI, "err", err)
 			return eventRetryable
 		}
 		if !hasMention || parsedCmd == scope.CommandNone {
 			if prevCmd != "" {
-				if err := d.store.SetTicketBodyCommand(ctx, ticketURI, "", commit.CID); err != nil {
+				if err := d.store.SetTicketBodyCommand(ctx, ticketURI, "", versionToken); err != nil {
 					d.logger.Warn("failed to clear ticket body command", "ticket_uri", ticketURI, "err", err)
 					return eventRetryable
 				}
@@ -119,9 +120,10 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 			return eventIgnored
 		}
 		// Deduplicate unchanged directives across adjacent versions (e.g.
-		// title-only PR edits) while allowing an identical CID replay after a
-		// transient failure and allowing a restored command after removal.
-		if string(parsedCmd) == prevCmd && (commit.CID == "" || prevCID != commit.CID) {
+		// title-only PR edits or title reverts back to an earlier CID with a
+		// new commit rev) while allowing an identical (rev, CID) stream replay
+		// after a transient failure and allowing a restored command after removal.
+		if string(parsedCmd) == prevCmd && (versionToken == "" || prevToken != versionToken) {
 			d.logger.Debug("ignoring unchanged @mention command across adjacent PR edit",
 				"ticket_uri", ticketURI,
 				"command", parsedCmd,
@@ -243,11 +245,23 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 	}, batch)
 
 	if outcome == eventQueued && dec.Trigger == scope.TriggerMention {
-		if err := d.store.SetTicketBodyCommand(ctx, ticketURI, string(cmd), commit.CID); err != nil {
+		if err := d.store.SetTicketBodyCommand(ctx, ticketURI, string(cmd), versionToken); err != nil {
 			d.logger.Warn("failed to record ticket body command transition", "ticket_uri", ticketURI, "err", err)
 		}
 	}
 	return outcome
+}
+
+// ticketVersionToken uniquely identifies a specific ticket commit version by
+// combining commit rev and CID so that a title revert (new rev, earlier CID) is
+// distinguished from a stream replay of the same commit (identical rev and CID).
+func ticketVersionToken(rev, cid string) string {
+	rev = strings.TrimSpace(rev)
+	cid = strings.TrimSpace(cid)
+	if rev != "" {
+		return rev + ":" + cid
+	}
+	return cid
 }
 
 func (d *Daemon) handlePatch(ctx, jobCtx context.Context, ev *jetstream.Event, patch *tangled.ReviewPatch, batch *cursorBatch) eventOutcome {

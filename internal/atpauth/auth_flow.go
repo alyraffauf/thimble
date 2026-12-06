@@ -52,7 +52,7 @@ func (a *OAuthAttempt) MatchesState(query url.Values) bool {
 	if a == nil || a.state == "" {
 		return false
 	}
-	got := strings.TrimSpace(query.Get("state"))
+	got := query.Get("state")
 	if got == "" {
 		return false
 	}

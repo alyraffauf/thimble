@@ -140,12 +140,18 @@ func StripCode(text string) string {
 
 // hasMatchingBacktickRun checks whether an exact run of tickLen backticks
 // occurs later in lines starting at (startLine, startCol), stopping at a blank
-// line (CommonMark inline spans do not cross paragraph boundaries).
+// line or opening fenced code block (CommonMark inline spans do not cross
+// paragraph or fenced-block boundaries).
 func hasMatchingBacktickRun(lines []string, startLine, startCol, tickLen int) bool {
 	for li := startLine; li < len(lines); li++ {
 		line := strings.TrimRight(lines[li], "\r")
-		if li > startLine && strings.TrimSpace(line) == "" {
-			return false
+		if li > startLine {
+			if strings.TrimSpace(line) == "" {
+				return false
+			}
+			if _, _, isFence := parseOpeningFence(line); isFence {
+				return false
+			}
 		}
 		col := 0
 		if li == startLine {

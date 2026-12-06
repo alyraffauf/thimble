@@ -174,11 +174,12 @@ func ValidateReceipt(receipt Receipt, expectedRepoDID, expectedCollection, expec
 }
 
 func normalizeHost(raw string, allowInsecureLoopback bool) (string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return "", errors.New("knot host must not be empty")
-	}
+	trimmed := strings.TrimSpace(raw)
 	if !strings.Contains(trimmed, "://") {
+		trimmed = strings.TrimRight(trimmed, "/")
+		if trimmed == "" {
+			return "", errors.New("knot host must not be empty")
+		}
 		trimmed = "https://" + trimmed
 	}
 	parsed, err := url.Parse(trimmed)

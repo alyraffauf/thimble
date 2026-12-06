@@ -365,8 +365,9 @@ func formatBoundedFileList(files []string, limit int) string {
 
 func shortSHA(oid string) string {
 	oid = strings.TrimSpace(oid)
-	if len(oid) > 7 {
-		return oid[:7]
+	runes := []rune(oid)
+	if len(runes) > 7 {
+		return string(runes[:7])
 	}
 	return oid
 }

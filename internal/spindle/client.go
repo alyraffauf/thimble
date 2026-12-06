@@ -137,11 +137,12 @@ func (c *Client) GetPipeline(ctx context.Context, repoDID, pipelineID string) (*
 }
 
 func normalizeSpindleHost(raw string, allowPrivate bool) (string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return "", fmt.Errorf("spindle host must not be empty")
-	}
+	trimmed := strings.TrimSpace(raw)
 	if !strings.Contains(trimmed, "://") {
+		trimmed = strings.TrimRight(trimmed, "/")
+		if trimmed == "" {
+			return "", fmt.Errorf("spindle host must not be empty")
+		}
 		trimmed = "https://" + trimmed
 	}
 	parsed, err := url.Parse(trimmed)

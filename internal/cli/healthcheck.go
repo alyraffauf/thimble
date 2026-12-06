@@ -134,5 +134,10 @@ func buildHealthcheckURL(rawAddr string, ready bool) (string, error) {
 	case "::":
 		host = "::1"
 	}
-	return "http://" + net.JoinHostPort(host, port) + path, nil
+	rawURL := "http://" + net.JoinHostPort(host, port) + path
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || u.User != nil || u.Path != path || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid healthcheck address %q", rawAddr)
+	}
+	return u.String(), nil
 }

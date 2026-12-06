@@ -100,7 +100,8 @@ func stripTrailingVerdictLine(body string) string {
 		return ""
 	}
 	last := strings.TrimSpace(lines[len(lines)-1])
-	plain := strings.TrimLeft(last, "*_ ")
+	noEmphasis := strings.NewReplacer("*", "", "_", "").Replace(last)
+	plain := strings.TrimLeft(noEmphasis, "# ")
 	if strings.HasPrefix(strings.ToLower(plain), "verdict:") {
 		lines = lines[:len(lines)-1]
 		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {

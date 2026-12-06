@@ -3,6 +3,7 @@ package scope
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
@@ -317,8 +318,11 @@ func scanLineHandles(line string, handles *orderedSet) {
 			continue
 		}
 		// Require a non-identifier boundary before '@' so emails do not match.
-		if i > 0 && isIdentifierBoundaryChar(rune(line[i-1])) {
-			continue
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(line[:i])
+			if isIdentifierBoundaryChar(prev) {
+				continue
+			}
 		}
 		start := i + 1
 		end := start

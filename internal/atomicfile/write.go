@@ -60,8 +60,13 @@ func MkdirAllSync(path string, perm os.FileMode) error {
 
 	for i := len(missing) - 1; i >= 0; i-- {
 		dir := missing[i]
-		if err := os.Mkdir(dir, perm); err != nil && !errors.Is(err, os.ErrExist) {
-			return err
+		if err := os.Mkdir(dir, perm); err != nil {
+			if !errors.Is(err, os.ErrExist) {
+				return err
+			}
+			if info, statErr := os.Stat(dir); statErr != nil || !info.IsDir() {
+				return err
+			}
 		}
 		parent := filepath.Dir(dir)
 		if err := SyncDir(parent); err != nil {

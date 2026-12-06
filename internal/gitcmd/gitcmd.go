@@ -77,6 +77,12 @@ func ClipUTF8(s string, maxBytes int) (string, bool) {
 // ClipUTF8WithNotice clips s so the returned string (including notice when
 // truncated) does not exceed maxBytes and never splits a UTF-8 rune.
 func ClipUTF8WithNotice(s string, maxBytes int, notice string) (string, bool) {
+	if len(s) == 0 {
+		return "", false
+	}
+	if maxBytes <= 0 {
+		return "", true
+	}
 	if len(s) <= maxBytes {
 		return s, false
 	}
@@ -181,6 +187,9 @@ type cappedBuffer struct {
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if c.limit <= 0 {
 		return c.buf.Write(p)
 	}

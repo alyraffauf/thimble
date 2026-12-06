@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -509,7 +510,9 @@ func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles
 }
 
 func parseNumstatZ(raw []byte, ignored map[string]struct{}) (added, deleted int, hasBinaryOrUnknown bool) {
-	for _, entry := range bytes.Split(raw, []byte{0}) {
+	tokens := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		entry := tokens[i]
 		if len(entry) == 0 {
 			continue
 		}
@@ -517,9 +520,25 @@ func parseNumstatZ(raw []byte, ignored map[string]struct{}) (added, deleted int,
 		if len(parts) < 3 {
 			continue
 		}
-		filePath := string(parts[2])
-		if _, skip := ignored[filePath]; skip {
-			continue
+		if len(parts[2]) == 0 {
+			// Git -z rename/copy format: "<added>\t<deleted>\t\0<oldpath>\0<newpath>\0".
+			if i+2 >= len(tokens) || len(tokens[i+1]) == 0 || len(tokens[i+2]) == 0 {
+				hasBinaryOrUnknown = true
+				break
+			}
+			oldPath := string(tokens[i+1])
+			newPath := string(tokens[i+2])
+			i += 2
+			_, skipOld := ignored[oldPath]
+			_, skipNew := ignored[newPath]
+			if skipOld && skipNew {
+				continue
+			}
+		} else {
+			filePath := string(parts[2])
+			if _, skip := ignored[filePath]; skip {
+				continue
+			}
 		}
 		aStr := strings.TrimSpace(string(parts[0]))
 		dStr := strings.TrimSpace(string(parts[1]))
@@ -529,7 +548,11 @@ func parseNumstatZ(raw []byte, ignored map[string]struct{}) (added, deleted int,
 		}
 		a, errA := strconv.Atoi(aStr)
 		d, errD := strconv.Atoi(dStr)
-		if errA != nil || errD != nil {
+		if errA != nil || errD != nil || a < 0 || d < 0 {
+			hasBinaryOrUnknown = true
+			continue
+		}
+		if added > math.MaxInt-a || deleted > math.MaxInt-d {
 			hasBinaryOrUnknown = true
 			continue
 		}
@@ -540,10 +563,17 @@ func parseNumstatZ(raw []byte, ignored map[string]struct{}) (added, deleted int,
 }
 
 func formatStatFromNumstatZ(raw []byte, ignored map[string]struct{}, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	const truncationNotice = "\n... (stat truncated)"
 	var b strings.Builder
 	fileCount := 0
 	totalAdded, totalDeleted := 0, 0
-	for _, entry := range bytes.Split(raw, []byte{0}) {
+	truncated := false
+	tokens := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		entry := tokens[i]
 		if len(entry) == 0 {
 			continue
 		}
@@ -551,9 +581,25 @@ func formatStatFromNumstatZ(raw []byte, ignored map[string]struct{}, maxBytes in
 		if len(parts) < 3 {
 			continue
 		}
-		filePath := string(parts[2])
-		if _, skip := ignored[filePath]; skip {
-			continue
+		var filePath string
+		if len(parts[2]) == 0 {
+			if i+2 >= len(tokens) || len(tokens[i+1]) == 0 || len(tokens[i+2]) == 0 {
+				break
+			}
+			oldPath := string(tokens[i+1])
+			newPath := string(tokens[i+2])
+			i += 2
+			_, skipOld := ignored[oldPath]
+			_, skipNew := ignored[newPath]
+			if skipOld && skipNew {
+				continue
+			}
+			filePath = oldPath + " => " + newPath
+		} else {
+			filePath = string(parts[2])
+			if _, skip := ignored[filePath]; skip {
+				continue
+			}
 		}
 		fileCount++
 		aStr := strings.TrimSpace(string(parts[0]))
@@ -561,21 +607,33 @@ func formatStatFromNumstatZ(raw []byte, ignored map[string]struct{}, maxBytes in
 		if aStr == "-" || dStr == "-" {
 			fmt.Fprintf(&b, " %s | Bin\n", filePath)
 		} else {
-			a, _ := strconv.Atoi(aStr)
-			d, _ := strconv.Atoi(dStr)
-			totalAdded += a
-			totalDeleted += d
-			fmt.Fprintf(&b, " %s | +%d -%d\n", filePath, a, d)
+			a, errA := strconv.Atoi(aStr)
+			d, errD := strconv.Atoi(dStr)
+			if errA != nil || errD != nil || a < 0 || d < 0 {
+				fmt.Fprintf(&b, " %s | Bin\n", filePath)
+			} else {
+				if totalAdded <= math.MaxInt-a {
+					totalAdded += a
+				}
+				if totalDeleted <= math.MaxInt-d {
+					totalDeleted += d
+				}
+				fmt.Fprintf(&b, " %s | +%d -%d\n", filePath, a, d)
+			}
 		}
-		if b.Len() >= maxBytes {
-			clipped, _ := gitcmd.ClipUTF8WithNotice(b.String(), maxBytes, "\n... (stat truncated)")
-			return clipped
+		if b.Len() > maxBytes {
+			truncated = true
+			break
 		}
 	}
-	if fileCount > 0 {
+	if !truncated && fileCount > 0 {
 		fmt.Fprintf(&b, " %d files changed, %d insertions(+), %d deletions(-)", fileCount, totalAdded, totalDeleted)
 	}
-	return strings.TrimSpace(b.String())
+	out := strings.TrimSpace(b.String())
+	if truncated || len(out) > maxBytes {
+		return gitcmd.AppendTruncationNotice(out, maxBytes, truncationNotice)
+	}
+	return out
 }
 
 func isValidHexOID(oid string) bool {
@@ -617,9 +675,11 @@ func (m *Manager) RemoveWorktree(ctx context.Context, repoDID, ticketRkey string
 
 	mirror := m.mirrorDir(repoDID)
 	checkout := m.CheckoutDir(repoDID, ticketRkey)
-	if _, err := os.Stat(mirror); err == nil {
+	if minfo, err := os.Stat(mirror); err == nil {
+		origMod := minfo.ModTime()
 		_, _ = runGit(ctx, mirror, "worktree", "remove", "--force", checkout)
 		_, _ = runGit(ctx, mirror, "worktree", "prune")
+		_ = os.Chtimes(mirror, origMod, origMod)
 	}
 	err = os.RemoveAll(checkout)
 	if parent := filepath.Dir(checkout); parent != "" {
@@ -781,6 +841,14 @@ func (m *Manager) evictRepoWorktrees(
 		return nil
 	}
 	mirror := filepath.Join(mirrorsRoot, repoSeg+".git")
+	var (
+		hasOrigMirrorMod bool
+		origMirrorMod    time.Time
+	)
+	if minfo, serr := os.Stat(mirror); serr == nil {
+		hasOrigMirrorMod = true
+		origMirrorMod = minfo.ModTime()
+	}
 	prunedRepo := false
 	for _, ticketEntry := range ticketEntries {
 		if err := ctx.Err(); err != nil {
@@ -800,7 +868,7 @@ func (m *Manager) evictRepoWorktrees(
 			continue
 		}
 		size := dirSizeBytes(checkoutDir)
-		if _, serr := os.Stat(mirror); serr == nil {
+		if hasOrigMirrorMod {
 			_, _ = runGit(ctx, mirror, "worktree", "remove", "--force", checkoutDir)
 			prunedRepo = true
 		}
@@ -811,6 +879,9 @@ func (m *Manager) evictRepoWorktrees(
 	}
 	if prunedRepo {
 		_, _ = runGit(ctx, mirror, "worktree", "prune")
+		if hasOrigMirrorMod {
+			_ = os.Chtimes(mirror, origMirrorMod, origMirrorMod)
+		}
 	}
 	if rem, err := os.ReadDir(repoCheckoutsDir); err == nil && len(rem) == 0 {
 		_ = os.Remove(repoCheckoutsDir)
