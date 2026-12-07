@@ -26,9 +26,7 @@ type AnthropicProvider struct {
 
 // NewAnthropicProvider constructs an Anthropic Messages API provider.
 func NewAnthropicProvider(apiKey, baseURL string, client *http.Client) *AnthropicProvider {
-	if client == nil {
-		client = newProviderClient(defaultHTTPTimeout)
-	}
+	client = guardProviderClient(client, defaultHTTPTimeout)
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
 		baseURL = defaultAnthropicBaseURL
@@ -91,7 +89,9 @@ type anthropicRequest struct {
 }
 
 type anthropicResponse struct {
+	Type       string                  `json:"type"`
 	ID         string                  `json:"id"`
+	Role       string                  `json:"role"`
 	Model      string                  `json:"model"`
 	Content    []anthropicContentBlock `json:"content"`
 	StopReason string                  `json:"stop_reason"`
@@ -192,6 +192,14 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req ChatRequest) (ChatResp
 	var parsed anthropicResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return ChatResponse{}, fmt.Errorf("decode anthropic response: %w", err)
+	}
+	if parsed.Type == "error" {
+		// Anthropic can deliver an error envelope with HTTP 200 (for example
+		// when a proxy or overload path rewrites the status).
+		return ChatResponse{}, formatProviderAPIError("anthropic", status, raw)
+	}
+	if parsed.Type != "message" || strings.TrimSpace(parsed.ID) == "" || strings.TrimSpace(parsed.Role) == "" {
+		return ChatResponse{}, fmt.Errorf("anthropic response is not a message (type=%q id=%q role=%q)", parsed.Type, parsed.ID, parsed.Role)
 	}
 
 	outBlocks := make([]ContentBlock, 0, len(parsed.Content))

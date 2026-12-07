@@ -23,6 +23,9 @@ func mustLogCBORMode() cbor.DecMode {
 		IndefLength:       cbor.IndefLengthForbidden,
 		FieldNameMatching: cbor.FieldNameMatchingCaseSensitive,
 		UTF8:              cbor.UTF8DecodeInvalid,
+		// Reject duplicate map keys in both header and body so a later
+		// {op: 1} cannot shadow an earlier {op: -1} stream error.
+		DupMapKey: cbor.DupMapKeyEnforcedAPF,
 	}.DecMode()
 	if err != nil {
 		panic(fmt.Sprintf("spindle: init CBOR decode mode: %v", err))

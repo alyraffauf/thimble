@@ -20,6 +20,7 @@ import (
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/knot"
 	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -69,17 +70,35 @@ func genTIDStr(t *rapid.T, label string) string {
 
 // --- Fault-injecting RecordPutter for AttestationQueue state machine ---
 
+// errCommitThenFail makes faultPutter store the record (the PDS committed it)
+// and then report failure (the acknowledgement was lost).
+var errCommitThenFail = errors.New("PDS committed record but acknowledgement was lost")
+
 type faultPutter struct {
 	mu            sync.Mutex
 	failNext      func(callIdx int, in atpauth.PutRecordInput) error
 	calls         []atpauth.PutRecordInput
-	successCounts map[string]int // actorDID + "/" + rkey -> count of successful puts
+	successCounts map[string]int            // actorDID + "/" + rkey -> acknowledged successful puts
+	store         map[string]map[string]any // actorDID + "/" + rkey -> stored record (JSON-normalized)
 }
 
 func newFaultPutter() *faultPutter {
 	return &faultPutter{
 		successCounts: make(map[string]int),
+		store:         make(map[string]map[string]any),
 	}
+}
+
+func normalizeJSON(v any) map[string]any {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		panic(err)
+	}
+	return out
 }
 
 func (p *faultPutter) PutRecord(ctx context.Context, input atpauth.PutRecordInput) error {
@@ -90,13 +109,41 @@ func (p *faultPutter) PutRecord(ctx context.Context, input atpauth.PutRecordInpu
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	key := input.Repo + "/" + input.Rkey
 	if p.failNext != nil {
 		if err := p.failNext(idx, input); err != nil {
+			if errors.Is(err, errCommitThenFail) {
+				p.store[key] = normalizeJSON(input.Record)
+			}
 			return err
 		}
 	}
-	p.successCounts[input.Repo+"/"+input.Rkey]++
+	p.store[key] = normalizeJSON(input.Record)
+	p.successCounts[key]++
 	return nil
+}
+
+// refAttestationRecord is the independently written wire payload for entry.
+func refAttestationRecord(entry AttestationEntry) map[string]any {
+	rec := map[string]any{
+		"$type":     "org.tangled.graph.attestation",
+		"subject":   map[string]any{"uri": entry.Subject.URI, "cid": entry.Subject.CID},
+		"createdAt": entry.CreatedAt,
+	}
+	if entry.Change != "" {
+		rec["change"] = entry.Change
+	}
+	return rec
+}
+
+// refQueueable reports whether an entry fits the queue's documented limits:
+// a change of at most 16 KiB and an encoded file of at most 64 KiB.
+func refQueueable(entry AttestationEntry) bool {
+	if len(entry.Change) > 16<<10 {
+		return false
+	}
+	raw, _ := json.Marshal(entry)
+	return len(raw) <= 64<<10
 }
 
 // --- Rapid StateMachine for AttestationQueue ---
@@ -113,6 +160,8 @@ type attestationQueueSM struct {
 	pending   map[string]map[string]AttestationEntry
 	submitted map[string]map[string]AttestationEntry
 	corrupted map[string]map[string]struct{}
+	known     map[string]AttestationEntry // actor + "/" + rkey -> every entry ever generated
+	cursor    map[string]string           // last file name processed by a retry batch
 }
 
 func (m *attestationQueueSM) init(baseDir string) {
@@ -127,6 +176,8 @@ func (m *attestationQueueSM) init(baseDir string) {
 	m.pending = make(map[string]map[string]AttestationEntry)
 	m.submitted = make(map[string]map[string]AttestationEntry)
 	m.corrupted = make(map[string]map[string]struct{})
+	m.known = make(map[string]AttestationEntry)
+	m.cursor = make(map[string]string)
 	for _, a := range m.actors {
 		m.pending[a] = make(map[string]AttestationEntry)
 		m.submitted[a] = make(map[string]AttestationEntry)
@@ -147,27 +198,38 @@ func (m *attestationQueueSM) sortedPending(actor string) []AttestationEntry {
 	return out
 }
 
+func genChange(t *rapid.T) string {
+	if rapid.IntRange(0, 3).Draw(t, "change_big") != 0 {
+		return rapid.SampledFrom([]string{"", "chg-1", "chg-2"}).Draw(t, "change")
+	}
+	// Straddle the 16 KiB change cap and (with escape-heavy bytes) the 64 KiB file cap.
+	n := rapid.SampledFrom([]int{16<<10 - 1, 16 << 10, 16<<10 + 1, 10850, 10950}).Draw(t, "change_len")
+	ch := rapid.SampledFrom([]string{"a", "\x01", `"`}).Draw(t, "change_char")
+	return strings.Repeat(ch, n)
+}
+
 func (m *attestationQueueSM) QueueAndSubmit(t *rapid.T) {
 	actor := m.pickActor(t)
 	// Advance clock by 1ms each submit so generated TIDs are strictly unique & monotonic.
 	m.clock = m.clock.Add(time.Millisecond)
 	uri := fmt.Sprintf("at://%s/org.tangled.feed.comment/%s", "did:plc:repoaaaaaaaaaaaaaaaaaaaa", genTIDStr(t, "subj_rk"))
 	cidStr := makeValidCID(rapid.SliceOfN(rapid.Byte(), 1, 24).Draw(t, "cid_b"))
-	change := rapid.SampledFrom([]string{"", "chg-1", "chg-2"}).Draw(t, "change")
-	shouldFail := rapid.Bool().Draw(t, "put_fail")
+	change := genChange(t)
+	failMode := rapid.IntRange(0, 2).Draw(t, "put_fail_mode") // 0 ok, 1 fail, 2 committed but ack lost
 
 	startCalls := len(m.putter.calls)
-	if shouldFail {
-		m.putter.failNext = func(int, atpauth.PutRecordInput) error {
-			return errors.New("transient PDS 503")
-		}
-	} else {
+	switch failMode {
+	case 0:
 		m.putter.failNext = nil
+	case 1:
+		m.putter.failNext = func(int, atpauth.PutRecordInput) error { return errors.New("transient PDS 503") }
+	case 2:
+		m.putter.failNext = func(int, atpauth.PutRecordInput) error { return errCommitThenFail }
 	}
 
 	err := m.queue.QueueAndSubmit(context.Background(), m.putter, actor, uri, cidStr, change)
 	if len(m.putter.calls) != startCalls+1 {
-		t.Fatalf("expected exactly 1 PutRecord call, got %d", len(m.putter.calls)-startCalls)
+		t.Fatalf("expected exactly 1 PutRecord call (direct submit is always attempted), got %d", len(m.putter.calls)-startCalls)
 	}
 	call := m.putter.calls[startCalls]
 	if call.Repo != actor || call.Collection != AttestationCollection {
@@ -183,17 +245,27 @@ func (m *attestationQueueSM) QueueAndSubmit(t *rapid.T) {
 		Change:    change,
 		CreatedAt: m.clock.UTC().Format(time.RFC3339),
 	}
+	m.known[actor+"/"+entry.Rkey] = entry
+	if got, want := normalizeJSON(call.Record), refAttestationRecord(entry); !reflect.DeepEqual(got, want) {
+		t.Fatalf("QueueAndSubmit record payload mismatch:\n got: %v\nwant: %v", got, want)
+	}
 
-	if shouldFail {
-		if err == nil {
-			t.Fatalf("expected QueueAndSubmit error when putter failed")
-		}
-		m.pending[actor][entry.Rkey] = entry
-	} else {
+	if failMode == 0 {
 		if err != nil {
 			t.Fatalf("QueueAndSubmit unexpected error: %v", err)
 		}
 		m.submitted[actor][entry.Rkey] = entry
+		return
+	}
+	if refQueueable(entry) {
+		if !errors.Is(err, ErrAttestationQueued) || errors.Is(err, ErrAttestationNotQueued) {
+			t.Fatalf("queueable entry failed submit: want ErrAttestationQueued, got %v", err)
+		}
+		m.pending[actor][entry.Rkey] = entry
+		return
+	}
+	if !errors.Is(err, ErrAttestationNotQueued) || errors.Is(err, ErrAttestationQueued) {
+		t.Fatalf("oversized entry (change %d bytes) failed submit: want ErrAttestationNotQueued, got %v", len(change), err)
 	}
 }
 
@@ -223,34 +295,43 @@ func (m *attestationQueueSM) RetryPendingBatch(t *rapid.T) {
 	m.runRetry(t, maxItems, false)
 }
 
+// refQueueFileNames lists the model's queued *.json files (pending entries
+// plus corrupted files) in ascending order.
+func (m *attestationQueueSM) refQueueFileNames(actor string) []string {
+	var names []string
+	for rkey := range m.pending[actor] {
+		names = append(names, rkey+".json")
+	}
+	for name := range m.corrupted[actor] {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 func (m *attestationQueueSM) runRetry(t *rapid.T, maxItems int, useUnboundedMethod bool) {
 	actor := m.pickActor(t)
-	failMode := rapid.IntRange(0, 3).Draw(t, "retry_fail_mode")
-	// 0: all succeed, 1: all fail, 2: fail odd calls, 3: cancel context after 1st call
+	failMode := rapid.IntRange(0, 4).Draw(t, "retry_fail_mode")
+	// 0: all succeed, 1: all fail, 2: fail odd calls, 3: cancel context after 1st call, 4: committed but ack lost
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	expectedItems := m.sortedPending(actor)
-	corruptCount := len(m.corrupted[actor])
 
 	callBase := len(m.putter.calls)
 	m.putter.failNext = func(absIdx int, in atpauth.PutRecordInput) error {
 		rel := absIdx - callBase
 		switch failMode {
-		case 0:
-			return nil
 		case 1:
 			return errors.New("pds down")
 		case 2:
 			if rel%2 == 1 {
 				return errors.New("intermittent error")
 			}
-			return nil
 		case 3:
 			if rel == 0 {
 				cancel()
 			}
-			return nil
+		case 4:
+			return errCommitThenFail
 		}
 		return nil
 	}
@@ -267,38 +348,52 @@ func (m *attestationQueueSM) runRetry(t *rapid.T, maxItems int, useUnboundedMeth
 		retried, remaining, warnings, err = m.queue.RetryPendingBatch(ctx, m.putter, actor, maxItems)
 	}
 
-	// Simulate exact model outcome.
-	wantRetried := 0
-	wantRemaining := len(expectedItems) + corruptCount
-	wantWarnings := corruptCount
+	// Simulate the exact model outcome: files are visited in name order
+	// starting after the persisted cursor (wrapping around); every visited
+	// file, readable or not, counts toward maxItems.
+	names := m.refQueueFileNames(actor)
+	start := 0
+	if cur := m.cursor[actor]; cur != "" {
+		for start < len(names) && names[start] <= cur {
+			start++
+		}
+	}
+	order := append(slices.Clone(names[start:]), names[:start]...)
+	wantRemaining := len(names)
+	wantRetried, wantWarnings, calls, processed := 0, 0, 0, 0
 	var wantErr error
-	attempted := 0
+	var attemptedEntries []AttestationEntry
 	canceled := false
-	for idx, entry := range expectedItems {
-		if !useUnboundedMethod && maxItems > 0 && attempted >= maxItems {
+	for _, name := range order {
+		if !useUnboundedMethod && maxItems > 0 && processed >= maxItems {
 			break
 		}
 		if canceled {
 			wantErr = context.Canceled
 			break
 		}
-		attempted++
+		processed++
+		m.cursor[actor] = name
+		if _, bad := m.corrupted[actor][name]; bad {
+			wantWarnings++
+			continue
+		}
+		entry := m.pending[actor][strings.TrimSuffix(name, ".json")]
+		attemptedEntries = append(attemptedEntries, entry)
 		var failed bool
 		switch failMode {
-		case 1:
+		case 1, 4:
 			failed = true
 		case 2:
-			failed = idx%2 == 1
+			failed = calls%2 == 1
 		case 3:
-			if idx == 0 {
-				canceled = true
-			}
+			canceled = calls == 0
 		}
+		calls++
 		if failed {
 			wantWarnings++
 			continue
 		}
-		// Succeeded -> remove from pending, record in submitted.
 		delete(m.pending[actor], entry.Rkey)
 		m.submitted[actor][entry.Rkey] = entry
 		wantRetried++
@@ -317,15 +412,17 @@ func (m *attestationQueueSM) runRetry(t *rapid.T, maxItems int, useUnboundedMeth
 	if len(warnings) != wantWarnings {
 		t.Fatalf("warnings=%d want %d (%v)", len(warnings), wantWarnings, warnings)
 	}
-	if len(m.putter.calls)-callBase != attempted {
-		t.Fatalf("putter calls=%d want %d", len(m.putter.calls)-callBase, attempted)
+	if len(m.putter.calls)-callBase != len(attemptedEntries) {
+		t.Fatalf("putter calls=%d want %d", len(m.putter.calls)-callBase, len(attemptedEntries))
 	}
-	// Verify every retried call preserved exact original Rkey and subject.
-	for i := range attempted {
+	// Every replayed call carries the original rkey and exact original payload.
+	for i, orig := range attemptedEntries {
 		gotCall := m.putter.calls[callBase+i]
-		orig := expectedItems[i]
 		if gotCall.Rkey != orig.Rkey || gotCall.Repo != actor || gotCall.Collection != AttestationCollection {
 			t.Fatalf("retry call %d mismatched original entry: call=%+v orig=%+v", i, gotCall, orig)
+		}
+		if got, want := normalizeJSON(gotCall.Record), refAttestationRecord(orig); !reflect.DeepEqual(got, want) {
+			t.Fatalf("retry call %d payload mismatch:\n got: %v\nwant: %v", i, got, want)
 		}
 	}
 }
@@ -429,12 +526,33 @@ func (m *attestationQueueSM) InjectCorruptedFile(t *rapid.T) {
 }
 
 func (m *attestationQueueSM) Check(t *rapid.T) {
-	// 1. Deduplication invariant: no successfully submitted attestation is ever submitted more than once.
 	m.putter.mu.Lock()
+	// 1. No attestation is ever acknowledged twice, and the PDS holds exactly
+	// one logical record per (repo, rkey) whose payload equals the original
+	// entry, even after ack-lost replays.
 	for key, cnt := range m.putter.successCounts {
 		if cnt > 1 {
 			m.putter.mu.Unlock()
 			t.Fatalf("duplicate successful submission for %s (count=%d)", key, cnt)
+		}
+	}
+	for key, rec := range m.putter.store {
+		entry, ok := m.known[key]
+		if !ok {
+			m.putter.mu.Unlock()
+			t.Fatalf("PDS holds record %s that the model never generated", key)
+		}
+		if want := refAttestationRecord(entry); !reflect.DeepEqual(rec, want) {
+			m.putter.mu.Unlock()
+			t.Fatalf("PDS record %s payload drifted:\n got: %v\nwant: %v", key, rec, want)
+		}
+	}
+	for actor, entries := range m.submitted {
+		for rkey := range entries {
+			if _, ok := m.putter.store[actor+"/"+rkey]; !ok {
+				m.putter.mu.Unlock()
+				t.Fatalf("submitted attestation %s/%s missing from PDS", actor, rkey)
+			}
 		}
 	}
 	m.putter.mu.Unlock()
@@ -457,11 +575,24 @@ func (m *attestationQueueSM) Check(t *rapid.T) {
 		if len(warnings) != len(m.corrupted[actor]) {
 			t.Fatalf("Check Pending(%s) warnings=%d want %d", actor, len(warnings), len(m.corrupted[actor]))
 		}
-		// 3. Corrupted files remain untouched on disk (never silently deleted).
 		dir := m.queue.actorDir(actor)
+		// 3. Corrupted files remain untouched on disk (never silently deleted).
 		for name := range m.corrupted[actor] {
 			if _, statErr := os.Stat(filepath.Join(dir, name)); statErr != nil {
 				t.Fatalf("corrupted file %s was unexpectedly removed or inaccessible: %v", name, statErr)
+			}
+		}
+		// 4. Every file the queue itself persisted can be read back.
+		files, _ := os.ReadDir(dir)
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+				continue
+			}
+			if _, bad := m.corrupted[actor][f.Name()]; bad {
+				continue
+			}
+			if _, rerr := readPendingAttestation(filepath.Join(dir, f.Name())); rerr != nil {
+				t.Fatalf("queue persisted unreadable file %s: %v", f.Name(), rerr)
 			}
 		}
 	}
@@ -530,6 +661,14 @@ func FuzzParseAttestationQueueFile(f *testing.F) {
 	f.Add(validTID+".json", []byte("{invalid"))
 	f.Add(validTID+".json", []byte("{}"))
 	f.Add("bad.json", make([]byte, maxAttestationFileBytes+1))
+	// Entries straddling the file cap: exactly at, and one byte past, the limit.
+	for _, size := range []int{maxAttestationFileBytes - 1, maxAttestationFileBytes, maxAttestationFileBytes + 1} {
+		entry := AttestationEntry{Rkey: validTID, Subject: AttestationSubject{URI: "at://did:plc:abcdefghijklmnopqrstuvwx/org.tangled.feed.comment/" + validTID, CID: validCID}, CreatedAt: "2026-06-01T12:00:00Z"}
+		base, _ := json.Marshal(entry)
+		entry.Change = strings.Repeat("c", size-len(base)-len(`,"change":""`))
+		raw, _ := json.Marshal(entry)
+		f.Add(validTID+".json", raw)
+	}
 
 	dir := f.TempDir()
 	var seq atomic.Uint64
@@ -645,7 +784,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 		"cid": validCID,
 		"value": map[string]any{
 			"$type":     lex.CollectionPatch,
-			"ticket":    ticketURI,
+			"ticket":    "3k2yihcrp6f2c", // lexicon format: record-key, not an AT-URI
 			"base":      map[string]any{"oid": "1111111111111111111111111111111111111111"},
 			"head":      map[string]any{"oid": "2222222222222222222222222222222222222222"},
 			"createdAt": "2026-06-01T12:00:00Z",
@@ -763,6 +902,10 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 				if err != nil || patch == nil {
 					t.Fatalf("GetPatch expected success (bOc=%d kOc=%d resolve=%d), got err=%v", bOc, kOc, resolveMode, err)
 				}
+				if patch.Ticket != "3k2yihcrp6f2c" || patch.Base == nil || patch.Base.Oid != "1111111111111111111111111111111111111111" ||
+					patch.Head == nil || patch.Head.Oid != "2222222222222222222222222222222222222222" {
+					t.Fatalf("GetPatch decoded wrong fields: %+v", patch)
+				}
 			} else {
 				if err == nil {
 					t.Fatalf("GetPatch expected error (bOc=%d kOc=%d resolve=%d), got nil", bOc, kOc, resolveMode)
@@ -827,7 +970,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 			var calls int
 			switch caseKind {
 			case 0: // empty repoDID never falls back even on Bobbin 404/500
-				_, err := queryWithKnotFallback(context.Background(), client, "", func(ac *atclient.APIClient) (string, error) {
+				_, err := queryWithKnotFallback(context.Background(), client, "", func(ac *xrpcclient.Client) (string, error) {
 					calls++
 					return "", &atclient.APIError{StatusCode: 404, Name: "NotFound"}
 				})
@@ -835,7 +978,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 					t.Fatalf("empty repoDID: calls=%d err=%v", calls, err)
 				}
 			case 1: // ErrResponseTooLarge never falls back
-				_, err := queryWithKnotFallback(context.Background(), client, repoDID, func(ac *atclient.APIClient) (string, error) {
+				_, err := queryWithKnotFallback(context.Background(), client, repoDID, func(ac *xrpcclient.Client) (string, error) {
 					calls++
 					return "", ErrResponseTooLarge
 				})
@@ -845,7 +988,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 			case 2: // canceled ctx never falls back
 				cctx, cancel := context.WithCancel(context.Background())
 				cancel()
-				_, err := queryWithKnotFallback(cctx, client, repoDID, func(ac *atclient.APIClient) (string, error) {
+				_, err := queryWithKnotFallback(cctx, client, repoDID, func(ac *xrpcclient.Client) (string, error) {
 					calls++
 					return "", &atclient.APIError{StatusCode: 503, Name: "Unavailable"}
 				})
@@ -854,7 +997,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 				}
 			case 3: // Bobbin 404 + knot 500 -> error must NOT satisfy isHTTPNotFound
 				knotErr := &atclient.APIError{StatusCode: 500, Name: "InternalServerError"}
-				_, err := queryWithKnotFallback(context.Background(), client, repoDID, func(ac *atclient.APIClient) (string, error) {
+				_, err := queryWithKnotFallback(context.Background(), client, repoDID, func(ac *xrpcclient.Client) (string, error) {
 					calls++
 					if calls == 1 {
 						return "", &atclient.APIError{StatusCode: 404, Name: "NotFound"}
@@ -870,7 +1013,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 				}
 			case 4: // Bobbin 404 + knot transport error -> must NOT satisfy isHTTPNotFound
 				transportErr := errors.New("connection reset by peer")
-				_, err := queryWithKnotFallback(context.Background(), client, repoDID, func(ac *atclient.APIClient) (string, error) {
+				_, err := queryWithKnotFallback(context.Background(), client, repoDID, func(ac *xrpcclient.Client) (string, error) {
 					calls++
 					if calls == 1 {
 						return "", &atclient.APIError{StatusCode: 404, Name: "NotFound"}
@@ -1035,6 +1178,9 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tangledclient.New: %v", err)
 	}
+	// Unconfirmed reconciliation keeps polling until its deadline; keep it short.
+	client.reconcileTimeout = 30 * time.Millisecond
+	client.reconcilePoll = 5 * time.Millisecond
 
 	rapid.Check(t, func(t *rapid.T) {
 		isUpdate := rapid.Bool().Draw(t, "is_update")

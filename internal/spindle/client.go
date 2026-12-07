@@ -1,13 +1,15 @@
 package spindle
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atclient"
+	"github.com/alyraffauf/thimble/internal/netpolicy"
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
@@ -56,7 +58,7 @@ type Options struct {
 type Client struct {
 	host       string
 	httpClient *http.Client
-	api        *atclient.APIClient
+	api        *xrpcclient.Client
 }
 
 // New creates a spindle Client for host (either a bare hostname or URL).
@@ -71,9 +73,10 @@ func New(host string, opts Options) (*Client, error) {
 	return &Client{
 		host:       normalized,
 		httpClient: httpClient,
-		api: &atclient.APIClient{
-			Client: httpClient,
-			Host:   normalized,
+		api: &xrpcclient.Client{
+			HTTP:             httpClient,
+			Host:             normalized,
+			MaxResponseBytes: cmp.Or(max(opts.MaxResponseBytes, 0), defaultMaxResponseBytes),
 		},
 	}, nil
 }
@@ -165,7 +168,7 @@ func normalizeSpindleHost(raw string, allowPrivate bool) (string, error) {
 	if parsed.Host == "" || parsed.Hostname() == "" {
 		return "", fmt.Errorf("spindle host %q is missing hostname", raw)
 	}
-	if !allowPrivate && isDisallowedHostname(parsed.Hostname()) {
+	if !allowPrivate && netpolicy.IsDisallowedHostname(parsed.Hostname()) {
 		return "", fmt.Errorf("%w: spindle host %q is not a public host", ErrDestinationBlocked, parsed.Hostname())
 	}
 	return strings.TrimRight(parsed.String(), "/"), nil

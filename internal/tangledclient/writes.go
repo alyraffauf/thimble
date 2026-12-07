@@ -1,6 +1,7 @@
 package tangledclient
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,7 +21,12 @@ import (
 const (
 	finishWriteTimeout    = 10 * time.Second
 	reconcileWriteTimeout = 5 * time.Second
+	reconcilePollInterval = 500 * time.Millisecond
 )
+
+// errReconcileMismatch reports that the record at the target rkey definitively
+// holds different content than the write being reconciled.
+var errReconcileMismatch = errors.New("record at rkey does not match submitted comment")
 
 // ErrSummaryUpdateUnavailable indicates a definite non-committed failure to
 // update an existing summary comment in place (such as missing putRecord OAuth
@@ -29,14 +35,20 @@ const (
 var ErrSummaryUpdateUnavailable = errors.New("in-place summary update unavailable")
 
 // ErrWriteOutcomeAmbiguous indicates a knot write failed with a non-4xx error
-// and follow-up reconciliation could not prove whether the record was committed.
-// Callers must not blindly retry with a new record key.
+// (or returned an unusable receipt) and follow-up reconciliation could not
+// prove whether the record was committed. The knot may still commit it later.
+// Callers must retry with the same CommentOptions.CreateRkey (never a new
+// one); a retry that hits the committed record reconciles to success.
 var ErrWriteOutcomeAmbiguous = errors.New("knot write outcome is ambiguous")
 
 // CommentOptions optionally pins the resolved repository DID, target ticket
 // strongRef, optional replyTo comment strongRef, optional caller-assigned rkey
 // for idempotent createRecord, or optional existing comment rkey to update in
 // place via com.atproto.repo.putRecord.
+//
+// When CommentOnPullRequest returns an error wrapping ErrWriteOutcomeAmbiguous,
+// callers must retry with the same CreateRkey: a fresh rkey can publish a
+// duplicate comment if the first write commits late.
 type CommentOptions struct {
 	ExpectedRepoDID string
 	TicketURI       string
@@ -318,29 +330,54 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 		return nil, fmt.Errorf("configure authenticated knot client for %s: %w", knotEndpoint, err)
 	}
 
-	var receipt knot.Receipt
-	if err := authedKnot.Procedure(ctx, procedure, input, &receipt); err != nil {
-		if isDefiniteHTTPClientError(err) {
-			if updateRkey != "" {
-				return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w", ErrSummaryUpdateUnavailable, knotEndpoint, procedure, err)
-			}
-			return nil, fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, err)
-		}
-		// Ambiguous outcome (timeout, network error, 5xx, or receipt decode
-		// failure): reconcile against the origin knot using our stable rkey
-		// before returning so callers never create a duplicate comment.
-		reconciled, confirmed, rerr := reconcileCommentWrite(ctx, publicKnot, meta.RepoDID, targetRkey, subjectURI, body, swapRecord)
-		if confirmed {
-			receipt = reconciled
-		} else if rerr != nil {
-			return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w (reconcile: %v)", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, err, rerr)
-		} else {
-			return nil, fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, err)
-		}
+	reconcile := func() (knot.Receipt, error) {
+		return c.reconcileCommentWrite(ctx, publicKnot, meta.RepoDID, targetRkey, subjectURI, body, swapRecord)
 	}
-
-	if err := knot.ValidateReceipt(receipt, meta.RepoDID, lex.CollectionComment, targetRkey); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrWriteOutcomeAmbiguous, err)
+	var receipt knot.Receipt
+	writeErr := authedKnot.Procedure(ctx, procedure, input, &receipt)
+	switch {
+	case writeErr == nil:
+		if verr := knot.ValidateReceipt(receipt, meta.RepoDID, lex.CollectionComment, targetRkey); verr != nil {
+			// A 2xx with an unusable receipt may still have committed. Attest
+			// only what the origin knot confirms.
+			reconciled, rerr := reconcile()
+			if rerr != nil {
+				return nil, fmt.Errorf("%w: knot %s returned invalid %s receipt: %w (reconcile: %v)", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, verr, rerr)
+			}
+			if reconciled.URI == receipt.URI {
+				reconciled.Change = receipt.Change
+			}
+			receipt = reconciled
+		}
+	case isWriteConflict(writeErr):
+		// A conflict on our caller-assigned rkey (or swap CID) usually means an
+		// earlier ambiguous attempt committed; confirm before declaring failure.
+		reconciled, rerr := reconcile()
+		switch {
+		case rerr == nil:
+			receipt = reconciled
+		case errors.Is(rerr, errReconcileMismatch):
+			if updateRkey != "" {
+				return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w", ErrSummaryUpdateUnavailable, knotEndpoint, procedure, writeErr)
+			}
+			return nil, fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, writeErr)
+		default:
+			return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w (reconcile: %v)", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, writeErr, rerr)
+		}
+	case isDefiniteHTTPClientError(writeErr):
+		if updateRkey != "" {
+			return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w", ErrSummaryUpdateUnavailable, knotEndpoint, procedure, writeErr)
+		}
+		return nil, fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, writeErr)
+	default:
+		// Ambiguous outcome (timeout, network error, 5xx, or receipt decode
+		// failure): the knot may commit now or later, so only a confirmed
+		// matching record resolves it.
+		reconciled, rerr := reconcile()
+		if rerr != nil {
+			return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w (reconcile: %v)", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, writeErr, rerr)
+		}
+		receipt = reconciled
 	}
 
 	warnings := append(preWriteWarning, c.finishWrite(ctx, actorDID.String(), receipt)...)
@@ -353,47 +390,88 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 	}, nil
 }
 
-// reconcileCommentWrite checks the origin knot for targetRkey after an
-// ambiguous createRecord/putRecord error.
-// Returns (receipt, true, nil) if the exact write is confirmed committed,
-// (zero, false, nil) if confirmed NOT committed, or (zero, false, err) if
-// outcome remains ambiguous.
-func reconcileCommentWrite(
+// reconcileCommentWrite polls the origin knot for targetRkey (bounded by
+// c.reconcileTimeout, independent of ctx cancellation) after an ambiguous or
+// conflicting createRecord/putRecord. It returns the confirmed receipt when the
+// record holds the submitted subject and body. A missing record, or one still
+// at swapRecord's CID, keeps the outcome ambiguous because the knot may commit
+// later; the returned error then describes the last observation. A record with
+// different content returns an error wrapping errReconcileMismatch.
+func (c *Client) reconcileCommentWrite(
+	ctx context.Context,
+	publicKnot *knot.Client,
+	repoDID, rkey, subjectURI, body, swapRecord string,
+) (knot.Receipt, error) {
+	timeout := cmp.Or(c.reconcileTimeout, reconcileWriteTimeout)
+	poll := cmp.Or(c.reconcilePoll, reconcilePollInterval)
+	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+
+	for {
+		receipt, done, err := checkCommentCommitted(reconcileCtx, publicKnot, repoDID, rkey, subjectURI, body, swapRecord)
+		if done {
+			return receipt, err
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-reconcileCtx.Done():
+			timer.Stop()
+			return knot.Receipt{}, fmt.Errorf("write not confirmed within %s: %w", timeout, err)
+		case <-timer.C:
+		}
+	}
+}
+
+// checkCommentCommitted performs one reconciliation read. done reports a
+// definitive answer: (receipt, true, nil) when the write is visible, or
+// (zero, true, errReconcileMismatch) when other content occupies the rkey.
+func checkCommentCommitted(
 	ctx context.Context,
 	publicKnot *knot.Client,
 	repoDID, rkey, subjectURI, body, swapRecord string,
 ) (knot.Receipt, bool, error) {
-	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileWriteTimeout)
-	defer cancel()
-
-	existing, err := publicKnot.GetRecord(reconcileCtx, repoDID, lex.CollectionComment, rkey)
+	existing, err := publicKnot.GetRecord(ctx, repoDID, lex.CollectionComment, rkey)
 	if err != nil {
 		if isHTTPNotFound(err) {
-			if swapRecord == "" {
-				return knot.Receipt{}, false, nil
-			}
-			return knot.Receipt{}, false, err
+			return knot.Receipt{}, false, fmt.Errorf("record %s not found yet: %w", rkey, err)
 		}
 		return knot.Receipt{}, false, err
 	}
 	if _, err := syntax.ParseCID(existing.CID); err != nil {
 		return knot.Receipt{}, false, fmt.Errorf("reconciled record has invalid CID %q: %w", existing.CID, err)
 	}
-	if swapRecord != "" && existing.CID == swapRecord {
-		// putRecord left the previous CID untouched: confirmed not committed.
-		return knot.Receipt{}, false, nil
-	}
 	var stored storedCommentValue
 	if err := json.Unmarshal(existing.Value, &stored); err != nil {
 		return knot.Receipt{}, false, fmt.Errorf("decode reconciled record: %w", err)
 	}
 	if stored.Subject != nil && stored.Subject.Uri == subjectURI && stored.Body != nil && stored.Body.Text == body {
-		return knot.Receipt{
-			URI: existing.URI,
-			CID: existing.CID,
-		}, true, nil
+		return knot.Receipt{URI: existing.URI, CID: existing.CID}, true, nil
 	}
-	return knot.Receipt{}, false, errors.New("record at rkey does not match submitted comment")
+	if swapRecord != "" && existing.CID == swapRecord {
+		return knot.Receipt{}, false, fmt.Errorf("record %s still at previous version %s", rkey, swapRecord)
+	}
+	return knot.Receipt{}, true, errReconcileMismatch
+}
+
+// isWriteConflict reports whether err is a knot rejection that an earlier
+// committed attempt at the same rkey would cause (409, or 400 with
+// RecordAlreadyExists / InvalidSwap).
+func isWriteConflict(err error) bool {
+	var apiErr *atclient.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.StatusCode == 409 {
+		return true
+	}
+	if apiErr.StatusCode != 400 {
+		return false
+	}
+	switch strings.ToLower(apiErr.Name) {
+	case "recordalreadyexists", "invalidswap":
+		return true
+	}
+	return false
 }
 
 func isDefiniteHTTPClientError(err error) bool {
@@ -448,8 +526,12 @@ func (c *Client) finishWrite(ctx context.Context, actorDID string, receipt knot.
 		attestCtx, cancelAttest := context.WithTimeout(ctx, finishWriteTimeout)
 		err := c.attestations.QueueAndSubmit(attestCtx, c.auth, actorDID, receipt.URI, receipt.CID, receipt.Change)
 		cancelAttest()
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("saved %s (%s), attestation pending: %v", receipt.URI, receipt.CID, err))
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrAttestationQueued):
+			warnings = append(warnings, fmt.Sprintf("saved %s (%s), attestation queued for retry: %v", receipt.URI, receipt.CID, err))
+		default:
+			warnings = append(warnings, fmt.Sprintf("saved %s (%s), attestation failed and was NOT queued for retry: %v", receipt.URI, receipt.CID, err))
 		}
 	}
 

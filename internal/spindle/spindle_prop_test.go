@@ -13,11 +13,11 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alyraffauf/thimble/internal/netpolicy"
 	"github.com/coder/websocket"
 	"pgregory.net/rapid"
 )
@@ -335,6 +335,48 @@ func TestPropDecodeLogEventRejectionInvariants(t *testing.T) {
 	})
 }
 
+// Duplicate map keys are ambiguous (last-wins decoding could let {op: 1}
+// hide an {op: -1} stream error), so every duplicate must be rejected.
+func TestPropDecodeLogEventRejectsDuplicateKeys(t *testing.T) {
+	t.Parallel()
+	rapid.Check(t, func(t *rapid.T) {
+		var frame []byte
+		switch rapid.IntRange(0, 2).Draw(t, "dup_where") {
+		case 0: // duplicate "op" in the header, in either order
+			ops := []int64{1, -1}
+			if rapid.Bool().Draw(t, "error_first") {
+				ops = []int64{-1, 1}
+			}
+			hdr := cborEncodeMap(
+				cborKV{"op", cborEncodeInt(ops[0])},
+				cborKV{"op", cborEncodeInt(ops[1])},
+				cborKV{"t", cborEncodeText(rapid.SampledFrom([]string{"#data", "#control"}).Draw(t, "t"))},
+			)
+			frame = append(hdr, cborEncodeMap(cborKV{"error", cborEncodeText("PipelineGone")})...)
+		case 1: // duplicate "t" in the header
+			hdr := cborEncodeMap(
+				cborKV{"op", cborEncodeInt(1)},
+				cborKV{"t", cborEncodeText("#data")},
+				cborKV{"t", cborEncodeText("#control")},
+			)
+			frame = append(hdr, cborEncodeMap(cborKV{"kind", cborEncodeText("start")})...)
+		case 2: // duplicate field in a known body
+			key := rapid.SampledFrom([]string{"content", "workflow", "step"}).Draw(t, "body_key")
+			val := func(i int64) []byte {
+				if key == "step" {
+					return cborEncodeInt(i)
+				}
+				return cborEncodeText(fmt.Sprintf("v%d", i))
+			}
+			typ := rapid.SampledFrom([]string{"#data", "#control"}).Draw(t, "body_t")
+			frame = append(encodeHeader(1, typ), cborEncodeMap(cborKV{key, val(1)}, cborKV{"stream", cborEncodeText("stdout")}, cborKV{key, val(2)})...)
+		}
+		if ev, err := DecodeLogEvent(frame); err == nil {
+			t.Fatalf("frame with duplicate map keys decoded: %+v", ev)
+		}
+	})
+}
+
 func FuzzDecodeSpindleCBOR(f *testing.F) {
 	cmd := "go test ./..."
 	emptyCmd := ""
@@ -346,6 +388,9 @@ func FuzzDecodeSpindleCBOR(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{0xbf, 0xff, 0xa0})
 	f.Add([]byte{0xa0})
+	// Duplicate header keys must never let {op: 1} shadow a stream error.
+	f.Add(append(cborEncodeMap(cborKV{"op", cborEncodeInt(1)}, cborKV{"op", cborEncodeInt(-1)}), cborEncodeMap(cborKV{"error", cborEncodeText("Gone")})...))
+	f.Add(append(cborEncodeMap(cborKV{"op", cborEncodeInt(-1)}, cborKV{"op", cborEncodeInt(1)}, cborKV{"t", cborEncodeText("#data")}), cborEncodeMap()...))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		ev, err := DecodeLogEvent(data)
@@ -376,164 +421,10 @@ func FuzzDecodeSpindleCBOR(f *testing.F) {
 	})
 }
 
-// --- Independent IP / CIDR / host policy reference model ---
+// --- Host and transport policy (address classification itself is covered by internal/netpolicy) ---
 
-var refNonPublicV4 = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("224.0.0.0/4"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-}
-
-var refNonPublicV6 = []netip.Prefix{
-	netip.MustParsePrefix("::/128"),
-	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("2001::/32"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("fc00::/7"),
-	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("ff00::/8"),
-}
-
-func refIsPublicAddr(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.Zone() != "" {
-		return false
-	}
-	if addr.Is4In6() {
-		addr = addr.Unmap()
-	}
-	if addr.Is4() {
-		for _, p := range refNonPublicV4 {
-			if p.Contains(addr) {
-				return false
-			}
-		}
-		return true
-	}
-	for _, p := range refNonPublicV6 {
-		if p.Contains(addr) {
-			return false
-		}
-	}
-	return true
-}
-
-func genAddrInPrefix(t *rapid.T, p netip.Prefix) netip.Addr {
-	base := p.Addr()
-	bits := p.Bits()
-	if base.Is4() {
-		b := base.As4()
-		raw := binary.BigEndian.Uint32(b[:])
-		var hostMask uint32
-		if bits < 32 {
-			hostMask = (uint32(1) << (32 - bits)) - 1
-		}
-		rnd := rapid.Uint32().Draw(t, "v4_host")
-		val := (raw &^ hostMask) | (rnd & hostMask)
-		var out [4]byte
-		binary.BigEndian.PutUint32(out[:], val)
-		return netip.AddrFrom4(out)
-	}
-	b := base.As16()
-	hi := binary.BigEndian.Uint64(b[:8])
-	lo := binary.BigEndian.Uint64(b[8:])
-	rHi := rapid.Uint64().Draw(t, "v6_hi")
-	rLo := rapid.Uint64().Draw(t, "v6_lo")
-	switch {
-	case bits == 0:
-		hi, lo = rHi, rLo
-	case bits < 64:
-		mask := (uint64(1) << (64 - bits)) - 1
-		hi = (hi &^ mask) | (rHi & mask)
-		lo = rLo
-	case bits == 64:
-		lo = rLo
-	case bits < 128:
-		mask := (uint64(1) << (128 - bits)) - 1
-		lo = (lo &^ mask) | (rLo & mask)
-	}
-	var out [16]byte
-	binary.BigEndian.PutUint64(out[:8], hi)
-	binary.BigEndian.PutUint64(out[8:], lo)
-	return netip.AddrFrom16(out)
-}
-
-func TestPropPolicyIPClassification(t *testing.T) {
+func TestPolicyHostRejections(t *testing.T) {
 	t.Parallel()
-
-	rapid.Check(t, func(t *rapid.T) {
-		mode := rapid.IntRange(0, 5).Draw(t, "ip_mode")
-		var addr netip.Addr
-		var asMapped bool
-
-		switch mode {
-		case 0: // Non-public IPv4 prefix
-			p := rapid.SampledFrom(refNonPublicV4).Draw(t, "np_v4")
-			addr = genAddrInPrefix(t, p)
-			asMapped = rapid.Bool().Draw(t, "mapped")
-		case 1: // Random IPv4 (covers public + all special ranges)
-			var b [4]byte
-			binary.BigEndian.PutUint32(b[:], rapid.Uint32().Draw(t, "any_v4"))
-			addr = netip.AddrFrom4(b)
-			asMapped = rapid.Bool().Draw(t, "mapped_any")
-		case 2: // Non-public IPv6 prefix
-			p := rapid.SampledFrom(refNonPublicV6).Draw(t, "np_v6")
-			addr = genAddrInPrefix(t, p)
-		case 3: // Random IPv6
-			var b [16]byte
-			binary.BigEndian.PutUint64(b[:8], rapid.Uint64().Draw(t, "any_v6_hi"))
-			binary.BigEndian.PutUint64(b[8:], rapid.Uint64().Draw(t, "any_v6_lo"))
-			addr = netip.AddrFrom16(b)
-		case 4: // Known public IPv4/IPv6
-			addr = netip.MustParseAddr(rapid.SampledFrom([]string{
-				"1.1.1.1", "8.8.8.8", "93.184.216.34", "172.32.0.1", "100.128.0.1", "192.169.0.1",
-				"2606:4700:4700::1111", "2001:4860:4860::8888", "2600::1",
-			}).Draw(t, "pub_ip"))
-			asMapped = addr.Is4() && rapid.Bool().Draw(t, "mapped_pub")
-		case 5: // IPv4-mapped IPv6 explicitly constructed from IPv4
-			p := rapid.SampledFrom(refNonPublicV4).Draw(t, "mapped_np_v4")
-			addr = genAddrInPrefix(t, p)
-			asMapped = true
-		}
-
-		var ip net.IP
-		if asMapped && addr.Is4() {
-			v4 := addr.As4()
-			ip = net.IPv4(v4[0], v4[1], v4[2], v4[3]) // 16-byte ::ffff:a.b.c.d
-		} else {
-			ip = net.IP(addr.AsSlice())
-		}
-
-		got := isPublicIP(ip)
-		want := refIsPublicAddr(addr)
-		if got != want {
-			t.Fatalf("isPublicIP(%s, len=%d) = %v, want %v", addr.String(), len(ip), got, want)
-		}
-
-		// Hostname policy agreement for literal IPs (including IPv4-mapped IPv6).
-		hostStr := addr.String()
-		if asMapped && addr.Is4() {
-			hostStr = "::ffff:" + addr.String()
-		}
-		if gotDisallowed := isDisallowedHostname(hostStr); gotDisallowed != !want {
-			t.Fatalf("isDisallowedHostname(%q) = %v, want %v", hostStr, gotDisallowed, !want)
-		}
-	})
-
 	// Zoned IPv6 literals (link-local and loopback with RFC 6874 zone) must always be disallowed.
 	for _, zoned := range []string{
 		"https://[fe80::1%25eth0]",
@@ -543,6 +434,12 @@ func TestPropPolicyIPClassification(t *testing.T) {
 	} {
 		if _, err := normalizeSpindleHost(zoned, false); !errors.Is(err, ErrDestinationBlocked) {
 			t.Fatalf("normalizeSpindleHost(%q, false) want ErrDestinationBlocked, got %v", zoned, err)
+		}
+	}
+	// Non-public literals from the IANA special-purpose registries are blocked.
+	for _, host := range []string{"https://[3fff::1]", "https://[5f00::1]", "https://[fec0::1]", "https://192.88.99.1", "https://[::ffff:10.0.0.1]", "https://[64:ff9b::a00:1]"} {
+		if _, err := normalizeSpindleHost(host, false); !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("normalizeSpindleHost(%q, false) want ErrDestinationBlocked, got %v", host, err)
 		}
 	}
 	// Bare scheme-only URLs must always be rejected.
@@ -555,21 +452,7 @@ func TestPropPolicyIPClassification(t *testing.T) {
 	}
 }
 
-type fakeResolver struct {
-	mu      sync.Mutex
-	calls   int
-	results []net.IPAddr
-	err     error
-}
-
-func (r *fakeResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.calls++
-	return r.results, r.err
-}
-
-func TestPropPolicyTransportAndSafeDial(t *testing.T) {
+func TestPropBuildHTTPClientPolicy(t *testing.T) {
 	t.Parallel()
 
 	// Strict transport invariant: Proxy == nil, DialTLS == nil, DialTLSContext == nil, redirects blocked, caller untouched.
@@ -577,15 +460,11 @@ func TestPropPolicyTransportAndSafeDial(t *testing.T) {
 		origProxy := func(*http.Request) (*url.URL, error) {
 			return url.Parse("http://127.0.0.1:8888")
 		}
-		origDialTLS := func(network, addr string) (net.Conn, error) {
-			return nil, errors.New("custom dialTLS")
-		}
 		origDialTLSCtx := func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return nil, errors.New("custom dialTLSContext")
 		}
 		origTransport := &http.Transport{
 			Proxy:          origProxy,
-			DialTLS:        origDialTLS,
 			DialTLSContext: origDialTLSCtx,
 		}
 		customClient := &http.Client{
@@ -601,81 +480,19 @@ func TestPropPolicyTransportAndSafeDial(t *testing.T) {
 			MaxResponseBytes:         rapid.Int64Range(0, 1<<20).Draw(t, "max_bytes"),
 		})
 
-		lbt, ok := built.Transport.(*limitBodyTransport)
+		tr, ok := built.Transport.(*http.Transport)
 		if !ok {
-			t.Fatalf("expected *limitBodyTransport, got %T", built.Transport)
+			t.Fatalf("expected *http.Transport, got %T", built.Transport)
 		}
-		tr, ok := lbt.base.(*http.Transport)
-		if !ok {
-			t.Fatalf("expected wrapped *http.Transport, got %T", lbt.base)
+		if tr == origTransport || tr.Proxy != nil || tr.DialTLS != nil || tr.DialTLSContext != nil || tr.DialContext == nil {
+			t.Fatalf("strict transport must be a clone with Proxy/DialTLS cleared and DialContext set")
 		}
-		if tr.Proxy != nil {
-			t.Fatalf("strict transport must have Proxy == nil")
-		}
-		if tr.DialTLS != nil {
-			t.Fatalf("strict transport must have DialTLS == nil")
-		}
-		if tr.DialTLSContext != nil {
-			t.Fatalf("strict transport must have DialTLSContext == nil")
-		}
-		if tr.DialContext == nil {
-			t.Fatalf("strict transport must have DialContext != nil")
-		}
-		// Original transport must not be mutated.
-		if origTransport.Proxy == nil || origTransport.DialTLS == nil || origTransport.DialTLSContext == nil {
+		if origTransport.Proxy == nil || origTransport.DialTLSContext == nil {
 			t.Fatalf("buildHTTPClient mutated caller's http.Transport")
 		}
-		// Redirects must be blocked with ErrDestinationBlocked.
 		req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
 		if err := built.CheckRedirect(req, nil); !errors.Is(err, ErrDestinationBlocked) {
 			t.Fatalf("CheckRedirect want ErrDestinationBlocked, got %v", err)
-		}
-	})
-
-	// safeDialContext invariant: if ANY resolved IP is non-public (DNS rebinding / mixed A+AAAA), reject before dialing.
-	rapid.Check(t, func(t *rapid.T) {
-		pubCount := rapid.IntRange(0, 3).Draw(t, "pub_count")
-		privIdx := rapid.IntRange(0, pubCount).Draw(t, "priv_idx")
-		privPrefix := rapid.SampledFrom(refNonPublicV4).Draw(t, "priv_pref")
-		privAddr := genAddrInPrefix(t, privPrefix)
-
-		ips := make([]net.IPAddr, 0, pubCount+1)
-		for i := range pubCount + 1 {
-			if i == privIdx {
-				if rapid.Bool().Draw(t, "use_v4in6") {
-					v4 := privAddr.As4()
-					ips = append(ips, net.IPAddr{IP: net.IPv4(v4[0], v4[1], v4[2], v4[3])})
-				} else {
-					ips = append(ips, net.IPAddr{IP: net.IP(privAddr.AsSlice())})
-				}
-			} else {
-				ips = append(ips, net.IPAddr{IP: net.ParseIP("93.184.216.34")})
-			}
-		}
-
-		res := &fakeResolver{results: ips}
-		dialFn := safeDialContext(&net.Dialer{Timeout: 50 * time.Millisecond}, res)
-		_, err := dialFn(context.Background(), "tcp", "spindle.example.com:443")
-		if !errors.Is(err, ErrDestinationBlocked) {
-			t.Fatalf("mixed DNS result %v should return ErrDestinationBlocked, got %v", ips, err)
-		}
-	})
-
-	// Disallowed hostnames are rejected BEFORE calling resolver.
-	rapid.Check(t, func(t *rapid.T) {
-		host := rapid.SampledFrom([]string{
-			"localhost", "LOCALHOST.", "sub.localhost", "printer.local",
-			"metadata.internal", "127.0.0.1", "169.254.169.254", "10.0.0.1",
-			"::1", "fe80::1", "fe80::1%eth0", "::ffff:127.0.0.1",
-		}).Draw(t, "disallowed_host")
-		res := &fakeResolver{results: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}}
-		dialFn := safeDialContext(&net.Dialer{Timeout: 50 * time.Millisecond}, res)
-		_, err := dialFn(context.Background(), "tcp", net.JoinHostPort(host, "443"))
-		if !errors.Is(err, ErrDestinationBlocked) {
-			t.Fatalf("disallowed host %q want ErrDestinationBlocked, got %v", host, err)
-		}
-		if res.calls != 0 {
-			t.Fatalf("disallowed host %q invoked DNS resolver %d times", host, res.calls)
 		}
 	})
 }
@@ -725,7 +542,7 @@ func FuzzNormalizeSpindleHost(f *testing.F) {
 			if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
 				t.Fatalf("normalizeSpindleHost(%q, false) allowed private domain %q -> %q", raw, host, got)
 			}
-			if addr, aerr := netip.ParseAddr(lower); aerr == nil && !refIsPublicAddr(addr) {
+			if addr, aerr := netip.ParseAddr(lower); aerr == nil && !netpolicy.IsPublicAddr(addr) {
 				t.Fatalf("normalizeSpindleHost(%q, false) allowed non-public IP %q -> %q", raw, host, got)
 			}
 		} else if scheme != "https" && scheme != "http" {
@@ -781,6 +598,8 @@ func refCollectLogs(frames []wsScriptFrame, closeStatus websocket.StatusCode, op
 		totalWire += len(f.raw)
 		out.bytesRead = totalWire
 		if totalWire > maxReadBytes {
+			// The client reads at most one byte past the budget.
+			out.bytesRead = maxReadBytes + 1
 			out.truncated = true
 			out.stopReason = "max_read_bytes"
 			return out
@@ -877,12 +696,20 @@ func TestPropCollectLogsBudgetsAndStopReasons(t *testing.T) {
 	var currentPlan atomic.Value
 	currentPlan.Store(wsPlan{closeStatus: websocket.StatusNormalClosure})
 
+	// done is owned by the fixture so hanging handlers exit at cleanup even
+	// though hijacked WebSocket connections never cancel r.Context().
+	done := make(chan struct{})
+	upgraded := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer conn.CloseNow()
+		select {
+		case upgraded <- struct{}{}:
+		default:
+		}
 
 		plan := currentPlan.Load().(wsPlan)
 		ctx := r.Context()
@@ -896,12 +723,16 @@ func TestPropCollectLogsBudgetsAndStopReasons(t *testing.T) {
 			return
 		}
 		if plan.hang {
-			<-ctx.Done()
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
 			return
 		}
 		_ = conn.Close(plan.closeStatus, "done")
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(done) }) // runs before srv.Close (LIFO)
 
 	client, err := New(srv.URL, Options{AllowPrivateDestinations: true})
 	if err != nil {
@@ -990,18 +821,28 @@ func TestPropCollectLogsBudgetsAndStopReasons(t *testing.T) {
 		}
 	})
 
-	// Timeout stop reason invariant (fast 25ms timeout).
+	// Timeout stop reason invariant. The short Timeout bounds only the
+	// streaming phase, which starts after the upgrade completes.
 	t.Run("Timeout", func(t *testing.T) {
+		select {
+		case <-upgraded: // drain any signal from earlier cases
+		default:
+		}
 		d := PipelineLogData{Step: 1, Stream: "stdout", Content: "partial", Workflow: "ci"}
 		currentPlan.Store(wsPlan{
 			frames: []wsScriptFrame{{raw: encodeDataFrame(d)}},
 			hang:   true,
 		})
 		res, err := client.CollectLogs(context.Background(), "did:plc:repo", "pipe-timeout", LogCollectionOptions{
-			Timeout: 25 * time.Millisecond,
+			Timeout: 50 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("CollectLogs timeout returned error: %v", err)
+		}
+		select {
+		case <-upgraded:
+		default:
+			t.Fatalf("timeout result returned without a completed WebSocket upgrade")
 		}
 		if !res.Truncated || res.StopReason != "timeout" || res.EventCount != 1 {
 			t.Fatalf("timeout result mismatch: %+v", res)

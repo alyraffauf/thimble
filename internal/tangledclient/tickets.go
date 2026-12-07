@@ -13,6 +13,7 @@ import (
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
@@ -26,6 +27,10 @@ const (
 
 // ErrRecordNotFound indicates a requested ATProto record does not exist.
 var ErrRecordNotFound = errors.New("record not found")
+
+// ErrRecordURIMismatch indicates a server answered a record lookup with a
+// record whose AT-URI differs from the one requested.
+var ErrRecordURIMismatch = errors.New("returned record URI does not match request")
 
 // PatchList holds a page of patch rounds along with server pagination metadata.
 type PatchList struct {
@@ -99,9 +104,19 @@ func (c *Client) GetPatch(ctx context.Context, patchURI string) (*tangled.Review
 		}
 		return nil, fmt.Errorf("get patch %q: %w", patchURI, err)
 	}
+	returned, err := atpref.ParseATURIWithCollection(out.Uri, lex.CollectionPatch)
+	if err != nil {
+		return nil, fmt.Errorf("%w: get patch %q returned invalid URI %q: %w", ErrRecordURIMismatch, patchURI, out.Uri, err)
+	}
+	if returned.Authority != parsed.Authority || returned.RKey != parsed.RKey {
+		return nil, fmt.Errorf("%w: get patch %q returned record %q", ErrRecordURIMismatch, patchURI, out.Uri)
+	}
 	patch, ok := out.Value.Val.(*tangled.ReviewPatch)
 	if !ok || patch == nil {
 		return nil, fmt.Errorf("unexpected patch record type %T for %q", out.Value.Val, patchURI)
+	}
+	if _, err := syntax.ParseRecordKey(patch.Ticket); err != nil {
+		return nil, fmt.Errorf("patch %q has invalid ticket record key %q: %w", patchURI, patch.Ticket, err)
 	}
 	return patch, nil
 }
@@ -179,7 +194,7 @@ func (c *Client) GetRecordEditor(ctx context.Context, recordURI string, oldest b
 	if parsed, perr := atpref.ParseATURI(recordURI); perr == nil {
 		repoDID = parsed.Authority
 	}
-	out, err := queryWithKnotFallback(ctx, c, repoDID, func(ac *atclient.APIClient) (*tangled.RepoListRecordVersions_Output, error) {
+	out, err := queryWithKnotFallback(ctx, c, repoDID, func(ac *xrpcclient.Client) (*tangled.RepoListRecordVersions_Output, error) {
 		return tangled.RepoListRecordVersions(ctx, ac, "", 1, order, recordURI)
 	})
 	if err != nil {

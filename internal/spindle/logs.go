@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"time"
@@ -12,7 +13,10 @@ import (
 	"github.com/coder/websocket"
 )
 
-const maxPipelineLogMessageBytes = 8 << 20
+const (
+	maxPipelineLogMessageBytes = 8 << 20
+	minLogDialTimeout          = 10 * time.Second
+)
 
 // PipelineLogControl marks the start or end of a workflow step.
 type PipelineLogControl struct {
@@ -44,8 +48,10 @@ type PipelineLogEvent struct {
 
 // LogCollectionOptions bounds how many log events, bytes, and seconds CollectLogs gathers.
 // MaxEvents and MaxBytes bound the retained JSON output. MaxReadEvents and
-// MaxReadBytes bound total raw WebSocket frames and wire bytes read in both
-// head and tail modes (including skipped unknown frames).
+// MaxReadBytes bound total raw WebSocket frames and message bytes read in both
+// head and tail modes (including skipped unknown frames); at most one message
+// byte past MaxReadBytes is consumed. Timeout bounds the streaming phase after
+// the WebSocket upgrade completes.
 type LogCollectionOptions struct {
 	Workflows     []string
 	MaxEvents     int
@@ -96,17 +102,21 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 		return nil, err
 	}
 
-	streamCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	conn, _, err := websocket.Dial(streamCtx, wsURL, &websocket.DialOptions{
+	// The handshake gets its own bound so a slow upgrade cannot consume the
+	// streaming budget; Timeout applies only once the subscription is open.
+	dialCtx, cancelDial := context.WithTimeout(ctx, max(timeout, minLogDialTimeout))
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPClient: c.httpClient,
 	})
+	cancelDial()
 	if err != nil {
 		return nil, fmt.Errorf("connect pipeline log subscription: %w", err)
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxPipelineLogMessageBytes)
+
+	streamCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	result := &LogCollectionResult{
 		Events:     make([]PipelineLogEvent, 0),
@@ -122,7 +132,10 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 	)
 
 	for {
-		msgType, data, err := conn.Read(streamCtx)
+		// Read at most one byte past the remaining budget so an oversized
+		// message cannot pull a full maxPipelineLogMessageBytes off the wire.
+		remaining := maxReadBytes - totalWireBytes
+		msgType, data, err := readLogMessage(streamCtx, conn, min(int64(maxPipelineLogMessageBytes), int64(remaining)+1))
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -156,6 +169,7 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 		if totalWireBytes > maxReadBytes {
 			result.Truncated = true
 			result.StopReason = "max_read_bytes"
+			conn.CloseNow()
 			break
 		}
 		if totalFrames > maxReadEvents {
@@ -242,6 +256,24 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 
 	result.EventCount = len(result.Events)
 	return result, nil
+}
+
+// readLogMessage reads the next WebSocket message, consuming at most limit
+// bytes of its payload. A message longer than limit is returned truncated to
+// limit bytes; callers treat len(data) == limit as budget exhaustion.
+func readLogMessage(ctx context.Context, conn *websocket.Conn, limit int64) (websocket.MessageType, []byte, error) {
+	msgType, r, err := conn.Reader(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if msgType != websocket.MessageBinary {
+		return msgType, nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit))
+	if err != nil {
+		return 0, nil, err
+	}
+	return msgType, data, nil
 }
 
 func (c *Client) logsWebSocketURL(repoDID, pipelineID string, workflows []string) (string, error) {

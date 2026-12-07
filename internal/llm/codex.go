@@ -33,10 +33,79 @@ type codexAPIError struct {
 	Retryable  bool
 	RetryAfter time.Duration
 	Message    string
+	cause      error
 }
 
 func (e *codexAPIError) Error() string {
 	return e.Message
+}
+
+func (e *codexAPIError) Unwrap() error {
+	return e.cause
+}
+
+// capReader passes through at most remaining bytes and then reports
+// errSSETooLarge if the underlying reader has more data, distinguishing cap
+// exhaustion from a clean EOF.
+type capReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		var probe [1]byte
+		for {
+			n, err := c.r.Read(probe[:])
+			if n > 0 {
+				return 0, errSSETooLarge
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	if int64(len(p)) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.r.Read(p)
+	c.remaining -= int64(n)
+	return n, err
+}
+
+// sseLineReader splits an SSE stream into lines terminated by "\n", "\r\n",
+// or a bare "\r", including a "\r\n" pair split across reads.
+type sseLineReader struct {
+	br     *bufio.Reader
+	buf    []byte
+	skipLF bool
+}
+
+// next returns the next complete line without its terminator. At EOF (or on
+// a read error) it returns the error; any unterminated partial line is dropped.
+func (l *sseLineReader) next() ([]byte, error) {
+	l.buf = l.buf[:0]
+	for {
+		b, err := l.br.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		if l.skipLF {
+			l.skipLF = false
+			if b == '\n' {
+				continue
+			}
+		}
+		switch b {
+		case '\n':
+			return l.buf, nil
+		case '\r':
+			l.skipLF = true
+			return l.buf, nil
+		default:
+			l.buf = append(l.buf, b)
+		}
+	}
 }
 
 // CodexProvider implements Provider against ChatGPT's Codex Responses SSE
@@ -56,9 +125,7 @@ func NewCodexProvider(tokens CodexTokenSource, baseURL string, httpClient *http.
 	if baseURL == "" {
 		baseURL = defaultCodexBaseURL
 	}
-	if httpClient == nil {
-		httpClient = newProviderClient(0)
-	}
+	httpClient = guardProviderClient(httpClient, 0)
 	return &CodexProvider{
 		tokens:     tokens,
 		baseURL:    baseURL,
@@ -149,7 +216,7 @@ func (p *CodexProvider) Chat(ctx context.Context, req ChatRequest) (ChatResponse
 			}, apiErr
 		}
 
-		chatResp, parseErr := parseCodexSSE(io.LimitReader(resp.Body, maxCodexSSEBytes))
+		chatResp, parseErr := parseCodexSSE(resp.Body)
 		_ = resp.Body.Close()
 		if parseErr != nil {
 			var apiErr *codexAPIError
@@ -283,8 +350,20 @@ func encodeCodexRequest(sessionID string, req ChatRequest) ([]byte, error) {
 	return json.Marshal(body)
 }
 
+// errSSETooLarge reports that a Codex SSE stream exceeded its byte cap. It is
+// not retryable: a retry would request the same oversized response.
+var errSSETooLarge = errors.New("codex SSE stream exceeded size limit")
+
 func parseCodexSSE(r io.Reader) (ChatResponse, error) {
-	reader := bufio.NewReaderSize(r, 64*1024)
+	return parseCodexSSELimited(r, maxCodexSSEBytes)
+}
+
+// parseCodexSSELimited parses a Codex Responses SSE stream, reading at most
+// limit bytes. Lines may end in "\n", "\r\n", or a bare "\r" (WHATWG SSE).
+// An event that is not terminated by a blank line before EOF is discarded,
+// so a truncated stream never reports a completed turn.
+func parseCodexSSELimited(r io.Reader, limit int64) (ChatResponse, error) {
+	lines := sseLineReader{br: bufio.NewReaderSize(&capReader{r: r, remaining: limit}, 64*1024)}
 	var (
 		dataLines   []string
 		fallbackOut []json.RawMessage
@@ -353,39 +432,46 @@ func parseCodexSSE(r io.Reader) (ChatResponse, error) {
 	}
 
 	for {
-		line, err := reader.ReadString('\n')
-		trimmed := strings.TrimRight(line, "\r\n")
-		switch {
-		case trimmed == "":
-			if ferr := flush(); ferr != nil {
-				return ChatResponse{}, ferr
-			}
-			if terminal {
-				goto done
-			}
-		case strings.HasPrefix(trimmed, ":"):
-			// SSE comment / keepalive line.
-		case strings.HasPrefix(trimmed, "data:"):
-			val := strings.TrimPrefix(trimmed, "data:")
-			val = strings.TrimPrefix(val, " ")
-			dataLines = append(dataLines, val)
-		}
-
+		line, err := lines.next()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if ferr := flush(); ferr != nil {
-					return ChatResponse{}, ferr
-				}
+				// WHATWG SSE: pending data at EOF is discarded, never dispatched.
 				break
+			}
+			if errors.Is(err, errSSETooLarge) {
+				return ChatResponse{}, &codexAPIError{
+					Retryable: false,
+					Message:   fmt.Sprintf("read codex SSE stream: %v (limit %d bytes)", err, limit),
+					cause:     err,
+				}
 			}
 			return ChatResponse{}, &codexAPIError{
 				Retryable: true,
 				Message:   fmt.Sprintf("read codex SSE stream: %v", err),
+				cause:     err,
 			}
+		}
+		if len(line) == 0 {
+			if ferr := flush(); ferr != nil {
+				return ChatResponse{}, ferr
+			}
+			if terminal {
+				break
+			}
+			continue
+		}
+		if line[0] == ':' {
+			continue // comment / keepalive
+		}
+		field, value, hasColon := strings.Cut(string(line), ":")
+		if hasColon {
+			value = strings.TrimPrefix(value, " ")
+		}
+		if field == "data" {
+			dataLines = append(dataLines, value)
 		}
 	}
 
-done:
 	if !terminal || completed == nil {
 		return ChatResponse{}, &codexAPIError{
 			Retryable: true,
@@ -592,11 +678,8 @@ func classifyCodexRateLimit(errType, code, message string, resetsInSeconds float
 		}
 	}
 	delay := retryDelay(attempt, hdr)
-	if resetsInSeconds > 0 {
-		delay = time.Duration(resetsInSeconds * float64(time.Second))
-		if delay > maxRetryAfter {
-			delay = maxRetryAfter
-		}
+	if d, ok := retryAfterSeconds(resetsInSeconds); ok && d > 0 {
+		delay = d
 	}
 	return &codexAPIError{
 		Retryable:  true,

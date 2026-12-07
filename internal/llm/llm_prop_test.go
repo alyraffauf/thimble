@@ -131,9 +131,15 @@ func genJSONObjStr(t *rapid.T, label string) string {
 // --- 1. Redirect blocking across Anthropic, OpenAI, and Codex ---
 
 func TestPropRedirectBlockingAllProviders(t *testing.T) {
-	var targetHits atomic.Int64
+	var (
+		targetHits   atomic.Int64
+		targetLeaked atomic.Bool
+	)
 	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHits.Add(1)
+		if r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("chatgpt-account-id") != "" {
+			targetLeaked.Store(true)
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"model":"hijacked","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"pwned"}}]}`))
 	}))
@@ -167,22 +173,31 @@ func TestPropRedirectBlockingAllProviders(t *testing.T) {
 		redirectCode.Store(int32(code))
 		beforeHits := targetHits.Load()
 
+		// Draw nil (provider default client) or an injected client whose
+		// CheckRedirect would follow redirects; constructors must guard both.
+		var injected *http.Client
+		if rapid.Bool().Draw(t, "inject_client") {
+			injected = &http.Client{Timeout: 5 * time.Second, Transport: http.DefaultTransport}
+		}
+
 		var p Provider
 		var err error
 		switch providerKind {
 		case 0:
-			// nil HTTPClient exercises newProviderClient's CheckRedirect policy.
-			p = NewAnthropicProvider(secret, primarySrv.URL, nil)
+			p = NewAnthropicProvider(secret, primarySrv.URL, injected)
 		case 1:
-			p = NewOpenAIProvider(config.ProviderOpenAI, secret, primarySrv.URL, nil)
+			p = NewOpenAIProvider(config.ProviderOpenAI, secret, primarySrv.URL, injected)
 		case 2:
 			p, err = NewCodexProvider(&mockCodexTokens{
 				initialToken:     secret,
 				initialAccountID: "acct-42",
-			}, primarySrv.URL, nil)
+			}, primarySrv.URL, injected)
 			if err != nil {
 				t.Fatalf("NewCodexProvider: %v", err)
 			}
+		}
+		if injected != nil && injected.CheckRedirect != nil {
+			t.Fatalf("provider constructor mutated the injected http.Client")
 		}
 
 		_, chatErr := p.Chat(context.Background(), ChatRequest{
@@ -195,8 +210,8 @@ func TestPropRedirectBlockingAllProviders(t *testing.T) {
 		if chatErr == nil {
 			t.Fatalf("provider %s unexpectedly succeeded on HTTP %d redirect", p.Name(), code)
 		}
-		if targetHits.Load() != beforeHits {
-			t.Fatalf("provider %s FOLLOWED HTTP %d redirect to target server!", p.Name(), code)
+		if targetHits.Load() != beforeHits || targetLeaked.Load() {
+			t.Fatalf("provider %s (injected=%v) FOLLOWED HTTP %d redirect to target server!", p.Name(), injected != nil, code)
 		}
 
 		primaryMu.Lock()
@@ -233,6 +248,7 @@ type refJSONResult struct {
 	status   int
 	body     string
 	wantErr  bool
+	canceled bool
 	delays   []time.Duration
 }
 
@@ -246,13 +262,13 @@ func refIsRetryable(code int) bool {
 }
 
 func refBackoff(attempt int, retryAfter string) time.Duration {
+	const capSecs = 30 // maxRetryAfter, written independently
 	if s := strings.TrimSpace(retryAfter); s != "" {
-		if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-			d := time.Duration(secs) * time.Second
-			if d > maxRetryAfter {
-				return maxRetryAfter
+		if secs, err := strconv.ParseInt(s, 10, 64); err == nil && secs > 0 {
+			if secs >= capSecs {
+				return capSecs * time.Second
 			}
-			return d
+			return time.Duration(secs) * time.Second
 		}
 	}
 	d := time.Duration(1<<uint(attempt-1)) * time.Second
@@ -262,8 +278,11 @@ func refBackoff(attempt int, retryAfter string) time.Duration {
 	return d
 }
 
-// Independent reference model for doJSONRequest retry loop.
-func refDoJSONRequest(specs []attemptSpec) refJSONResult {
+// Independent reference model for doJSONRequest retry loop. When
+// cancelAtFirstSleep is set, the context is canceled as the first backoff
+// sleep begins: the call must fail with context.Canceled and send no further
+// requests, never returning the previous retryable response.
+func refDoJSONRequest(specs []attemptSpec, cancelAtFirstSleep bool) refJSONResult {
 	var res refJSONResult
 	var lastStatus int
 	var lastBody string
@@ -271,6 +290,11 @@ func refDoJSONRequest(specs []attemptSpec) refJSONResult {
 
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		if nextDelay > 0 {
+			if cancelAtFirstSleep {
+				res.wantErr = true
+				res.canceled = true
+				return res
+			}
 			res.delays = append(res.delays, nextDelay)
 			nextDelay = 0
 		}
@@ -345,8 +369,19 @@ func TestPropDoJSONRequestRetryAndNoStaleLeak(t *testing.T) {
 		t.Fatalf("defaultSleepCtx canceled want context.Canceled, got %v", err)
 	}
 
+	// Cancel the request context as the first backoff sleep starts.
+	var cancelNextSleep atomic.Pointer[context.CancelFunc]
+	recordingSleep := sleepCtx
+	sleepCtx = func(ctx context.Context, d time.Duration) error {
+		if cancel := cancelNextSleep.Swap(nil); cancel != nil {
+			(*cancel)()
+		}
+		return recordingSleep(ctx, d)
+	}
+
 	statuses := []int{200, 400, 401, 403, 404, 422, 429, 500, 502, 503, 504, 529}
-	retryAfterVals := []string{"", "0", "-5", "abc", "2", "15", "120"}
+	retryAfterVals := []string{"", "0", "-5", "abc", "2", "15", "29", "30", "31", "120",
+		"9223372036854775807", "-9223372036854775808", "99999999999999999999"}
 
 	rapid.Check(t, func(t *rapid.T) {
 		specs := make([]attemptSpec, maxRetryAttempts)
@@ -368,6 +403,7 @@ func TestPropDoJSONRequestRetryAndNoStaleLeak(t *testing.T) {
 			specs[1] = attemptSpec{dropConn: true}
 			specs[2] = attemptSpec{dropConn: true}
 		}
+		cancelAtSleep := rapid.IntRange(0, 3).Draw(t, "cancel_during_backoff") == 0
 
 		mu.Lock()
 		script = specs
@@ -375,13 +411,24 @@ func TestPropDoJSONRequestRetryAndNoStaleLeak(t *testing.T) {
 		mu.Unlock()
 		*delays = (*delays)[:0]
 
-		gotStatus, gotBody, err := doJSONRequest(context.Background(), newProviderClient(5*time.Second), srv.URL, map[string]string{"X-Test": "1"}, []byte(`{}`))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if cancelAtSleep {
+			cancelNextSleep.Store(&cancel)
+		} else {
+			cancelNextSleep.Store(nil)
+		}
+		gotStatus, gotBody, err := doJSONRequest(ctx, newProviderClient(5*time.Second), srv.URL, map[string]string{"X-Test": "1"}, []byte(`{}`))
+		cancelNextSleep.Store(nil)
 
 		mu.Lock()
 		gotAttempts := attempt
 		mu.Unlock()
 
-		want := refDoJSONRequest(specs)
+		want := refDoJSONRequest(specs, cancelAtSleep)
+		if want.canceled && !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel during backoff: want context.Canceled, got status=%d body=%q err=%v", gotStatus, gotBody, err)
+		}
 
 		if gotAttempts != want.attempts {
 			t.Fatalf("attempts=%d want %d (specs=%+v)", gotAttempts, want.attempts, specs)
@@ -475,7 +522,9 @@ func TestPropAnthropicProtocolAndRoundTrip(t *testing.T) {
 		cacheCreate := rapid.IntRange(0, 5000).Draw(t, "cache_create")
 
 		wire := anthropicResponse{
+			Type:       "message",
 			ID:         "msg_1",
+			Role:       "assistant",
 			Model:      "claude-test",
 			Content:    wireBlocks,
 			StopReason: stopRaw,
@@ -748,7 +797,7 @@ func TestPropCodexSSEChunkSplittingAndPhasePreservation(t *testing.T) {
 	t.Parallel()
 
 	rapid.Check(t, func(t *rapid.T) {
-		eol := rapid.SampledFrom([]string{"\n", "\r\n"}).Draw(t, "eol")
+		eol := rapid.SampledFrom([]string{"\n", "\r\n", "\r"}).Draw(t, "eol")
 		useFallbackItems := rapid.Bool().Draw(t, "use_fallback_items")
 		omitFinalNewline := rapid.Bool().Draw(t, "omit_final_nl")
 		includeDone := rapid.Bool().Draw(t, "include_done")
@@ -867,10 +916,21 @@ func TestPropCodexSSEChunkSplittingAndPhasePreservation(t *testing.T) {
 		} else if !omitFinalNewline {
 			sse.WriteString(eol)
 		} else {
-			// Strip trailing newline to test EOF-flushed final event.
+			// Strip the terminating blank line: per the SSE spec the
+			// undelimited final event is discarded at EOF, so the turn is
+			// incomplete and must fail as retryable, at any chunking.
 			b := bytes.TrimRight(sse.Bytes(), "\r\n")
-			sse.Reset()
-			sse.Write(b)
+			if rapid.Bool().Draw(t, "keep_one_eol") {
+				b = append(b, eol...) // data line ends, but no blank line follows
+			}
+			for _, r := range []io.Reader{bytes.NewReader(b), &chunkedReader{data: b, splits: []int{1, 3, 7}}} {
+				_, perr := parseCodexSSE(r)
+				var apiErr *codexAPIError
+				if !errors.As(perr, &apiErr) || !apiErr.Retryable {
+					t.Fatalf("stream without final blank line must fail retryably, got %v\nstream: %q", perr, b)
+				}
+			}
+			return
 		}
 
 		streamBytes := sse.Bytes()
@@ -878,7 +938,7 @@ func TestPropCodexSSEChunkSplittingAndPhasePreservation(t *testing.T) {
 		// 1. Parse unsplit stream.
 		wholeResp, err := parseCodexSSE(bytes.NewReader(streamBytes))
 		if err != nil {
-			t.Fatalf("parseCodexSSE whole failed: %v\nstream:\n%s", err, string(streamBytes))
+			t.Fatalf("parseCodexSSE whole failed: %v\nstream:\n%q", err, string(streamBytes))
 		}
 
 		// Verify against reference model.
@@ -1187,10 +1247,11 @@ func TestPropCodexOverloadRetriesAnd401ForceRefresh(t *testing.T) {
 // --- 6. Go native Fuzz targets ---
 
 func FuzzDecodeAnthropicResponse(f *testing.F) {
-	f.Add([]byte(`{"id":"m1","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":1,"output_tokens":2}}`))
-	f.Add([]byte(`{"id":"m2","model":"claude","stop_reason":"model_context_window_exceeded","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}]}`))
-	f.Add([]byte(`{"id":"m3","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"f","input":[1,2,3]}]}`))
-	f.Add([]byte(`{"id":"m4","content":[{"type":"thinking","thinking":"hmm","signature":"s"},{"type":"redacted_thinking","data":"d"}]}`))
+	f.Add([]byte(`{"type":"message","role":"assistant","id":"m1","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":1,"output_tokens":2}}`))
+	f.Add([]byte(`{"type":"message","role":"assistant","id":"m2","model":"claude","stop_reason":"model_context_window_exceeded","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}]}`))
+	f.Add([]byte(`{"type":"message","role":"assistant","id":"m3","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"f","input":[1,2,3]}]}`))
+	f.Add([]byte(`{"type":"message","role":"assistant","id":"m4","content":[{"type":"thinking","thinking":"hmm","signature":"s"},{"type":"redacted_thinking","data":"d"}]}`))
+	f.Add([]byte(`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`))
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`not-json`))
 
@@ -1208,6 +1269,14 @@ func FuzzDecodeAnthropicResponse(f *testing.F) {
 		resp, err := p.Chat(context.Background(), ChatRequest{Model: "m"})
 		if err != nil {
 			return
+		}
+		var env struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(raw, &env) != nil || env.Type != "message" || strings.TrimSpace(env.ID) == "" || strings.TrimSpace(env.Role) == "" {
+			t.Fatalf("accepted a non-message Anthropic envelope: %q", raw)
 		}
 		switch resp.StopReason {
 		case StopEndTurn, StopMaxTokens, StopToolUse:
@@ -1270,6 +1339,9 @@ func FuzzDecodeCodexSSE(f *testing.F) {
 	f.Add([]byte("data: {\"type\":\"error\",\"code\":\"slow_down\",\"message\":\"wait\"}\n\n"))
 	f.Add([]byte(": keepalive\n\n"))
 	f.Add([]byte("data: {broken\n\n"))
+	f.Add([]byte("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"m\"}}\r\r"))
+	f.Add([]byte("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"m\"}}\r\n\r\n"))
+	f.Add([]byte("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"m\"}}\n"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		whole, err1 := parseCodexSSE(bytes.NewReader(data))

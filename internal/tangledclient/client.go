@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -16,7 +15,9 @@ import (
 	"github.com/alyraffauf/thimble/internal/knot"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
+	"github.com/alyraffauf/thimble/internal/netpolicy"
 	"github.com/alyraffauf/thimble/internal/spindle"
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/identity"
@@ -26,7 +27,15 @@ import (
 const defaultMaxJSONResponseBytes int64 = 16 << 20
 
 // ErrResponseTooLarge indicates an XRPC JSON response exceeded the configured byte ceiling.
-var ErrResponseTooLarge = errors.New("tangled response exceeded size limit")
+var ErrResponseTooLarge = xrpcclient.ErrResponseTooLarge
+
+// ErrResponseDecode indicates an XRPC 2xx response body was not exactly one
+// valid JSON value (malformed, truncated syntax, or trailing data).
+var ErrResponseDecode = xrpcclient.ErrResponseDecode
+
+// ErrDestinationBlocked indicates a DID-selected endpoint (owner PDS or
+// repository knot) was refused by the outbound network policy.
+var ErrDestinationBlocked = netpolicy.ErrDestinationBlocked
 
 // RepoMeta describes a Tangled repository resolved via Bobbin or a knot manifest.
 type RepoMeta struct {
@@ -64,28 +73,39 @@ type CommentInfo struct {
 
 // Client talks to Tangled's Bobbin AppView, repository knots, CI spindles,
 // and ATProto identity directories / PDS hosts using bluesky-social/indigo.
+//
+// The operator-configured AppView (apiClient) may be private or self-hosted.
+// Hosts selected by DID documents (owner PDS, repository knot) go through
+// didHTTPClient instead: HTTPS only, public IPs only, no proxy, no redirects.
 type Client struct {
 	rawHTTPClient         *http.Client
-	boundedHTTPClient     *http.Client
-	apiClient             *atclient.APIClient
+	didHTTPClient         *http.Client
+	apiClient             *xrpcclient.Client
+	maxResponseBytes      int64
 	directory             identity.Directory
 	validator             *lex.Validator
 	auth                  *atpauth.SessionManager
 	attestations          *AttestationQueue
 	now                   func() time.Time
 	allowInsecureLoopback bool
+	reconcileTimeout      time.Duration
+	reconcilePoll         time.Duration
 }
 
 // Options configures a Client.
 type Options struct {
-	AppViewURL            string
-	HTTPClient            *http.Client
-	Directory             identity.Directory
-	Validator             *lex.Validator
-	Auth                  *atpauth.SessionManager
-	Attestations          *AttestationQueue
-	Now                   func() time.Time
-	MaxResponseBytes      int64
+	AppViewURL       string
+	HTTPClient       *http.Client
+	Directory        identity.Directory
+	Validator        *lex.Validator
+	Auth             *atpauth.SessionManager
+	Attestations     *AttestationQueue
+	Now              func() time.Time
+	MaxResponseBytes int64
+	// AllowInsecureLoopback lets DID-selected endpoints (owner PDS, knot,
+	// spindle) use http:// loopback URLs and private addresses. It exists for
+	// tests and local development against loopback fakes and must stay false
+	// in production.
 	AllowInsecureLoopback bool
 }
 
@@ -96,7 +116,10 @@ func New(opts Options) (*Client, error) {
 	if rawHTTP == nil {
 		rawHTTP = &http.Client{Timeout: 30 * time.Second}
 	}
-	boundedHTTP := wrapBoundedHTTPClient(rawHTTP, opts.MaxResponseBytes)
+	maxBytes := opts.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSONResponseBytes
+	}
 	dir := opts.Directory
 	if dir == nil {
 		dir = identity.DefaultDirectory()
@@ -116,17 +139,33 @@ func New(opts Options) (*Client, error) {
 
 	return &Client{
 		rawHTTPClient:         rawHTTP,
-		boundedHTTPClient:     boundedHTTP,
-		apiClient:             &atclient.APIClient{Host: appViewURL, Client: boundedHTTP},
+		didHTTPClient:         netpolicy.NewHTTPClient(rawHTTP, opts.AllowInsecureLoopback),
+		apiClient:             &xrpcclient.Client{Host: appViewURL, HTTP: rawHTTP, MaxResponseBytes: maxBytes},
+		maxResponseBytes:      maxBytes,
 		directory:             dir,
 		validator:             val,
 		auth:                  opts.Auth,
 		attestations:          opts.Attestations,
 		now:                   nowFn,
 		allowInsecureLoopback: opts.AllowInsecureLoopback,
+		reconcileTimeout:      reconcileWriteTimeout,
+		reconcilePoll:         reconcilePollInterval,
 	}, nil
 }
 
+// didEndpointClient returns a strict XRPC client for a host taken from a DID
+// document, enforcing the DID-selected destination policy.
+func (c *Client) didEndpointClient(endpoint string) (*xrpcclient.Client, error) {
+	host, err := netpolicy.CheckEndpoint(endpoint, c.allowInsecureLoopback)
+	if err != nil {
+		return nil, err
+	}
+	return &xrpcclient.Client{Host: host, HTTP: c.didHTTPClient, MaxResponseBytes: c.maxResponseBytes}, nil
+}
+
+// knotOptions configures knot clients for DID-selected knot endpoints; the
+// knot package applies the HTTPS, public-IP, and no-redirect policy for both
+// knot.New and knot.NewPublic unless AllowInsecureLoopback is set.
 func (c *Client) knotOptions() knot.Options {
 	return knot.Options{
 		HTTPClient:            c.rawHTTPClient,
@@ -273,7 +312,10 @@ func (c *Client) verifyRepositoryClaim(ctx context.Context, meta RepoMeta) error
 		return fmt.Errorf("owner DID %s has no PDS endpoint", meta.OwnerDID)
 	}
 
-	pdsClient := &atclient.APIClient{Host: pdsHost, Client: c.boundedHTTPClient}
+	pdsClient, err := c.didEndpointClient(pdsHost)
+	if err != nil {
+		return fmt.Errorf("owner DID %s PDS endpoint: %w", meta.OwnerDID, err)
+	}
 	var rec struct {
 		Value json.RawMessage `json:"value"`
 	}
@@ -303,17 +345,18 @@ func (c *Client) verifyRepositoryClaim(ctx context.Context, meta RepoMeta) error
 	return nil
 }
 
-func (c *Client) knotAPIClient(ctx context.Context, repoDID string) (*atclient.APIClient, error) {
+func (c *Client) knotAPIClient(ctx context.Context, repoDID string) (*xrpcclient.Client, error) {
 	endpoint, err := c.resolveRepoReadEndpoint(ctx, repoDID)
 	if err != nil {
 		return nil, err
 	}
-	return &atclient.APIClient{Host: endpoint, Client: c.boundedHTTPClient}, nil
+	return c.didEndpointClient(endpoint)
 }
 
 // shouldFallbackToKnot reports whether an AppView error warrants falling back
-// to the repository's origin knot (transport errors, 5xx, or 404/unsupported
-// method). Cancellation, decode errors, and 4xx request errors do not fall back.
+// to the repository's origin knot (transport and body read errors, 5xx, or
+// 404/unsupported method). Cancellation, JSON decode errors (ErrResponseDecode),
+// oversized responses, and 4xx request errors do not fall back.
 func shouldFallbackToKnot(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
@@ -323,7 +366,7 @@ func shouldFallbackToKnot(ctx context.Context, err error) bool {
 	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, ErrResponseTooLarge) {
+	if errors.Is(err, ErrResponseDecode) || errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, ErrResponseTooLarge) {
 		return false
 	}
 	var apiErr *atclient.APIError
@@ -342,7 +385,7 @@ func shouldFallbackToKnot(ctx context.Context, err error) bool {
 // queryWithKnotFallback runs query against Bobbin and retries it against
 // repoDID's origin knot on transport/5xx/404 errors, preserving both errors
 // when fallback fails.
-func queryWithKnotFallback[T any](ctx context.Context, c *Client, repoDID string, query func(*atclient.APIClient) (T, error)) (T, error) {
+func queryWithKnotFallback[T any](ctx context.Context, c *Client, repoDID string, query func(*xrpcclient.Client) (T, error)) (T, error) {
 	out, appErr := query(c.apiClient)
 	if appErr == nil || !shouldFallbackToKnot(ctx, appErr) || repoDID == "" {
 		return out, appErr
@@ -361,7 +404,7 @@ func queryWithKnotFallback[T any](ctx context.Context, c *Client, repoDID string
 // getRecord fetches a record via Bobbin (falling back to the repo's knot) and
 // rejects responses without a value.
 func (c *Client) getRecord(ctx context.Context, collection, repoDID, rkey string) (*comatproto.RepoGetRecord_Output, error) {
-	out, err := queryWithKnotFallback(ctx, c, repoDID, func(ac *atclient.APIClient) (*comatproto.RepoGetRecord_Output, error) {
+	out, err := queryWithKnotFallback(ctx, c, repoDID, func(ac *xrpcclient.Client) (*comatproto.RepoGetRecord_Output, error) {
 		return comatproto.RepoGetRecord(ctx, ac, "", collection, repoDID, rkey)
 	})
 	if err != nil {
@@ -502,60 +545,4 @@ func derefString(p *string) string {
 		return ""
 	}
 	return *p
-}
-
-func wrapBoundedHTTPClient(base *http.Client, maxBytes int64) *http.Client {
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxJSONResponseBytes
-	}
-	cloned := *base
-	rt := cloned.Transport
-	if rt == nil {
-		rt = http.DefaultTransport
-	}
-	cloned.Transport = &limitBodyTransport{base: rt, maxBytes: maxBytes}
-	return &cloned
-}
-
-type limitBodyTransport struct {
-	base     http.RoundTripper
-	maxBytes int64
-}
-
-func (t *limitBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.base.RoundTrip(req)
-	if err != nil || resp == nil || resp.Body == nil {
-		return resp, err
-	}
-	resp.Body = &boundedReadCloser{rc: resp.Body, remaining: t.maxBytes}
-	return resp, nil
-}
-
-type boundedReadCloser struct {
-	rc        io.ReadCloser
-	remaining int64
-}
-
-func (b *boundedReadCloser) Read(p []byte) (int, error) {
-	if b.remaining <= 0 {
-		var probe [1]byte
-		n, err := b.rc.Read(probe[:])
-		if n > 0 {
-			return 0, ErrResponseTooLarge
-		}
-		if err != nil {
-			return 0, err
-		}
-		return 0, io.EOF
-	}
-	if int64(len(p)) > b.remaining {
-		p = p[:b.remaining]
-	}
-	n, err := b.rc.Read(p)
-	b.remaining -= int64(n)
-	return n, err
-}
-
-func (b *boundedReadCloser) Close() error {
-	return b.rc.Close()
 }

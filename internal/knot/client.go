@@ -1,19 +1,18 @@
 package knot
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/alyraffauf/thimble/internal/atpref"
+	"github.com/alyraffauf/thimble/internal/netpolicy"
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
@@ -29,7 +28,11 @@ const defaultMaxResponseBytes int64 = 8 << 20
 var ErrDescribeNotSupported = errors.New("knot does not support org.tangled.knot.describeKnot")
 
 // ErrResponseTooLarge indicates a knot HTTP response exceeded the configured byte ceiling.
-var ErrResponseTooLarge = errors.New("knot response exceeded size limit")
+var ErrResponseTooLarge = xrpcclient.ErrResponseTooLarge
+
+// ErrDestinationBlocked indicates a knot host was refused by the outbound
+// network policy (non-public address, insecure scheme, or redirect).
+var ErrDestinationBlocked = netpolicy.ErrDestinationBlocked
 
 // Description holds the response from org.tangled.knot.describeKnot.
 type Description struct {
@@ -58,20 +61,23 @@ type RecordView struct {
 
 // Options configures a knot Client.
 type Options struct {
-	HTTPClient            *http.Client
-	MaxResponseBytes      int64
+	HTTPClient       *http.Client
+	MaxResponseBytes int64
+	// AllowInsecureLoopback permits http:// loopback hosts and disables the
+	// public-address dial guard. It exists for tests and local development
+	// against loopback fakes and must stay false in production.
 	AllowInsecureLoopback bool
 }
 
 // Client calls Tangled knot XRPC endpoints, optionally authenticated with a
 // PDS-minted service-auth Bearer JWT.
 type Client struct {
-	api *atclient.APIClient
+	api *xrpcclient.Client
 }
 
 // New returns an authenticated knot client for host (bare hostname or HTTPS URL).
-// Authenticated knot calls always disable HTTP redirects and require HTTPS unless
-// opts.AllowInsecureLoopback is set for a loopback test host.
+// Knot calls never follow redirects, and unless opts.AllowInsecureLoopback is
+// set they require HTTPS and connect only to public IP addresses.
 func New(host, bearerToken string, opts Options) (*Client, error) {
 	if strings.TrimSpace(bearerToken) == "" {
 		return nil, errors.New("knot bearer token must not be empty")
@@ -81,25 +87,19 @@ func New(host, bearerToken string, opts Options) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		api: &atclient.APIClient{
-			Client: wrapHTTPClient(opts.HTTPClient, opts.MaxResponseBytes),
-			Host:   normalized,
-			Auth:   serviceBearer(bearerToken),
-		},
+		api: newXRPCClient(normalized, serviceBearer(bearerToken), opts),
 	}, nil
 }
 
-// NewPublic returns an unauthenticated knot client for capability probes and reads.
+// NewPublic returns an unauthenticated knot client for capability probes and
+// reads under the same destination policy as New.
 func NewPublic(host string, opts Options) (*Client, error) {
 	normalized, err := normalizeHost(host, opts.AllowInsecureLoopback)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		api: &atclient.APIClient{
-			Client: wrapHTTPClient(opts.HTTPClient, opts.MaxResponseBytes),
-			Host:   normalized,
-		},
+		api: newXRPCClient(normalized, nil, opts),
 	}, nil
 }
 
@@ -182,103 +182,20 @@ func normalizeHost(raw string, allowInsecureLoopback bool) (string, error) {
 		}
 		trimmed = "https://" + trimmed
 	}
-	parsed, err := url.Parse(trimmed)
+	normalized, err := netpolicy.CheckEndpoint(trimmed, allowInsecureLoopback)
 	if err != nil {
-		return "", fmt.Errorf("parse knot host %q: %w", raw, err)
+		return "", fmt.Errorf("knot host: %w", err)
 	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("knot host %q must not contain credentials, query, or fragment", raw)
-	}
-	if parsed.Host == "" || parsed.Hostname() == "" {
-		return "", fmt.Errorf("knot host %q is missing hostname", raw)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	switch scheme {
-	case "https":
-		return strings.TrimRight(parsed.String(), "/"), nil
-	case "http":
-		if allowInsecureLoopback && isLoopbackHost(parsed.Hostname()) {
-			return strings.TrimRight(parsed.String(), "/"), nil
-		}
-		return "", fmt.Errorf("knot host %q must use https", raw)
-	default:
-		return "", fmt.Errorf("knot host %q must use https, got %q", raw, parsed.Scheme)
-	}
+	return normalized, nil
 }
 
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
+func newXRPCClient(host string, auth atclient.AuthMethod, opts Options) *xrpcclient.Client {
+	return &xrpcclient.Client{
+		HTTP:             netpolicy.NewHTTPClient(opts.HTTPClient, opts.AllowInsecureLoopback),
+		Host:             host,
+		Auth:             auth,
+		MaxResponseBytes: cmp.Or(max(opts.MaxResponseBytes, 0), defaultMaxResponseBytes),
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func wrapHTTPClient(base *http.Client, maxBytes int64) *http.Client {
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxResponseBytes
-	}
-	var cloned http.Client
-	if base != nil {
-		cloned = *base
-	} else {
-		cloned = http.Client{Timeout: 30 * time.Second}
-	}
-	rt := cloned.Transport
-	if rt == nil {
-		rt = http.DefaultTransport
-	}
-	cloned.Transport = &limitBodyTransport{base: rt, maxBytes: maxBytes}
-	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return errors.New("HTTP redirects are disabled for knot requests")
-	}
-	return &cloned
-}
-
-type limitBodyTransport struct {
-	base     http.RoundTripper
-	maxBytes int64
-}
-
-func (t *limitBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.base.RoundTrip(req)
-	if err != nil || resp == nil || resp.Body == nil {
-		return resp, err
-	}
-	resp.Body = &boundedReadCloser{
-		rc:        resp.Body,
-		remaining: t.maxBytes,
-	}
-	return resp, nil
-}
-
-type boundedReadCloser struct {
-	rc        io.ReadCloser
-	remaining int64
-}
-
-func (b *boundedReadCloser) Read(p []byte) (int, error) {
-	if b.remaining <= 0 {
-		var probe [1]byte
-		n, err := b.rc.Read(probe[:])
-		if n > 0 {
-			return 0, ErrResponseTooLarge
-		}
-		if err != nil {
-			return 0, err
-		}
-		return 0, io.EOF
-	}
-	if int64(len(p)) > b.remaining {
-		p = p[:b.remaining]
-	}
-	n, err := b.rc.Read(p)
-	b.remaining -= int64(n)
-	return n, err
-}
-
-func (b *boundedReadCloser) Close() error {
-	return b.rc.Close()
 }
 
 type serviceBearer string

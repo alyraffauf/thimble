@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/ipfs/go-cid"
@@ -335,7 +335,7 @@ func TestPropNormalizeHost(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		allowLoopback := rapid.Bool().Draw(t, "allow_loopback")
-		kind := rapid.IntRange(0, 9).Draw(t, "host_kind")
+		kind := rapid.IntRange(0, 10).Draw(t, "host_kind")
 		slashes := strings.Repeat("/", rapid.IntRange(0, 3).Draw(t, "slashes"))
 
 		var raw string
@@ -378,9 +378,14 @@ func TestPropNormalizeHost(t *testing.T) {
 		case 8: // empty or whitespace or slashes
 			raw = rapid.SampledFrom([]string{"", "   ", "///", "https://", "http://"}).Draw(t, "empty")
 			wantOK = false
-		case 9: // https with loopback -> always ok
+		case 9: // https loopback -> only for local test/dev
 			raw = "https://127.0.0.1:8443" + slashes
-			wantOK = true
+			wantOK = allowLoopback
+		case 10: // https non-public literal or local-only name -> only for local test/dev
+			raw = "https://" + rapid.SampledFrom([]string{
+				"10.0.0.1", "[::ffff:127.0.0.1]", "localhost", "knot.internal", "169.254.169.254", "[fd00::1]", "[3fff::1]",
+			}).Draw(t, "private_https") + slashes
+			wantOK = allowLoopback
 		}
 
 		got, err := normalizeHost(raw, allowLoopback)
@@ -400,6 +405,8 @@ func TestPropNormalizeHost(t *testing.T) {
 			}
 		} else if err == nil {
 			t.Fatalf("normalizeHost(%q, %v) expected error, got %q", raw, allowLoopback, got)
+		} else if (kind == 9 || kind == 10) && !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("normalizeHost(%q, false) policy rejection must wrap ErrDestinationBlocked: %v", raw, err)
 		}
 	})
 }
@@ -474,8 +481,8 @@ func TestPropClientAuthAndRedirectBlocking(t *testing.T) {
 			var rec Receipt
 			err = client.Procedure(ctx, "com.atproto.repo.createRecord", map[string]any{"x": 1}, &rec)
 		}
-		if err == nil {
-			t.Fatalf("redirect %d unexpectedly succeeded for op=%d", code, op)
+		if !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("redirect %d for op=%d: want ErrDestinationBlocked, got %v", code, op, err)
 		}
 		if targetHits.Load() != beforeHits {
 			t.Fatalf("redirect %d was followed to target server (hits increased)", code)
@@ -683,46 +690,120 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 			}
 		})
 	})
+}
 
-	// Property 4: boundedReadCloser chunk-size independence invariant.
-	t.Run("BoundedReadCloser", func(t *testing.T) {
-		rapid.Check(t, func(t *rapid.T) {
-			data := rapid.SliceOfN(rapid.Byte(), 0, 512).Draw(t, "body_bytes")
-			limit := rapid.Int64Range(1, 520).Draw(t, "limit")
-			chunkSize := rapid.IntRange(1, 64).Draw(t, "chunk_size")
+// TestPublicDestinationPolicy shows that without AllowInsecureLoopback, both
+// knot.New and knot.NewPublic refuse loopback, mapped-IPv4, and local-name
+// hosts before any request reaches the server.
+func TestPublicDestinationPolicy(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int64
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"did":"did:plc:x","capabilities":["knot-social-writes"]}`))
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
 
-			rc := &boundedReadCloser{
-				rc:        io.NopCloser(strings.NewReader(string(data))),
-				remaining: limit,
+	for _, host := range []string{
+		srv.URL,
+		"https://[::ffff:127.0.0.1]:" + port,
+		"https://localhost:" + port,
+		"https://[::1]:" + port,
+		"http://127.0.0.1:" + port,
+	} {
+		opts := Options{HTTPClient: srv.Client()}
+		if _, err := NewPublic(host, opts); !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("NewPublic(%q): want ErrDestinationBlocked, got %v", host, err)
+		}
+		if _, err := New(host, "tok", opts); !errors.Is(err, ErrDestinationBlocked) {
+			t.Fatalf("New(%q): want ErrDestinationBlocked, got %v", host, err)
+		}
+	}
+	// The same server is reachable once the explicit test option is set.
+	client, err := NewPublic(srv.URL, Options{HTTPClient: srv.Client(), AllowInsecureLoopback: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.DescribeKnot(context.Background()); err != nil {
+		t.Fatalf("DescribeKnot with AllowInsecureLoopback: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("server hits=%d, want exactly the one permitted request", hits.Load())
+	}
+}
+
+// TestPaddedResponsesRejected sends a valid JSON value plus padding past the
+// cap plus a trailing value (Content-Length and chunked) through each public
+// knot method and expects rejection.
+func TestPaddedResponsesRejected(t *testing.T) {
+	t.Parallel()
+	const limit = 2048
+	const repo = "did:plc:abcdefghijklmnopqrstuvwx"
+	const col = "org.tangled.feed.comment"
+	const rkey = "3k2yihcrp6f2c"
+	recordJSON, _ := json.Marshal(RecordView{URI: "at://" + repo + "/" + col + "/" + rkey, CID: makeCIDFromBytes([]byte("r")), Value: json.RawMessage(`{"a":1}`)})
+	descJSON, _ := json.Marshal(Description{DID: repo, Capabilities: []string{CapabilitySocialWrites}})
+	receiptJSON, _ := json.Marshal(Receipt{URI: "at://" + repo + "/" + col + "/" + rkey, CID: makeCIDFromBytes([]byte("r"))})
+
+	var chunked atomic.Bool
+	var padded atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		switch {
+		case strings.HasSuffix(r.URL.Path, "describeKnot"):
+			body = descJSON
+		case strings.HasSuffix(r.URL.Path, "getRecord"):
+			body = recordJSON
+		default:
+			body = receiptJSON
+		}
+		body = append([]byte(nil), body...)
+		if padded.Load() {
+			body = append(append(body, strings.Repeat(" ", limit)...), "{}"...)
+		} else {
+			body = append(body, "{}"...)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !chunked.Load() {
+			w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+			_, _ = w.Write(body)
+			return
+		}
+		_, _ = w.Write(body[:len(body)/2])
+		w.(http.Flusher).Flush()
+		_, _ = w.Write(body[len(body)/2:])
+	}))
+	defer srv.Close()
+
+	client, err := New(srv.URL, "tok", Options{AllowInsecureLoopback: true, MaxResponseBytes: limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	calls := map[string]func() error{
+		"DescribeKnot": func() error { _, err := client.DescribeKnot(ctx); return err },
+		"GetRecord":    func() error { _, err := client.GetRecord(ctx, repo, col, rkey); return err },
+		"Procedure": func() error {
+			var rec Receipt
+			return client.Procedure(ctx, "com.atproto.repo.createRecord", map[string]any{}, &rec)
+		},
+	}
+	for _, isChunked := range []bool{false, true} {
+		for _, isPadded := range []bool{false, true} {
+			chunked.Store(isChunked)
+			padded.Store(isPadded)
+			for name, call := range calls {
+				err := call()
+				want := xrpcclient.ErrResponseDecode
+				if isPadded {
+					want = ErrResponseTooLarge
+				}
+				if !errors.Is(err, want) {
+					t.Fatalf("%s chunked=%v padded=%v: want %v, got %v", name, isChunked, isPadded, want, err)
+				}
 			}
-			var out []byte
-			buf := make([]byte, chunkSize)
-			var readErr error
-			for {
-				n, err := rc.Read(buf)
-				if n > 0 {
-					out = append(out, buf[:n]...)
-				}
-				if err != nil {
-					readErr = err
-					break
-				}
-			}
-			if int64(len(data)) <= limit {
-				if !errors.Is(readErr, io.EOF) {
-					t.Fatalf("len=%d <= limit=%d: expected EOF, got %v", len(data), limit, readErr)
-				}
-				if string(out) != string(data) {
-					t.Fatalf("read bytes mismatch")
-				}
-			} else {
-				if !errors.Is(readErr, ErrResponseTooLarge) {
-					t.Fatalf("len=%d > limit=%d: expected ErrResponseTooLarge, got %v", len(data), limit, readErr)
-				}
-				if int64(len(out)) > limit {
-					t.Fatalf("read %d bytes exceeding limit %d", len(out), limit)
-				}
-			}
-		})
-	})
+		}
+	}
 }

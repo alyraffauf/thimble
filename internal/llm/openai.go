@@ -26,9 +26,7 @@ type OpenAIProvider struct {
 
 // NewOpenAIProvider constructs an OpenAI-compatible Chat Completions provider.
 func NewOpenAIProvider(name, apiKey, baseURL string, client *http.Client) *OpenAIProvider {
-	if client == nil {
-		client = newProviderClient(defaultHTTPTimeout)
-	}
+	client = guardProviderClient(client, defaultHTTPTimeout)
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = config.ProviderOpenAI

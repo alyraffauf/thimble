@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -112,11 +113,27 @@ type ProviderOptions struct {
 
 func newProviderClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Timeout:       timeout,
+		CheckRedirect: refuseRedirect,
 	}
+}
+
+// refuseRedirect stops every provider redirect at the 3xx response so API
+// keys, OAuth/account headers, and request bodies never reach another host.
+func refuseRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// guardProviderClient returns a shallow copy of client (or a new client with
+// timeout when nil) that refuses redirects, preserving the caller's Transport
+// and Timeout without mutating the caller's client.
+func guardProviderClient(client *http.Client, timeout time.Duration) *http.Client {
+	if client == nil {
+		return newProviderClient(timeout)
+	}
+	guarded := *client
+	guarded.CheckRedirect = refuseRedirect
+	return &guarded
 }
 
 // NewProvider builds an LLM Provider from AgentConfig and explicit ProviderOptions.
@@ -278,6 +295,11 @@ func doJSONRequest(
 		}, fmt.Errorf("HTTP %d", resp.StatusCode)
 	})
 	if err != nil {
+		// Cancellation (including during retry backoff) must surface as an
+		// error, never as the previous attempt's retryable HTTP response.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return 0, nil, err
+		}
 		if lastStatus != 0 {
 			return lastStatus, lastBody, nil
 		}
@@ -304,22 +326,40 @@ func retryDelay(attempt int, hdr http.Header) time.Duration {
 	if hdr != nil {
 		if raw := strings.TrimSpace(hdr.Get("Retry-After")); raw != "" {
 			if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-				d := time.Duration(secs) * time.Second
-				if d > maxRetryAfter {
+				// Clamp before multiplying so huge values cannot overflow
+				// into a negative time.Duration.
+				if secs >= int(maxRetryAfter/time.Second) {
 					return maxRetryAfter
 				}
-				return d
+				return time.Duration(secs) * time.Second
 			}
 		}
 	}
 	if attempt < 1 {
 		attempt = 1
 	}
+	if attempt > 6 { // 1<<5 s = 32 s already exceeds maxRetryAfter
+		return maxRetryAfter
+	}
 	d := time.Duration(1<<uint(attempt-1)) * time.Second
 	if d > maxRetryAfter {
 		return maxRetryAfter
 	}
 	return d
+}
+
+// retryAfterSeconds converts a provider-supplied delay in seconds to a
+// duration in [0, maxRetryAfter]. NaN, infinities, and non-positive values
+// report ok=false; values at or above the cap clamp before conversion so they
+// cannot overflow time.Duration.
+func retryAfterSeconds(secs float64) (time.Duration, bool) {
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
+		return 0, false
+	}
+	if secs >= maxRetryAfter.Seconds() {
+		return maxRetryAfter, true
+	}
+	return time.Duration(secs * float64(time.Second)), true
 }
 
 var sleepCtx = defaultSleepCtx

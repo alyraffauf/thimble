@@ -24,7 +24,30 @@ import (
 // attestations on the author's PDS.
 const AttestationCollection = "org.tangled.graph.attestation"
 
-const maxAttestationFileBytes = 64 << 10
+const (
+	// maxAttestationFileBytes bounds one persisted queue entry; Pending and
+	// RetryPendingBatch refuse to read larger files.
+	maxAttestationFileBytes = 64 << 10
+	// maxAttestationChangeBytes bounds the knot change string a queue entry
+	// may carry. Knot change identifiers are short revision strings, so
+	// anything larger is not persisted (the direct submit is still tried).
+	maxAttestationChangeBytes = 16 << 10
+	// retryCursorFileName stores the last pending file a bounded retry batch
+	// processed, so persistent failures cannot starve later entries.
+	retryCursorFileName = "retry-cursor"
+	maxRetryCursorBytes = 1 << 10
+)
+
+// ErrAttestationQueued indicates the attestation submit failed but the entry
+// is durably queued and will be replayed by RetryPending.
+var ErrAttestationQueued = errors.New("attestation submit failed; queued for retry")
+
+// ErrAttestationNotQueued indicates the attestation was not submitted and is
+// not on disk for retry (invalid input, no queue directory, an entry too large
+// to persist, or a persistence failure).
+var ErrAttestationNotQueued = errors.New("attestation not submitted and not queued for retry")
+
+var errAttestationTooLarge = errors.New("attestation entry too large to queue")
 
 // RecordPutter writes records to an actor's PDS.
 type RecordPutter interface {
@@ -65,23 +88,27 @@ func NewAttestationQueue(baseDir string, now func() time.Time) *AttestationQueue
 	}
 }
 
-// QueueAndSubmit persists a pending attestation (when baseDir is configured),
-// submits it to the actor's PDS, and removes the pending file on success.
+// QueueAndSubmit persists a pending attestation (when baseDir is configured
+// and the entry fits the queue's size limits), submits it to the actor's PDS,
+// and removes the pending file on success. The submit is attempted even when
+// the entry could not be queued. A failed submit returns an error wrapping
+// ErrAttestationQueued when the entry is on disk for retry, and
+// ErrAttestationNotQueued otherwise.
 func (q *AttestationQueue) QueueAndSubmit(ctx context.Context, putter RecordPutter, actorDID, uri, cid, change string) error {
 	if _, err := syntax.ParseDID(strings.TrimSpace(actorDID)); err != nil {
-		return fmt.Errorf("invalid attestation actor DID %q: %w", actorDID, err)
+		return fmt.Errorf("%w: invalid attestation actor DID %q: %w", ErrAttestationNotQueued, actorDID, err)
 	}
 	if _, err := syntax.ParseATURI(uri); err != nil {
-		return fmt.Errorf("invalid attestation subject uri %q: %w", uri, err)
+		return fmt.Errorf("%w: invalid attestation subject uri %q: %w", ErrAttestationNotQueued, uri, err)
 	}
 	if _, err := syntax.ParseCID(cid); err != nil {
-		return fmt.Errorf("invalid attestation subject cid %q: %w", cid, err)
+		return fmt.Errorf("%w: invalid attestation subject cid %q: %w", ErrAttestationNotQueued, cid, err)
 	}
 
 	ts := q.now().UTC()
 	rkey, err := newTIDAt(ts)
 	if err != nil {
-		return fmt.Errorf("generate attestation TID: %w", err)
+		return fmt.Errorf("%w: generate attestation TID: %w", ErrAttestationNotQueued, err)
 	}
 	entry := AttestationEntry{
 		Rkey:      rkey,
@@ -90,13 +117,22 @@ func (q *AttestationQueue) QueueAndSubmit(ctx context.Context, putter RecordPutt
 		CreatedAt: ts.Format(time.RFC3339),
 	}
 
-	var pendingPath string
+	var (
+		pendingPath string
+		queueErr    = errors.New("attestation queue has no state directory")
+	)
 	if q.baseDir != "" {
-		if pendingPath, err = q.persistPending(actorDID, entry); err != nil {
-			return err
-		}
+		pendingPath, queueErr = q.persistPending(actorDID, entry)
 	}
-	return submitAttestation(ctx, putter, actorDID, entry, pendingPath)
+	submitErr := submitAttestation(ctx, putter, actorDID, entry, pendingPath)
+	switch {
+	case submitErr == nil:
+		return nil
+	case pendingPath != "":
+		return fmt.Errorf("%w: %w", ErrAttestationQueued, submitErr)
+	default:
+		return fmt.Errorf("%w: %w (queue: %v)", ErrAttestationNotQueued, submitErr, queueErr)
+	}
 }
 
 // Pending returns valid queued attestations for actorDID plus warnings for any
@@ -140,24 +176,61 @@ func (q *AttestationQueue) RetryPending(ctx context.Context, putter RecordPutter
 	return q.RetryPendingBatch(ctx, putter, actorDID, 0)
 }
 
-// RetryPendingBatch submits up to maxItems queued attestations for actorDID
-// (unlimited when maxItems <= 0), stopping early if ctx is canceled.
+// RetryPendingBatch processes up to maxItems queued files for actorDID
+// (unlimited when maxItems <= 0), stopping early if ctx is canceled. Files are
+// listed cheaply and decoded one at a time. Each batch resumes after the last
+// file the previous batch processed (wrapping around), so entries that fail
+// persistently cannot starve the rest of the queue. Unreadable files count
+// toward maxItems and are reported in warnings. remaining counts queued files
+// still on disk.
 func (q *AttestationQueue) RetryPendingBatch(ctx context.Context, putter RecordPutter, actorDID string, maxItems int) (retried int, remaining int, warnings []string, err error) {
-	items, warnings, err := q.Pending(actorDID)
-	if err != nil {
-		return 0, 0, warnings, err
+	if q.baseDir == "" {
+		return 0, 0, nil, nil
 	}
-	remaining = len(items) + len(warnings)
-	attempted := 0
-	for _, entry := range items {
-		if maxItems > 0 && attempted >= maxItems {
+	if _, err := syntax.ParseDID(strings.TrimSpace(actorDID)); err != nil {
+		return 0, 0, nil, fmt.Errorf("invalid attestation actor DID %q: %w", actorDID, err)
+	}
+	dir := q.actorDir(actorDID)
+	names, err := pendingFileNames(dir)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	remaining = len(names)
+	if remaining == 0 {
+		return 0, 0, nil, nil
+	}
+
+	lastProcessed := ""
+	defer func() {
+		if lastProcessed == "" {
+			return
+		}
+		if werr := atomicfile.Write(filepath.Join(dir, retryCursorFileName), []byte(lastProcessed), 0o600); werr != nil {
+			warnings = append(warnings, fmt.Sprintf("save attestation retry cursor: %v", werr))
+		}
+	}()
+
+	processed := 0
+	for _, name := range rotateAfter(names, readRetryCursor(dir)) {
+		if maxItems > 0 && processed >= maxItems {
 			break
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return retried, remaining, warnings, ctxErr
 		}
-		attempted++
-		if submitErr := submitAttestation(ctx, putter, actorDID, entry, q.pendingPath(actorDID, entry.Rkey)); submitErr != nil {
+		processed++
+		lastProcessed = name
+		path := filepath.Join(dir, name)
+		entry, readErr := readPendingAttestation(path)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				remaining--
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf("skipped unreadable pending attestation %s: %v", path, readErr))
+			continue
+		}
+		if submitErr := submitAttestation(ctx, putter, actorDID, entry, path); submitErr != nil {
 			warnings = append(warnings, fmt.Sprintf("%s: %v", entry.Subject.URI, submitErr))
 			continue
 		}
@@ -165,6 +238,55 @@ func (q *AttestationQueue) RetryPendingBatch(ctx context.Context, putter RecordP
 		remaining--
 	}
 	return retried, remaining, warnings, nil
+}
+
+// pendingFileNames lists queued *.json file names in dir in ascending order
+// without opening them.
+func pendingFileNames(dir string) ([]string, error) {
+	files, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(files))
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+			continue
+		}
+		names = append(names, file.Name())
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// readRetryCursor returns the last file name a retry batch processed, or ""
+// when no valid cursor is stored.
+func readRetryCursor(dir string) string {
+	f, err := os.Open(filepath.Join(dir, retryCursorFileName))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxRetryCursorBytes+1))
+	if err != nil || len(raw) > maxRetryCursorBytes {
+		return ""
+	}
+	return string(raw)
+}
+
+// rotateAfter returns sorted names reordered to start at the first name
+// strictly after cursor, wrapping around to the beginning.
+func rotateAfter(names []string, cursor string) []string {
+	if cursor == "" {
+		return names
+	}
+	idx, found := slices.BinarySearch(names, cursor)
+	if found {
+		idx++
+	}
+	return append(slices.Clone(names[idx:]), names[:idx]...)
 }
 
 func (q *AttestationQueue) actorDir(actorDID string) string {
@@ -203,13 +325,20 @@ func NewRecordKey(now func() time.Time) (string, error) {
 }
 
 func (q *AttestationQueue) persistPending(actorDID string, entry AttestationEntry) (string, error) {
-	dir := q.actorDir(actorDID)
-	if err := atomicfile.MkdirAllSync(dir, 0o700); err != nil {
-		return "", fmt.Errorf("create attestation directory: %w", err)
+	if len(entry.Change) > maxAttestationChangeBytes {
+		return "", fmt.Errorf("%w: change is %d bytes (limit %d)", errAttestationTooLarge, len(entry.Change), maxAttestationChangeBytes)
 	}
 	encoded, err := json.Marshal(entry)
 	if err != nil {
 		return "", fmt.Errorf("marshal attestation entry: %w", err)
+	}
+	// Never persist an entry Pending/RetryPending would refuse to read back.
+	if len(encoded) > maxAttestationFileBytes {
+		return "", fmt.Errorf("%w: encoded entry is %d bytes (limit %d)", errAttestationTooLarge, len(encoded), maxAttestationFileBytes)
+	}
+	dir := q.actorDir(actorDID)
+	if err := atomicfile.MkdirAllSync(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create attestation directory: %w", err)
 	}
 	path := q.pendingPath(actorDID, entry.Rkey)
 	if err := atomicfile.CreateExclusive(path, encoded, 0o600); err != nil {
