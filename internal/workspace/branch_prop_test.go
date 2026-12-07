@@ -160,6 +160,14 @@ func TestPropBranchNameGitDifferential(t *testing.T) {
 			name = strings.ReplaceAll(rapid.String().Draw(rt, "arb"), "\x00", "")
 		}
 		got := isValidBranchName(name)
+		if strings.ContainsRune(name, 0) {
+			// exec arguments cannot carry NUL, so git is no oracle here; a
+			// NUL can never be part of a ref, so Thimble must reject it.
+			if got {
+				rt.Fatalf("isValidBranchName(%q)=true for a name containing NUL", name)
+			}
+			return
+		}
 		gitOK := gitAcceptsBranch(t, name)
 		switch {
 		case got && !gitOK:
