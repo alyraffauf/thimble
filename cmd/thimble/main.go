@@ -9,10 +9,17 @@ import (
 	"syscall"
 
 	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/checks"
 	"github.com/alyraffauf/thimble/internal/cli"
 )
 
 func main() {
+	// The analyzer sandbox re-executes this binary; handle that before any
+	// CLI setup so nothing else runs inside the sandbox.
+	if len(os.Args) > 1 && os.Args[1] == checks.SandboxExecArg {
+		checks.SandboxExecMain(os.Args[2:])
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go func() {

@@ -76,5 +76,15 @@ max_turns = 24
 max_tokens = 8192
 resume_sessions = true
 # system_prompt = ""
+
+[checks]
+# Before each full review, run static analyzers on the changed files and give
+# their findings on changed lines to the agent. The analyzers are fixed and
+# picked by file type: gitleaks (all files), shellcheck, actionlint, ruff,
+# biome, deadnix, plus built-in syntax and merge-conflict checks. None of them
+# execute repository code, and external ones run in a Landlock sandbox that
+# cannot read thimble's data directory or open network connections.
+enabled = true
+timeout = "3m"
 `
 }

@@ -70,6 +70,9 @@ func registerDefaults(v *viper.Viper) {
 	v.SetDefault("agent.max_tokens", def.Agent.MaxTokens)
 	v.SetDefault("agent.resume_sessions", def.Agent.ResumeSessions)
 	v.SetDefault("agent.system_prompt", "")
+
+	v.SetDefault("checks.enabled", def.Checks.Enabled)
+	v.SetDefault("checks.timeout", def.Checks.Timeout)
 }
 
 // Load reads configuration from the given file (or default search locations),
@@ -334,6 +337,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Daemon.ReviewTimeout <= 0 {
 		errs = append(errs, fmt.Errorf("daemon.review_timeout must be > 0, got %s", c.Daemon.ReviewTimeout))
+	}
+	if c.Checks.Enabled && c.Checks.Timeout <= 0 {
+		errs = append(errs, fmt.Errorf("checks.timeout must be > 0 when checks are enabled, got %s", c.Checks.Timeout))
 	}
 	if c.Daemon.ShutdownTimeout < 0 {
 		errs = append(errs, fmt.Errorf("daemon.shutdown_timeout must be >= 0, got %s", c.Daemon.ShutdownTimeout))

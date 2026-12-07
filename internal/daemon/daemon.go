@@ -13,6 +13,7 @@ import (
 
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/atpref"
+	"github.com/alyraffauf/thimble/internal/checks"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
@@ -62,6 +63,11 @@ type AttestationRetrier interface {
 }
 
 // WorkspacePreparer checks out a PR's commits into a local directory.
+// StaticAnalyzer runs thimble's fixed analyzer set on a prepared workspace.
+type StaticAnalyzer interface {
+	Run(ctx context.Context, req checks.Request) checks.Report
+}
+
 type WorkspacePreparer interface {
 	Prepare(ctx context.Context, req workspace.Request) (workspace.Prepared, error)
 }
@@ -102,15 +108,17 @@ type reviewJob struct {
 
 // Dependencies wires external boundaries into the Daemon.
 type Dependencies struct {
-	Config           config.Config
-	Store            *store.Store
-	Tangled          TangledAPI
-	SpindleOpener    SpindleOpener
-	Attestations     AttestationRetrier
-	Workspace        WorkspacePreparer
-	WorktreeCleaner  WorktreeCleaner
-	WorkspacePruner  WorkspacePruner
-	Runner           ReviewRunner
+	Config          config.Config
+	Store           *store.Store
+	Tangled         TangledAPI
+	SpindleOpener   SpindleOpener
+	Attestations    AttestationRetrier
+	Workspace       WorkspacePreparer
+	WorktreeCleaner WorktreeCleaner
+	WorkspacePruner WorkspacePruner
+	Runner          ReviewRunner
+	// Checks runs static analyzers before full reviews; nil disables them.
+	Checks           StaticAnalyzer
 	Validator        *lex.Validator
 	Logger           *slog.Logger
 	Metrics          *metrics.Metrics
@@ -131,6 +139,7 @@ type Daemon struct {
 	worktreeCleaner WorktreeCleaner
 	workspacePruner WorkspacePruner
 	runner          ReviewRunner
+	checks          StaticAnalyzer
 	validator       *lex.Validator
 	logger          *slog.Logger
 	metrics         *metrics.Metrics
@@ -211,6 +220,7 @@ func New(ctx context.Context, deps Dependencies) (*Daemon, error) {
 		worktreeCleaner:     deps.WorktreeCleaner,
 		workspacePruner:     deps.WorkspacePruner,
 		runner:              deps.Runner,
+		checks:              deps.Checks,
 		validator:           val,
 		logger:              logger,
 		metrics:             m,

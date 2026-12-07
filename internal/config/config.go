@@ -46,6 +46,14 @@ type Config struct {
 	Triggers  TriggersConfig  `mapstructure:"triggers" toml:"triggers"`
 	Mentions  MentionsConfig  `mapstructure:"mentions" toml:"mentions"`
 	Agent     AgentConfig     `mapstructure:"agent" toml:"agent"`
+	Checks    ChecksConfig    `mapstructure:"checks" toml:"checks"`
+}
+
+// ChecksConfig controls the static analyzers thimble runs on changed files
+// before each full review. The analyzer set is fixed and chosen by file type.
+type ChecksConfig struct {
+	Enabled bool          `mapstructure:"enabled" toml:"enabled"`
+	Timeout time.Duration `mapstructure:"timeout" toml:"timeout"`
 }
 
 // DaemonConfig controls local storage, worker concurrency, retention, observability, and logging.
@@ -191,6 +199,10 @@ func DefaultConfig() Config {
 			MaxTurns:       24,
 			MaxTokens:      8192,
 			ResumeSessions: true,
+		},
+		Checks: ChecksConfig{
+			Enabled: true,
+			Timeout: 3 * time.Minute,
 		},
 	}
 }

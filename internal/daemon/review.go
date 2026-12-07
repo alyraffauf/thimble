@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"github.com/alyraffauf/thimble/internal/agent"
+	"github.com/alyraffauf/thimble/internal/checks"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/prompt"
 	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
+	"github.com/alyraffauf/thimble/internal/workspace"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
@@ -496,6 +498,8 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 	linkedIssues := d.collectLinkedIssues(ctx, title, body, repoTarget, job.TicketURI, job.TicketRkey)
 	failingCI := d.collectFailingCI(ctx, repoTarget, prepared.HeadOID, wsReq.SourceBranch, wsReq.TargetBranch)
 
+	staticAnalysis := d.runStaticAnalysis(ctx, job, prepared)
+
 	reviewReq := buildReviewRequest(job, view, prepared, prevSession, repoTarget, resumeID, diffBaseURL)
 	reviewReq.CleanupContext = d.cleanupContext
 	skipWalkthrough := reviewReq.SkipWalkthrough
@@ -547,6 +551,7 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 			PathInstructions:     prepared.PathInstructions,
 			LinkedIssues:         linkedIssues,
 			FailingCI:            failingCI,
+			StaticAnalysis:       staticAnalysis,
 			SkipWalkthrough:      skipWalkthrough,
 			UpdatingSummary:      updatingSummary,
 			TriggerActor:         triggerActor,
@@ -589,6 +594,36 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		outcome: outcomeCompleted,
 		session: buildPRSession(job, view.Repo.Did, prepared, prevSession, res, runnerKey),
 	}, nil
+}
+
+// runStaticAnalysis runs the analyzers for full reviews. Walkthroughs skip
+// them because they report no findings.
+func (d *Daemon) runStaticAnalysis(ctx context.Context, job reviewJob, prepared workspace.Prepared) checks.Report {
+	if d.checks == nil || (job.Trigger == scope.TriggerMention && job.MentionCommand != scope.CommandReview) {
+		return checks.Report{}
+	}
+	start := time.Now()
+	report := d.checks.Run(ctx, checks.Request{
+		Dir:     prepared.Dir,
+		BaseOID: prepared.BaseOID,
+		HeadOID: prepared.HeadOID,
+		Files:   prepared.ChangedFiles,
+	})
+	summary := make([]string, 0, len(report.Results))
+	for _, res := range report.Results {
+		entry := fmt.Sprintf("%s=%s:%d", res.Tool, res.Status, len(res.Findings)+res.Omitted)
+		if res.Detail != "" {
+			entry += " (" + res.Detail + ")"
+		}
+		summary = append(summary, entry)
+	}
+	d.logger.Info("static analysis finished",
+		"ticket_uri", job.TicketURI,
+		"head_oid", prepared.HeadOID,
+		"duration", time.Since(start).Round(time.Millisecond),
+		"results", summary,
+	)
+	return report
 }
 
 // revalidateCommentCommand fetches the live comment record by URI, verifies the

@@ -14,6 +14,7 @@ import (
 
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/atomicfile"
+	"github.com/alyraffauf/thimble/internal/checks"
 	"github.com/alyraffauf/thimble/internal/codexauth"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/daemon"
@@ -196,6 +197,11 @@ func openRuntime(
 		return nil, err
 	}
 
+	var analyzer daemon.StaticAnalyzer
+	if cfg.Checks.Enabled {
+		analyzer = checks.NewRunner(checks.Options{Logger: logger, Timeout: cfg.Checks.Timeout})
+	}
+
 	d, err := daemon.New(ctx, daemon.Dependencies{
 		Config:           *cfg,
 		Store:            st,
@@ -206,6 +212,7 @@ func openRuntime(
 		WorktreeCleaner:  ws,
 		WorkspacePruner:  ws,
 		Runner:           runner,
+		Checks:           analyzer,
 		Logger:           logger,
 		Metrics:          m,
 		Version:          Version,

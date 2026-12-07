@@ -143,6 +143,18 @@
       });
 
     packages = forAllSystems (pkgs: let
+      # Static analyzers thimble runs on changed files before each review
+      # (internal/checks). None of them execute repository code. actionlint's
+      # nixpkgs wrapper adds Python for pyflakes; drop it and let actionlint
+      # find shellcheck on PATH instead.
+      analyzers = [
+        pkgs.gitleaks
+        pkgs.shellcheck
+        (pkgs.actionlint.overrideAttrs (_: {postInstall = "";}))
+        pkgs.ruff
+        pkgs.biome
+        pkgs.deadnix
+      ];
       thimble = pkgs.buildGoModule {
         pname = "thimble";
         version = "0.1.0";
@@ -157,7 +169,7 @@
         nativeBuildInputs = [pkgs.makeWrapper];
         postInstall = ''
           wrapProgram $out/bin/thimble \
-            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.gitMinimal pkgs.ripgrep]}
+            --prefix PATH : ${pkgs.lib.makeBinPath ([pkgs.gitMinimal pkgs.ripgrep] ++ analyzers)}
         '';
         meta = with pkgs.lib; {
           description = "Automated AI pull request reviewer daemon for Tangled";
