@@ -47,32 +47,37 @@ func canonicalSampleKey(name string, labels map[string]string) string {
 
 // wantFamilyTypes lists every thimble_* metric family with its exposition type.
 var wantFamilyTypes = map[string]dto.MetricType{
-	"thimble_build_info":                         dto.MetricType_GAUGE,
-	"thimble_up":                                 dto.MetricType_GAUGE,
-	"thimble_jetstream_connected":                dto.MetricType_GAUGE,
-	"thimble_jetstream_batches_total":            dto.MetricType_COUNTER,
-	"thimble_jetstream_errors_total":             dto.MetricType_COUNTER,
-	"thimble_jetstream_events_total":             dto.MetricType_COUNTER,
-	"thimble_jetstream_cursor":                   dto.MetricType_GAUGE,
-	"thimble_jetstream_lag_seconds":              dto.MetricType_GAUGE,
-	"thimble_review_queue_depth":                 dto.MetricType_GAUGE,
-	"thimble_reviews_in_flight":                  dto.MetricType_GAUGE,
-	"thimble_review_queue_rejected_total":        dto.MetricType_COUNTER,
-	"thimble_reviews_total":                      dto.MetricType_COUNTER,
-	"thimble_review_duration_seconds":            dto.MetricType_HISTOGRAM,
-	"thimble_review_turns":                       dto.MetricType_HISTOGRAM,
-	"thimble_review_sessions_resumed_total":      dto.MetricType_COUNTER,
-	"thimble_comments_posted_total":              dto.MetricType_COUNTER,
-	"thimble_llm_tokens_total":                   dto.MetricType_COUNTER,
-	"thimble_llm_requests_total":                 dto.MetricType_COUNTER,
-	"thimble_llm_request_duration_seconds":       dto.MetricType_HISTOGRAM,
-	"thimble_agent_tool_calls_total":             dto.MetricType_COUNTER,
-	"thimble_workspace_prepare_duration_seconds": dto.MetricType_HISTOGRAM,
-	"thimble_workspace_pruned_total":             dto.MetricType_COUNTER,
-	"thimble_workspace_bytes_reclaimed_total":    dto.MetricType_COUNTER,
-	"thimble_retention_pruned_rows_total":        dto.MetricType_COUNTER,
-	"thimble_attestations_retried_total":         dto.MetricType_COUNTER,
-	"thimble_attestations_pending":               dto.MetricType_GAUGE,
+	"thimble_build_info":                           dto.MetricType_GAUGE,
+	"thimble_up":                                   dto.MetricType_GAUGE,
+	"thimble_jetstream_connected":                  dto.MetricType_GAUGE,
+	"thimble_jetstream_batches_total":              dto.MetricType_COUNTER,
+	"thimble_jetstream_errors_total":               dto.MetricType_COUNTER,
+	"thimble_jetstream_events_total":               dto.MetricType_COUNTER,
+	"thimble_jetstream_cursor":                     dto.MetricType_GAUGE,
+	"thimble_jetstream_lag_seconds":                dto.MetricType_GAUGE,
+	"thimble_review_queue_depth":                   dto.MetricType_GAUGE,
+	"thimble_reviews_in_flight":                    dto.MetricType_GAUGE,
+	"thimble_review_queue_rejected_total":          dto.MetricType_COUNTER,
+	"thimble_reviews_total":                        dto.MetricType_COUNTER,
+	"thimble_review_duration_seconds":              dto.MetricType_HISTOGRAM,
+	"thimble_review_turns":                         dto.MetricType_HISTOGRAM,
+	"thimble_review_sessions_resumed_total":        dto.MetricType_COUNTER,
+	"thimble_comments_posted_total":                dto.MetricType_COUNTER,
+	"thimble_llm_tokens_total":                     dto.MetricType_COUNTER,
+	"thimble_llm_requests_total":                   dto.MetricType_COUNTER,
+	"thimble_llm_request_duration_seconds":         dto.MetricType_HISTOGRAM,
+	"thimble_agent_tool_calls_total":               dto.MetricType_COUNTER,
+	"thimble_workspace_prepare_duration_seconds":   dto.MetricType_HISTOGRAM,
+	"thimble_workspace_pruned_total":               dto.MetricType_COUNTER,
+	"thimble_workspace_bytes_reclaimed_total":      dto.MetricType_COUNTER,
+	"thimble_retention_pruned_rows_total":          dto.MetricType_COUNTER,
+	"thimble_attestations_retried_total":           dto.MetricType_COUNTER,
+	"thimble_attestations_pending":                 dto.MetricType_GAUGE,
+	"thimble_static_analyzer_duration_seconds":     dto.MetricType_HISTOGRAM,
+	"thimble_static_analyzer_runs_total":           dto.MetricType_COUNTER,
+	"thimble_static_analyzer_findings_total":       dto.MetricType_COUNTER,
+	"thimble_static_analyzer_findings_cited_total": dto.MetricType_COUNTER,
+	"thimble_review_findings_total":                dto.MetricType_COUNTER,
 }
 
 // scrapeThimbleSamples parses a text exposition with the Prometheus parser and
@@ -373,12 +378,12 @@ func (sm *metricsSM) ObserveReview(t *rapid.T) {
 func (sm *metricsSM) ObserveReviewTurns(t *rapid.T) {
 	prov := genLabel().Draw(t, "provider")
 	mod := genLabel().Draw(t, "model")
-	turns := rapid.IntRange(-2, 40).Draw(t, "turns")
+	turns := rapid.IntRange(-2, 70).Draw(t, "turns")
 	sm.sut.ObserveReviewTurns(prov, mod, turns)
 	if turns > 0 {
 		sm.observeHist("thimble_review_turns",
 			map[string]string{"provider": refNormLabel(prov), "model": refNormLabel(mod)},
-			[]float64{1, 2, 4, 8, 12, 16, 24, 32}, float64(turns))
+			[]float64{1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64}, float64(turns))
 	}
 }
 
@@ -511,6 +516,44 @@ func (sm *metricsSM) RecordAttestations(t *rapid.T) {
 	sm.attestationsPending = float64(pending)
 }
 
+func (sm *metricsSM) ObserveStaticAnalyzer(t *rapid.T) {
+	tool := genLabel().Draw(t, "tool")
+	status := genLabel().Draw(t, "status")
+	dur := genDuration().Draw(t, "dur")
+	changed := rapid.IntRange(-2, 60).Draw(t, "changed")
+	unchanged := rapid.IntRange(-2, 60).Draw(t, "unchanged")
+	sm.sut.ObserveStaticAnalyzer(tool, status, dur, changed, unchanged)
+
+	tl := refNormLabel(tool)
+	if dur >= 0 {
+		sm.observeHist("thimble_static_analyzer_duration_seconds", map[string]string{"tool": tl},
+			[]float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 90}, dur.Seconds())
+	}
+	sm.addCounter("thimble_static_analyzer_runs_total", map[string]string{"tool": tl, "status": refNormLabel(status)}, 1)
+	sm.addCounter("thimble_static_analyzer_findings_total", map[string]string{"tool": tl, "lines": "changed"}, float64(max(changed, 0)))
+	sm.addCounter("thimble_static_analyzer_findings_total", map[string]string{"tool": tl, "lines": "unchanged"}, float64(max(unchanged, 0)))
+}
+
+func (sm *metricsSM) ObserveStaticAnalysisUptake(t *rapid.T) {
+	cited := map[string]int{}
+	for _, tool := range rapid.SliceOfDistinct(genLabel(), func(s string) string { return s }).Draw(t, "tools") {
+		cited[tool] = rapid.IntRange(-1, 5).Draw(t, "cited")
+	}
+	overlapping := rapid.IntRange(-2, 12).Draw(t, "overlapping")
+	total := rapid.IntRange(-2, 12).Draw(t, "total")
+	sm.sut.ObserveStaticAnalysisUptake(cited, overlapping, total)
+
+	for tool, n := range cited {
+		sm.addCounter("thimble_static_analyzer_findings_cited_total", map[string]string{"tool": refNormLabel(tool)}, float64(max(n, 0)))
+	}
+	// Overlapping review findings can never exceed the total, and neither
+	// count goes negative.
+	total = max(total, 0)
+	overlapping = min(max(overlapping, 0), total)
+	sm.addCounter("thimble_review_findings_total", map[string]string{"overlaps_analyzer": "true"}, float64(overlapping))
+	sm.addCounter("thimble_review_findings_total", map[string]string{"overlaps_analyzer": "false"}, float64(total-overlapping))
+}
+
 func (sm *metricsSM) ScrapeAndVerify(t *rapid.T) {
 	sm.verifyExposition(t)
 }
@@ -628,7 +671,7 @@ func TestPropMetrics_NilReceiverSafe(t *testing.T) {
 		// Exercise arbitrary sequence of all recording methods on nil receiver.
 		steps := rapid.IntRange(5, 25).Draw(t, "steps")
 		for i := 0; i < steps; i++ {
-			switch rapid.IntRange(0, 19).Draw(t, "op") {
+			switch rapid.IntRange(0, 21).Draw(t, "op") {
 			case 0:
 				m.SetJetstreamConnected(rapid.Bool().Draw(t, "b"))
 			case 1:
@@ -670,6 +713,10 @@ func TestPropMetrics_NilReceiverSafe(t *testing.T) {
 			case 19:
 				m.RecordRetentionPrune(rapid.Int64().Draw(t, "a"), rapid.Int64().Draw(t, "b"), rapid.Int64().Draw(t, "c"), rapid.Int64().Draw(t, "d"), rapid.Int64().Draw(t, "e"))
 				m.RecordAttestations(rapid.Int().Draw(t, "r"), rapid.Int().Draw(t, "p"))
+			case 20:
+				m.ObserveStaticAnalyzer(genLabel().Draw(t, "a"), genLabel().Draw(t, "b"), genDuration().Draw(t, "d"), rapid.Int().Draw(t, "c"), rapid.Int().Draw(t, "u"))
+			case 21:
+				m.ObserveStaticAnalysisUptake(map[string]int{genLabel().Draw(t, "a"): rapid.Int().Draw(t, "n")}, rapid.Int().Draw(t, "o"), rapid.Int().Draw(t, "t"))
 			}
 		}
 	})

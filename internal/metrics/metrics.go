@@ -47,6 +47,12 @@ type Metrics struct {
 	retentionPrunedRows   *prometheus.CounterVec
 	attestationsRetried   prometheus.Counter
 	attestationsPending   prometheus.Gauge
+
+	staticAnalyzerDuration  *prometheus.HistogramVec
+	staticAnalyzerRuns      *prometheus.CounterVec
+	staticAnalyzerFindings  *prometheus.CounterVec
+	staticFindingsCited     *prometheus.CounterVec
+	reviewFindingsByOverlap *prometheus.CounterVec
 }
 
 // New creates an isolated Prometheus registry with Go runtime, process, and
@@ -130,7 +136,7 @@ func New(version string) *Metrics {
 			Namespace: "thimble",
 			Name:      "review_turns",
 			Help:      "Number of LLM turns taken per review session.",
-			Buckets:   []float64{1, 2, 4, 8, 12, 16, 24, 32},
+			Buckets:   []float64{1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64},
 		}, []string{"provider", "model"}),
 		reviewSessionsResumed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "thimble",
@@ -194,6 +200,32 @@ func New(version string) *Metrics {
 			Name:      "attestations_pending",
 			Help:      "Number of queued ATProto write attestations remaining after startup replay.",
 		}),
+		staticAnalyzerDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "thimble",
+			Name:      "static_analyzer_duration_seconds",
+			Help:      "Duration of one static analyzer run before a review, including the sandbox, in seconds.",
+			Buckets:   []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 90},
+		}, []string{"tool"}),
+		staticAnalyzerRuns: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "thimble",
+			Name:      "static_analyzer_runs_total",
+			Help:      "Total static analyzer runs by tool and status (ok, failed, unavailable).",
+		}, []string{"tool", "status"}),
+		staticAnalyzerFindings: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "thimble",
+			Name:      "static_analyzer_findings_total",
+			Help:      "Total static analyzer findings by tool and whether they fell on lines the PR changed (changed, unchanged). Only changed-line findings reach the prompt.",
+		}, []string{"tool", "lines"}),
+		staticFindingsCited: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "thimble",
+			Name:      "static_analyzer_findings_cited_total",
+			Help:      "Total static analyzer findings shown to the agent that a posted review finding overlaps, by tool.",
+		}, []string{"tool"}),
+		reviewFindingsByOverlap: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "thimble",
+			Name:      "review_findings_total",
+			Help:      "Total line-anchored findings in posted full reviews, by whether they overlap a static analyzer finding (true, false). Counted only when analysis ran.",
+		}, []string{"overlaps_analyzer"}),
 	}
 
 	reg.MustRegister(
@@ -223,6 +255,11 @@ func New(version string) *Metrics {
 		m.retentionPrunedRows,
 		m.attestationsRetried,
 		m.attestationsPending,
+		m.staticAnalyzerDuration,
+		m.staticAnalyzerRuns,
+		m.staticAnalyzerFindings,
+		m.staticFindingsCited,
+		m.reviewFindingsByOverlap,
 	)
 
 	m.buildInfo.WithLabelValues(labelOr(version, "dev"), runtime.Version()).Set(1)
@@ -498,4 +535,34 @@ func (m *Metrics) RecordAttestations(retried, pending int) {
 		pending = 0
 	}
 	m.attestationsPending.Set(float64(pending))
+}
+
+// ObserveStaticAnalyzer records one analyzer run: its duration, status, and
+// how many findings fell on changed and unchanged lines.
+func (m *Metrics) ObserveStaticAnalyzer(tool, status string, duration time.Duration, changed, unchanged int) {
+	if m == nil {
+		return
+	}
+	tool = normLabel(tool)
+	if duration >= 0 {
+		m.staticAnalyzerDuration.WithLabelValues(tool).Observe(duration.Seconds())
+	}
+	m.staticAnalyzerRuns.WithLabelValues(tool, normLabel(status)).Inc()
+	m.staticAnalyzerFindings.WithLabelValues(tool, "changed").Add(float64(max(changed, 0)))
+	m.staticAnalyzerFindings.WithLabelValues(tool, "unchanged").Add(float64(max(unchanged, 0)))
+}
+
+// ObserveStaticAnalysisUptake records how a posted review used the analyzer
+// findings it was shown: cited counts shown findings per tool that a review
+// finding overlaps, and overlapping of total review findings overlap one.
+func (m *Metrics) ObserveStaticAnalysisUptake(cited map[string]int, overlapping, total int) {
+	if m == nil {
+		return
+	}
+	for tool, n := range cited {
+		m.staticFindingsCited.WithLabelValues(normLabel(tool)).Add(float64(max(n, 0)))
+	}
+	overlapping = min(max(overlapping, 0), max(total, 0))
+	m.reviewFindingsByOverlap.WithLabelValues("true").Add(float64(overlapping))
+	m.reviewFindingsByOverlap.WithLabelValues("false").Add(float64(max(total, 0) - overlapping))
 }

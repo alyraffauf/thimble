@@ -14,6 +14,7 @@ import (
 
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/llm"
+	"github.com/alyraffauf/thimble/internal/reviewformat"
 )
 
 // explorerProvider keeps reading a file every turn, like a model that never
@@ -133,4 +134,38 @@ func lastText(req llm.ChatRequest) string {
 		return ""
 	}
 	return b.Text
+}
+
+// TestRunReviewReturnsPostedFindings checks that a full review's structured
+// findings come back to the caller, which compares them with the static
+// analysis the prompt showed.
+func TestRunReviewReturnsPostedFindings(t *testing.T) {
+	args := map[string]any{
+		"repo": "alice/demo", "rkey": "pr1",
+		"review_summary": "One bug.",
+		"findings": []map[string]any{{
+			"category": reviewformat.ValidFindingCategories()[0], "file": "app/main.py",
+			"line": 4, "end_line": 6, "headline": "Undefined name.", "details": "`x` is never defined.",
+		}},
+		"verdict": reviewformat.ValidVerdicts()[0],
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov := &scriptedProvider{name: config.ProviderAnthropic, turns: []llm.ChatResponse{{
+		StopReason: llm.StopToolUse,
+		Content:    []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "tc_1", Name: "comment_on_pull_request", Input: raw}},
+	}}}
+	req := testReviewRequest(t.TempDir(), "Please review PR pr1", true)
+	req.ReviewMode = ReviewModeFull
+	req.SkipWalkthrough = true
+	res, err := newTestRunner(t, prov, nil, false, 4).RunReview(context.Background(), req)
+	if err != nil {
+		t.Fatalf("RunReview: %v", err)
+	}
+	if len(res.PostedFindings) != 1 || res.PostedFindings[0].File != "app/main.py" ||
+		res.PostedFindings[0].Line != 4 || res.PostedFindings[0].EndLine != 6 {
+		t.Fatalf("PostedFindings = %+v, want the one posted finding", res.PostedFindings)
+	}
 }

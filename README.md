@@ -110,6 +110,14 @@ Enable the optional HTTP listener with `daemon.health_addr` (for example `127.0.
 - `GET /readyz`: readiness probe (`200 OK` when watching Jetstream v2, `503 Service Unavailable` during startup, stream errors, or shutdown draining).
 - `GET /metrics`: Prometheus exposition format reporting LLM token consumption (`thimble_llm_tokens_total{provider,model,type}`), LLM request counts and latency, agent tool calls, review outcomes/durations/turns, posted comments, Jetstream batches/events/cursor/lag, queue depth, workspace pruning/reclaimed bytes, SQLite retention, and Go/process runtime stats.
 
+Static analysis has its own metrics:
+
+- `thimble_static_analyzer_duration_seconds{tool}`, `thimble_static_analyzer_runs_total{tool,status}`, and `thimble_static_analyzer_findings_total{tool,lines}` report how long each analyzer took, whether it ran, and how many findings fell on changed or unchanged lines.
+- `thimble_static_analyzer_findings_cited_total{tool}` counts findings shown to the agent that a posted review finding overlaps: same file, line ranges within two lines of each other. Divide it by the `lines="changed"` findings to get the share the agent used.
+- `thimble_review_findings_total{overlaps_analyzer}` splits the line-anchored findings of posted full reviews by whether they overlap an analyzer finding. It counts only reviews where analysis ran.
+
+Overlap is a proxy: it shows the agent repeated a location, not that the finding is correct.
+
 Run `thimble healthcheck` (or `thimble healthcheck --ready`) to probe a running daemon without installing `curl` or `wget`.
 
 On `SIGTERM`, the daemon immediately stops reading new Jetstream events, flips `/readyz` to `503`, and gives in-flight reviews up to `daemon.shutdown_timeout` (default `45s`) to finish before cancelling them.

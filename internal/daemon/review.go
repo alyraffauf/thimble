@@ -11,6 +11,7 @@ import (
 	"github.com/alyraffauf/thimble/internal/checks"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/prompt"
+	"github.com/alyraffauf/thimble/internal/reviewformat"
 	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
@@ -589,6 +590,7 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		"harness", res.Metadata.AgentName,
 		"resumed", res.Resumed,
 	)
+	d.recordStaticAnalysisUptake(job, staticAnalysis, res.PostedFindings)
 
 	return jobResult{
 		outcome: outcomeCompleted,
@@ -611,6 +613,7 @@ func (d *Daemon) runStaticAnalysis(ctx context.Context, job reviewJob, prepared 
 	})
 	summary := make([]string, 0, len(report.Results))
 	for _, res := range report.Results {
+		d.metrics.ObserveStaticAnalyzer(res.Tool, string(res.Status), res.Duration, len(res.Findings)+res.Omitted, res.Unchanged)
 		entry := fmt.Sprintf("%s=%s:%d", res.Tool, res.Status, len(res.Findings)+res.Omitted)
 		if res.Detail != "" {
 			entry += " (" + res.Detail + ")"
@@ -624,6 +627,40 @@ func (d *Daemon) runStaticAnalysis(ctx context.Context, job reviewJob, prepared 
 		"results", summary,
 	)
 	return report
+}
+
+// recordStaticAnalysisUptake compares a posted full review's findings with the
+// analyzer findings its prompt showed. Reviews without analysis, and modes
+// that post no structured findings, are skipped so they do not dilute the
+// ratio.
+func (d *Daemon) recordStaticAnalysisUptake(job reviewJob, report checks.Report, posted []reviewformat.Finding) {
+	if report.Empty() || posted == nil {
+		return
+	}
+	locs := make([]checks.Location, 0, len(posted))
+	for _, f := range posted {
+		if strings.TrimSpace(f.Side) == "L" {
+			continue
+		}
+		locs = append(locs, checks.Location{
+			Path:    strings.TrimPrefix(strings.TrimSpace(f.File), "./"),
+			Line:    f.Line,
+			EndLine: f.EndLine,
+		})
+	}
+	u := report.Uptake(locs)
+	d.metrics.ObserveStaticAnalysisUptake(u.Cited, u.Overlapping, u.Locations)
+	shown := 0
+	for _, res := range report.Results {
+		shown += len(res.Findings)
+	}
+	d.logger.Info("static analysis uptake",
+		"ticket_uri", job.TicketURI,
+		"analyzer_findings_shown", shown,
+		"analyzer_findings_cited", u.Cited,
+		"review_findings", u.Locations,
+		"review_findings_overlapping", u.Overlapping,
+	)
 }
 
 // revalidateCommentCommand fetches the live comment record by URI, verifies the

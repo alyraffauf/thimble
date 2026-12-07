@@ -1,0 +1,93 @@
+# 2026/12/07 18:56:46.674656 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw version: " 1.2.3-rc1 "
+# 2026/12/07 18:56:46.674810 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "IncDecReviewsInFlight"
+# 2026/12/07 18:56:46.674812 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw inc: true
+# 2026/12/07 18:56:46.674814 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "ObserveReviewTurns"
+# 2026/12/07 18:56:46.674816 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw provider: ""
+# 2026/12/07 18:56:46.674818 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw model: "\t\n"
+# 2026/12/07 18:56:46.674820 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw turns: 19
+# 2026/12/07 18:56:46.674824 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "IncCommentPosted"
+# 2026/12/07 18:56:46.674834 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "claude-sonnet"
+# 2026/12/07 18:56:46.674837 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "IncJetstreamBatch"
+# 2026/12/07 18:56:46.674838 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "IncToolCall"
+# 2026/12/07 18:56:46.674840 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw tool: "bad-\xff-byte"
+# 2026/12/07 18:56:46.674841 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw ok: true
+# 2026/12/07 18:56:46.674844 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "RecordWorkspacePrune"
+# 2026/12/07 18:56:46.674845 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw worktrees: -2
+# 2026/12/07 18:56:46.674846 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw mirrors: -2
+# 2026/12/07 18:56:46.674847 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw bytes: -4
+# 2026/12/07 18:56:46.674848 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "ObserveLLMRequest"
+# 2026/12/07 18:56:46.674850 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw provider: ""
+# 2026/12/07 18:56:46.674852 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw model: "anthropic"
+# 2026/12/07 18:56:46.674854 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw dur: -5000000000
+# 2026/12/07 18:56:46.674860 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw ok: false
+# 2026/12/07 18:56:46.674863 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "IncJetstreamEvent"
+# 2026/12/07 18:56:46.674864 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw collection: "bad-\xff-byte"
+# 2026/12/07 18:56:46.674866 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw outcome: "\t\n"
+# 2026/12/07 18:56:46.674869 [TestPropMetrics_StateMachineExpositionOracle] [rapid] draw action: "ScrapeAndVerify"
+# 2026/12/07 18:56:46.675531 [TestPropMetrics_StateMachineExpositionOracle] unexpected extra thimble sample thimble_review_turns_bucket{le="48",model="unknown",provider="unknown"} = 1
+# 
+v0.4.8#8345995373112889909
+0x1506b64bfd97f2
+0x2
+0x15103040e14759
+0x1ef3de0d34a575
+0x2
+0x1
+0x157ce0cf60e336
+0x1d168c3a5833c7
+0xb
+0x49be3acaca968
+0x0
+0x11a0052c3e0e2
+0x1
+0xa4978f93a4c2e
+0x10b8a6922325b2
+0x13
+0x88ac6322db090
+0x3d3ae79923015
+0x1
+0x926f86a4a0f91
+0x7
+0x7198ae57c4999
+0x81f97262f3e31
+0x3
+0x19490d6091518e
+0x19d5d2b9fcc3af
+0x8
+0xf7138e7f0f3f2
+0x6
+0x1
+0x158e197df2ac24
+0x99c12a221c7f9
+0xf
+0x16fa57c79c1fe9
+0x4eb25b36f894f
+0x1
+0x15a55e3bb0d0e2
+0x428a206a1a93
+0x1
+0x1714562711dbb5
+0x4137612f4cead
+0x3
+0x11f841821d95c5
+0x14dae5a5de6a17
+0x9
+0xbb4ae83bebb3
+0x0
+0x10e6ad551106a0
+0x5
+0x1cf8c0ee6fff1
+0x0
+0x18ff9d5f4b3681
+0x0
+0x0
+0xef98f0a57525b
+0x1b69772fac820f
+0x5
+0x82216d36919bf
+0x6
+0x24f11bc7c55b4
+0x1
+0x9775a91ad30ba
+0x1b6b16f96a9085
+0x10

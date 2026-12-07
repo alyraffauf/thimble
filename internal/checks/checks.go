@@ -78,6 +78,8 @@ type ToolResult struct {
 	Omitted int
 	// Unchanged counts findings on lines the PR did not change.
 	Unchanged int
+	// Duration is how long the analyzer took, including the sandbox.
+	Duration time.Duration
 }
 
 // Report is the outcome of the analysis stage for one review.
@@ -199,6 +201,7 @@ func (r *Runner) Run(ctx context.Context, req Request) Report {
 
 	report := Report{Results: make([]ToolResult, 0, len(plans))}
 	for _, p := range plans {
+		start := time.Now()
 		res := ToolResult{Tool: p.an.name, Files: len(p.files), Status: StatusOK}
 		var findings []Finding
 		switch {
@@ -231,6 +234,7 @@ func (r *Runner) Run(ctx context.Context, req Request) Report {
 				res.Findings = res.Findings[:maxFindingsPerTool]
 			}
 		}
+		res.Duration = time.Since(start)
 		r.logger.Debug("static analyzer finished",
 			"tool", res.Tool,
 			"status", res.Status,

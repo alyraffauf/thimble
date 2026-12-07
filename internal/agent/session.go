@@ -161,6 +161,8 @@ type ReviewResult struct {
 	MetricsRecorded bool
 	Metadata        SessionMetadata
 	PostedComments  []CommentReceipt
+	// PostedFindings are the structured findings of a posted full review.
+	PostedFindings []reviewformat.Finding
 }
 
 // SessionContext carries review formatting provenance and target PR scoping

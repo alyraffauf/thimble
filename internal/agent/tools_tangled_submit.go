@@ -146,6 +146,7 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 		body       string
 		verdict    reviewformat.Verdict
 		structured bool
+		findings   []reviewformat.Finding
 	)
 
 	switch tb.sessionCtx.ReviewMode {
@@ -180,6 +181,7 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 		body = rendered
 		verdict = parsedVerdict
 		structured = true
+		findings = in.Findings
 
 	case ReviewModeWalkthrough:
 		var in struct {
@@ -312,6 +314,7 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 	}
 
 	tb.sub.status = submissionPosted
+	tb.sub.findings = findings
 	tb.sub.receipt = &CommentReceipt{
 		URI:         created.URI,
 		CID:         created.CID,

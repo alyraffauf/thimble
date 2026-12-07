@@ -13,6 +13,7 @@ import (
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/llm"
 	"github.com/alyraffauf/thimble/internal/metrics"
+	"github.com/alyraffauf/thimble/internal/reviewformat"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 )
@@ -55,6 +56,7 @@ type submissionState struct {
 	status     submissionStatus
 	createRkey string
 	receipt    *CommentReceipt
+	findings   []reviewformat.Finding
 	ambiguous  error
 }
 
@@ -224,6 +226,7 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 				ModelID:   resolvedModel,
 			},
 			PostedComments: sub.receipts(),
+			PostedFindings: sub.findings,
 		}
 	}
 
