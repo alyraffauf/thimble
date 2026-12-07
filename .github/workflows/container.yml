@@ -1,0 +1,41 @@
+name: container
+
+on:
+  push:
+    branches: [main, ci/publish-oci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/determinate-nix-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        run: |
+          set -euo pipefail
+          nix run .#ociImageStream | docker load
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHA_TAG="${IMAGE}:sha-${GITHUB_SHA}"
+          docker tag thimble:0.1.0 "${SHA_TAG}"
+          docker push "${SHA_TAG}"
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            docker tag thimble:0.1.0 "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${SHA_TAG}")"
+          echo "PUBLISHED_IMAGE=${SHA_TAG}@${DIGEST#*@}"

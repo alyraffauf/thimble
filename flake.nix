@@ -231,6 +231,9 @@
               "THIMBLE_DAEMON_LOG_FORMAT=json"
               "THIMBLE_DAEMON_HEALTH_ADDR=0.0.0.0:8080"
             ];
+            Labels = {
+              "org.opencontainers.image.source" = "https://github.com/alyraffauf/thimble";
+            };
           };
         };
       in {
