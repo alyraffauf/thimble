@@ -3,11 +3,15 @@ package reviewformat
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 	"pgregory.net/rapid"
 )
 
@@ -129,6 +133,9 @@ func genValidReviewAndOpts(t *rapid.T) (StructuredReview, RenderOptions) {
 
 // --- Independent spec oracle ---
 
+// reUnboundedHTMLBlock matches CommonMark HTML block starts of types 1-5.
+var reUnboundedHTMLBlock = regexp.MustCompile(`(?i)^ {0,3}(<(script|pre|style|textarea)([ \t>]|$)|<!--|<\?|<![a-z]|<!\[CDATA\[)`)
+
 func oracleSectionValid(s string) bool {
 	var openChar byte
 	openLen := 0
@@ -169,6 +176,9 @@ func oracleSectionValid(s string) bool {
 		}
 		low := strings.ToLower(line)
 		if strings.Contains(low, "<details") || strings.Contains(low, "</details") {
+			return false
+		}
+		if reUnboundedHTMLBlock.MatchString(line) {
 			return false
 		}
 		trimmed := strings.TrimSpace(line)
@@ -215,7 +225,7 @@ func oracleValidateReview(rev StructuredReview, opts RenderOptions) bool {
 	if opts.SkipWalkthrough && wt != "" {
 		return false
 	}
-	if !opts.SkipWalkthrough && wt != "" && !oracleSectionValid(rev.Walkthrough) {
+	if !opts.SkipWalkthrough && wt != "" && !oracleSectionValid(wt) {
 		return false
 	}
 	if strings.TrimSpace(rev.ReviewSummary) == "" || !oracleSectionValid(strings.TrimSpace(rev.ReviewSummary)) {
@@ -350,6 +360,135 @@ func TestPropValidStructuredReviewRendersAndFormatsCleanly(t *testing.T) {
 			t.Fatalf("Verdict line is not outside all </details> blocks (lastClose=%d, verdictIdx=%d)", lastClose, verdictIdx)
 		}
 	})
+}
+
+// genAdversarialMarkdownText mixes lines that open blocks able to swallow the
+// closing </details> wrapper (fences, HTML blocks of types 1-5, tab-indented
+// fence lookalikes) with harmless lines, padded with outer whitespace.
+func genAdversarialMarkdownText(t *rapid.T, label string) string {
+	line := rapid.SampledFrom([]string{
+		"plain text", "", "- list item", "> quote", "`<!--` in a code span",
+		"```", "~~~", "   ```", "    ```", "\t```", " \t```", "  \t~~~",
+		"<!-- hidden", "-->", "<pre>", "</pre>", "<PRE class=x>", "<?php", "?>",
+		"<!DOCTYPE html>", "<![CDATA[", "]]>", "  <script>", "<scripts>", "<style",
+		"    <!-- indented code", "\t<textarea>", "<div>",
+	})
+	lines := rapid.SliceOfN(line, 1, 6).Draw(t, label+"_lines")
+	pad := rapid.SampledFrom([]string{"", " ", "\t", "\n", "    ", " \n\t"})
+	return pad.Draw(t, label+"_lpad") + strings.Join(lines, "\n") + pad.Draw(t, label+"_rpad")
+}
+
+// assertVerdictTopLevel parses a formatted review as CommonMark and checks
+// that the final block is the top-level **Verdict:** paragraph and that every
+// section's closing </details> is a top-level HTML block, i.e. no code block,
+// HTML block, or list swallowed the wrapper or verdict.
+func assertVerdictTopLevel(t interface {
+	Helper()
+	Fatalf(string, ...any)
+}, full string, verdict Verdict, sections int) {
+	t.Helper()
+	src := []byte(full)
+	doc := goldmark.New().Parser().Parse(text.NewReader(src))
+
+	closes := 0
+	for n := doc.FirstChild(); n != nil; n = n.NextSibling() {
+		if block, ok := n.(*ast.HTMLBlock); ok {
+			raw := string(block.Lines().Value(src))
+			if block.HasClosure() {
+				raw += string(block.ClosureLine.Value(src))
+			}
+			closes += strings.Count(raw, "</details>")
+		}
+	}
+	if closes != sections {
+		t.Fatalf("found %d top-level </details> closers, want %d:\n%s", closes, sections, full)
+	}
+
+	last, ok := doc.LastChild().(*ast.Paragraph)
+	if !ok {
+		t.Fatalf("last top-level block is %T, want verdict paragraph:\n%s", doc.LastChild(), full)
+	}
+	if got, want := string(last.Lines().Value(src)), "**Verdict:** "+string(verdict); got != want {
+		t.Fatalf("last top-level paragraph = %q, want %q:\n%s", got, want, full)
+	}
+	if strong, ok := last.FirstChild().(*ast.Emphasis); !ok || strong.Level != 2 {
+		t.Fatalf("verdict label is %T, want strong emphasis:\n%s", last.FirstChild(), full)
+	}
+}
+
+func wantSectionCount(rev StructuredReview, opts RenderOptions) int {
+	n := 1 // review block
+	if !opts.SkipWalkthrough && strings.TrimSpace(rev.Walkthrough) != "" {
+		n++
+	}
+	if len(rev.MinorSuggestions) > 0 {
+		n++
+	}
+	return n
+}
+
+// Whatever validation accepts must render with every wrapper closed and the
+// verdict as a top-level paragraph, outside code, HTML, and details blocks.
+func TestPropAcceptedReviewKeepsVerdictTopLevel(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		rev, opts := genValidReviewAndOpts(t)
+		if !opts.SkipWalkthrough && rapid.Bool().Draw(t, "adv_wt") {
+			rev.Walkthrough = genAdversarialMarkdownText(t, "adv_wt_text")
+		}
+		if rapid.Bool().Draw(t, "adv_summary") {
+			rev.ReviewSummary = genAdversarialMarkdownText(t, "adv_summary_text")
+		}
+		for i := range rev.Findings {
+			if rapid.Bool().Draw(t, fmt.Sprintf("adv_det_%d", i)) {
+				rev.Findings[i].Details = genAdversarialMarkdownText(t, fmt.Sprintf("adv_det_text_%d", i))
+			}
+		}
+		for i := range rev.MinorSuggestions {
+			if rapid.Bool().Draw(t, fmt.Sprintf("adv_minor_%d", i)) {
+				rev.MinorSuggestions[i] = genAdversarialMarkdownText(t, fmt.Sprintf("adv_minor_text_%d", i))
+			}
+		}
+
+		_, err := ValidateReview(rev, opts)
+		if want := oracleValidateReview(rev, opts); (err == nil) != want {
+			t.Fatalf("ValidateReview err = %v, oracle accepts = %v: %+v", err, want, rev)
+		}
+		if err != nil {
+			return
+		}
+		rendered, verdict, err := RenderReview(rev, opts)
+		if err != nil {
+			t.Fatalf("RenderReview rejected a validated review: %v", err)
+		}
+		assertVerdictTopLevel(t, FormatStructured(rendered, Meta{ModelID: "m", Verdict: verdict}), verdict, wantSectionCount(rev, opts))
+	})
+}
+
+// A tab-indented fence lookalike is indented code where it was validated and
+// must stay indented code once nested under a finding's list item.
+func TestRenderReview_TabIndentedFenceStaysCode(t *testing.T) {
+	rev := StructuredReview{
+		ReviewSummary: "Summary.",
+		Findings: []Finding{{
+			Category: CategoryBug, File: "a.go", Headline: "Headline",
+			Details: "Fix:\n\n\t```\n\tcode",
+		}},
+		Verdict: VerdictNeedsChanges,
+	}
+	rendered, _, err := RenderReview(rev, RenderOptions{})
+	if err != nil {
+		t.Fatalf("RenderReview: %v", err)
+	}
+	src := []byte(rendered)
+	err = ast.Walk(goldmark.New().Parser().Parse(text.NewReader(src)), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if entering && n.Kind() == ast.KindFencedCodeBlock {
+			return ast.WalkStop, fmt.Errorf("tab-indented fence rendered as a fenced code block:\n%s", rendered)
+		}
+		return ast.WalkContinue, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPropSingleDefectReviewRejected(t *testing.T) {

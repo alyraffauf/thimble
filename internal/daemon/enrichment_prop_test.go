@@ -19,11 +19,14 @@ func TestExtractIssueCandidatesInvariants(t *testing.T) {
 
 		nums := rapid.SliceOfN(rapid.IntRange(1, 500), 1, 15).Draw(rt, "nums")
 		var parts []string
-		// Add self reference (must always be excluded), code-fenced ref (excluded), URL fragment ref (excluded).
+		// Add self reference (must always be excluded), code-fenced refs (excluded),
+		// mixed-indent code (excluded), URL fragment ref (excluded).
 		parts = append(parts,
 			"self #"+selfRkey,
 			"```go\n// #77777\n```",
+			"- ```\n  // #77701\n  ```",
 			"see https://example.com/page#88888 for docs",
+			"\n \t// #77702\n",
 			"[link](https://example.com/other#66666)",
 		)
 		for _, n := range nums {
@@ -43,7 +46,7 @@ func TestExtractIssueCandidatesInvariants(t *testing.T) {
 			if strings.EqualFold(ref.Repo, defaultRepo) && ref.Rkey == selfRkey {
 				rt.Fatalf("self rkey %q leaked into extracted refs", selfRkey)
 			}
-			for _, forbidden := range []string{"77777", "88888", "66666", "5555"} {
+			for _, forbidden := range []string{"77777", "77701", "77702", "88888", "66666", "5555"} {
 				if ref.Rkey == forbidden {
 					rt.Fatalf("forbidden rkey %q leaked into extracted refs", forbidden)
 				}

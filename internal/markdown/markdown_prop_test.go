@@ -2,10 +2,15 @@ package markdown
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 	"pgregory.net/rapid"
 )
 
@@ -378,6 +383,10 @@ func FuzzStripCode(f *testing.F) {
 		"```\nline1\nline2\n```\nplain",
 		"   ```\r\ncrlf\r\n   ```\r\n",
 		"é `日本語` 🚀",
+		"- ```\n  @bot review\n  ```",
+		"> quote\nlazy `code` line",
+		" \t@bot review",
+		"    indented\n\npara `x`",
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -391,23 +400,65 @@ func FuzzStripCode(f *testing.F) {
 		if utf8.ValidString(text) && !utf8.ValidString(got) {
 			t.Fatalf("StripCode broke UTF-8 validity")
 		}
-		// Any line inside a fenced code block (when not inside a multi-line inline span)
-		// that has no backticks in the entire document must be completely empty.
-		if !strings.Contains(text, "`") {
-			var oracle refFenceOracle
-			inLines := strings.Split(text, "\n")
-			outLines := strings.Split(got, "\n")
-			for i, line := range inLines {
-				inFence := oracle.step(line)
-				if inFence {
-					if outLines[i] != "" {
-						t.Fatalf("line %d in tilde fence leaked %q", i, outLines[i])
-					}
-				} else if outLines[i] != strings.TrimRight(line, "\r") {
-					t.Fatalf("line %d outside fence altered: got %q, want %q", i, outLines[i], strings.TrimRight(line, "\r"))
+		assertStripCodeMatchesCommonMark(t, text, got)
+	})
+}
+
+// assertStripCodeMatchesCommonMark checks StripCode against goldmark's full
+// CommonMark parser, whose inline code span parser is independent of
+// StripCode's: code block lines must be empty, code span bytes blank, and
+// other inline text unchanged in place. Inline checks skip inputs with
+// escapes, HTML, or links, which StripCode does not model.
+func assertStripCodeMatchesCommonMark(t *testing.T, md, got string) {
+	t.Helper()
+	src := []byte(md)
+	lineStarts := []int{0}
+	for i, c := range src {
+		if c == '\n' {
+			lineStarts = append(lineStarts, i+1)
+		}
+	}
+	outLines := strings.Split(got, "\n")
+	at := func(off int) (int, byte, bool) {
+		line := sort.Search(len(lineStarts), func(i int) bool { return lineStarts[i] > off }) - 1
+		col := off - lineStarts[line]
+		if col >= len(outLines[line]) {
+			return line, 0, false
+		}
+		return line, outLines[line][col], true
+	}
+	checkInline := !strings.ContainsAny(md, "\\<[!&")
+
+	doc := goldmark.New().Parser().Parse(text.NewReader(src))
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch n.Kind() {
+		case ast.KindCodeBlock, ast.KindFencedCodeBlock:
+			for i := range n.Lines().Len() {
+				if line, _, _ := at(n.Lines().At(i).Start); outLines[line] != "" {
+					t.Fatalf("code block line %d leaked %q", line, outLines[line])
+				}
+			}
+			return ast.WalkSkipChildren, nil
+		case ast.KindText:
+			if !checkInline {
+				break
+			}
+			seg := n.(*ast.Text).Segment
+			_, inSpan := n.Parent().(*ast.CodeSpan)
+			for off := seg.Start; off < seg.Stop; off++ {
+				if src[off] == '\r' || src[off] == '\n' {
+					continue
+				}
+				line, c, ok := at(off)
+				if want := map[bool]byte{true: ' ', false: src[off]}[inSpan]; !ok || c != want {
+					t.Fatalf("line %d byte %d = %q, want %q (in code span: %v)\nout: %q", line, off, c, want, inSpan, got)
 				}
 			}
 		}
+		return ast.WalkContinue, nil
 	})
 }
 
@@ -417,5 +468,28 @@ func TestRegressionStripCode_UnmatchedBacktickBeforeFence(t *testing.T) {
 	want := "prefix ` stray\n\n\n\n/thimble review"
 	if got != want {
 		t.Fatalf("StripCode:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+// Descending unmatched backtick runs in one paragraph must be preserved
+// verbatim and scanned in linear time; rescanning the paragraph for each run
+// would take quadratic time (billions of byte comparisons here).
+func TestStripCode_DescendingBacktickRunsLinear(t *testing.T) {
+	const longest = 8000
+	var b strings.Builder
+	for n := longest; n >= 1; n-- {
+		b.WriteString("x ")
+		b.WriteString(strings.Repeat("`", n))
+		b.WriteByte(' ')
+	}
+	text := b.String()
+
+	start := time.Now()
+	got := StripCode(text)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("StripCode on %d bytes of descending runs took %v", len(text), elapsed)
+	}
+	if got != text {
+		t.Fatal("StripCode altered unmatched backtick runs")
 	}
 }

@@ -635,39 +635,74 @@ func TestPropParseMentionCommandConstructiveAndAdversarial(t *testing.T) {
 			botHandlesArg = []string{"@" + strings.ToUpper(botHandle)}
 		}
 
-		// Build a sequence of decoy blocks + optional real command line(s).
-		var lines []string
+		// Build blank-line-separated blocks: decoys whose CommonMark structure
+		// hides the directive, and top-level paragraphs that carry one.
+		var blocks []string
 		wantCmd := CommandNone
+		afterList := false // an indented line after a list continues its last item
 
 		nBlocks := rapid.IntRange(1, 6).Draw(t, "n_blocks")
 		for i := 0; i < nBlocks; i++ {
-			kind := rapid.IntRange(0, 7).Draw(t, fmt.Sprintf("blk_%d", i))
+			kind := rapid.IntRange(0, 9).Draw(t, fmt.Sprintf("blk_%d", i))
 			word := rapid.SampledFrom(cmdKeys).Draw(t, fmt.Sprintf("word_%d", i))
+			directive := "@" + botHandle + " " + word
+			prevList := afterList
+			afterList = false
 			switch kind {
-			case 0: // Fenced backtick code block with command inside (MUST be ignored)
-				fence := strings.Repeat("`", rapid.IntRange(3, 5).Draw(t, fmt.Sprintf("bf_%d", i)))
-				lines = append(lines, fence+"markdown", "@"+botHandle+" "+word, fence)
-			case 1: // Fenced tilde code block with command inside (MUST be ignored)
-				fence := strings.Repeat("~", rapid.IntRange(3, 5).Draw(t, fmt.Sprintf("tf_%d", i)))
-				lines = append(lines, fence, "@"+botHandle+" /"+word, fence)
-			case 2: // Inline code span (MUST be ignored)
+			case 0: // Fenced code block, top-level or nested in a list item or quote
+				fence := strings.Repeat(rapid.SampledFrom([]string{"`", "~"}).Draw(t, fmt.Sprintf("fc_%d", i)), rapid.IntRange(3, 5).Draw(t, fmt.Sprintf("fl_%d", i)))
+				block := rapid.SampledFrom([]string{
+					fence + "markdown\n" + directive + "\n" + fence,
+					"- " + fence + "\n  " + directive + "\n  " + fence,
+					"1. " + fence + "\n   " + directive + "\n   " + fence,
+					"> " + fence + "\n> " + directive + "\n> " + fence,
+				}).Draw(t, fmt.Sprintf("fenced_%d", i))
+				afterList = strings.HasPrefix(block, "-") || strings.HasPrefix(block, "1.")
+				blocks = append(blocks, block)
+			case 1: // Inline code span, possibly spanning lines
 				ticks := strings.Repeat("`", rapid.IntRange(1, 3).Draw(t, fmt.Sprintf("it_%d", i)))
-				lines = append(lines, ticks+"@"+botHandle+" "+word+ticks)
-			case 3: // Indented code block (4 spaces or tab — MUST be ignored)
-				indent := rapid.SampledFrom([]string{"    ", "     ", "\t"}).Draw(t, fmt.Sprintf("ind_%d", i))
-				lines = append(lines, indent+"@"+botHandle+" "+word)
-			case 4: // Blockquote (MUST be ignored)
-				lines = append(lines, "> @"+botHandle+" "+word)
-			case 5: // Non-standalone prose or wrong bot handle (MUST be ignored)
-				decoy := rapid.SampledFrom([]string{
-					"@" + botHandle + " " + word + " please",
-					"please @" + botHandle + " " + word,
+				blocks = append(blocks, rapid.SampledFrom([]string{
+					ticks + directive + ticks,
+					"text " + ticks + "\n" + directive + "\nend" + ticks + " text",
+				}).Draw(t, fmt.Sprintf("span_%d", i)))
+			case 2: // Indented code block, including space+tab reaching column 4
+				indent := rapid.SampledFrom([]string{"    ", "     ", "\t", " \t", "   \t"}).Draw(t, fmt.Sprintf("ind_%d", i))
+				blocks = append(blocks, indent+directive)
+				afterList = prevList // an indented block after a list stays inside it
+			case 3: // Block quote, including a lazy continuation line
+				blocks = append(blocks, rapid.SampledFrom([]string{
+					"> " + directive,
+					"> quoted text\n" + directive,
+					"> > nested\n" + directive,
+				}).Draw(t, fmt.Sprintf("quote_%d", i)))
+			case 4: // List item, including a continuation line
+				afterList = true
+				blocks = append(blocks, rapid.SampledFrom([]string{
+					"- " + directive,
+					"* item\n  " + directive,
+					"1) item\n" + directive,
+				}).Draw(t, fmt.Sprintf("list_%d", i)))
+			case 5: // HTML block or heading
+				blocks = append(blocks, rapid.SampledFrom([]string{
+					"<!--\n" + directive + "\n-->",
+					"<div>\n" + directive + "\n</div>",
+					"# " + directive,
+					directive + "\n---",
+				}).Draw(t, fmt.Sprintf("other_%d", i)))
+			case 6: // Non-standalone prose or wrong bot handle
+				blocks = append(blocks, rapid.SampledFrom([]string{
+					directive + " please",
+					"please " + directive,
 					"@" + otherHandle + " " + word,
 					"@" + botHandle + " unknowncmd",
-				}).Draw(t, fmt.Sprintf("decoy_%d", i))
-				lines = append(lines, decoy)
-			case 6, 7: // Valid top-level command line
-				indent := strings.Repeat(" ", rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("ok_ind_%d", i)))
+					"prose\n        " + directive,
+				}).Draw(t, fmt.Sprintf("decoy_%d", i)))
+			default: // Directive line in a top-level paragraph
+				maxIndent := 3
+				if prevList {
+					maxIndent = 0
+				}
+				indent := strings.Repeat(" ", rapid.IntRange(0, maxIndent).Draw(t, fmt.Sprintf("ok_ind_%d", i)))
 				h := botHandle
 				if rapid.Bool().Draw(t, fmt.Sprintf("h_upper_%d", i)) {
 					h = strings.ToUpper(h)
@@ -680,14 +715,15 @@ func TestPropParseMentionCommandConstructiveAndAdversarial(t *testing.T) {
 				}
 				punct := rapid.SampledFrom([]string{"", ".", "!", "?", ":"}).Draw(t, fmt.Sprintf("punct_%d", i))
 				cr := rapid.SampledFrom([]string{"", "\r"}).Draw(t, fmt.Sprintf("cr_%d", i))
-				lines = append(lines, indent+"@"+h+sep+slash+w+punct+cr)
+				lead := rapid.SampledFrom([]string{"", "Some prose first.\n"}).Draw(t, fmt.Sprintf("lead_%d", i))
+				blocks = append(blocks, lead+indent+"@"+h+sep+slash+w+punct+cr)
 				if wantCmd == CommandNone {
 					wantCmd = cmdWords[word]
 				}
 			}
 		}
 
-		text := strings.Join(lines, "\n")
+		text := strings.Join(blocks, "\n\n")
 		got := ParseMentionCommand(text, botHandlesArg)
 		if got != wantCmd {
 			t.Fatalf("ParseMentionCommand = %q, want %q\nbot=%v\ntext:\n%s", got, wantCmd, botHandlesArg, text)
@@ -777,9 +813,15 @@ func TestPropExtractMentionsAndTextHandles(t *testing.T) {
 				suffix := rapid.SampledFrom([]string{"", ".", ",", ")", "!", " "}).Draw(t, fmt.Sprintf("suf_%d", i))
 				textParts = append(textParts, prefix+"@"+display+suffix)
 				addWantHandle(h)
-			case 1: // Fenced code block mention (MUST be ignored)
-				hidden := "hidden" + genPlainHandle(fmt.Sprintf("fc_h_%d", i))
-				textParts = append(textParts, "```\n@"+hidden+"\n```")
+			case 1: // Code block mention at any nesting (MUST be ignored)
+				hidden := "@hidden" + genPlainHandle(fmt.Sprintf("fc_h_%d", i))
+				textParts = append(textParts, rapid.SampledFrom([]string{
+					"```\n" + hidden + "\n```",
+					"- ```\n  " + hidden + "\n  ```",
+					"> ~~~\n> " + hidden + "\n> ~~~",
+					// The HTML comment ends any preceding list so the indent is code.
+					"<!-- -->\n\n \t" + hidden,
+				}).Draw(t, fmt.Sprintf("fc_kind_%d", i)))
 			case 2: // Inline code span mention (MUST be ignored)
 				hidden := "inline" + genPlainHandle(fmt.Sprintf("ic_h_%d", i))
 				textParts = append(textParts, "`@"+hidden+"`")
@@ -795,7 +837,7 @@ func TestPropExtractMentionsAndTextHandles(t *testing.T) {
 		}
 
 		md := &tangled.MarkupMarkdown{
-			Text:     strings.Join(textParts, "\n"),
+			Text:     strings.Join(textParts, "\n\n"),
 			Mentions: facets,
 		}
 		gotDIDs, gotHandles := ExtractMentions(md)

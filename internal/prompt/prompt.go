@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/alyraffauf/thimble/internal/gitcmd"
@@ -154,11 +155,10 @@ func Build(in ReviewInput) string {
 	if len(in.PathInstructions) > 0 {
 		b.WriteString("Path-specific review rules (from target branch `.thimble.toml`):\n")
 		for _, rule := range in.PathInstructions {
-			fmt.Fprintf(&b, "- Pattern `%s` (matched %d files: %s): %s\n",
-				rule.Pattern,
+			fmt.Fprintf(&b, "- Pattern `%s`: %s\n", rule.Pattern, rule.Instructions)
+			fmt.Fprintf(&b, "  Matched PR files (%d, untrusted names quoted): %s\n",
 				len(rule.MatchedFiles),
 				formatBoundedFileList(rule.MatchedFiles, maxMatchedFilesPerRule),
-				rule.Instructions,
 			)
 		}
 		b.WriteString("\n")
@@ -171,17 +171,19 @@ func Build(in ReviewInput) string {
 	if strings.TrimSpace(in.DiffBaseURL) != "" {
 		fmt.Fprintf(&b, "- Tangled diff URL: %s\n", strings.TrimSpace(in.DiffBaseURL))
 	}
+	// PR-controlled values are quoted so embedded line breaks cannot start
+	// new prompt lines.
 	if in.Title != "" {
-		fmt.Fprintf(&b, "- Title: %s\n", in.Title)
+		fmt.Fprintf(&b, "- Title: %s\n", strconv.Quote(in.Title))
 	}
 	if in.Author != "" {
-		fmt.Fprintf(&b, "- Author: %s\n", in.Author)
+		fmt.Fprintf(&b, "- Author: %s\n", strconv.Quote(in.Author))
 	}
 	if in.TargetBranch != "" {
-		fmt.Fprintf(&b, "- Target branch: %s\n", in.TargetBranch)
+		fmt.Fprintf(&b, "- Target branch: %s\n", strconv.Quote(in.TargetBranch))
 	}
 	if strings.TrimSpace(in.SourceBranch) != "" {
-		fmt.Fprintf(&b, "- Source branch: %s\n", strings.TrimSpace(in.SourceBranch))
+		fmt.Fprintf(&b, "- Source branch: %s\n", strconv.Quote(strings.TrimSpace(in.SourceBranch)))
 	}
 	if strings.TrimSpace(in.SourceRepo) != "" {
 		fmt.Fprintf(&b, "- Source repository (fork): %s\n", strings.TrimSpace(in.SourceRepo))
@@ -202,7 +204,7 @@ func Build(in ReviewInput) string {
 		fmt.Fprintf(&b, "- Checked-out workspace: %s\n", in.WorkspaceDir)
 	}
 	if len(in.IgnoredFiles) > 0 {
-		fmt.Fprintf(&b, "- Ignored files (excluded by `.thimble.toml` `ignore_paths`, %d): %s\n",
+		fmt.Fprintf(&b, "- Ignored files (excluded by `.thimble.toml` `ignore_paths`, %d, untrusted names quoted): %s\n",
 			len(in.IgnoredFiles),
 			formatBoundedFileList(in.IgnoredFiles, maxIgnoredFilesShown),
 		)
@@ -247,7 +249,11 @@ func Build(in ReviewInput) string {
 	if len(in.LinkedIssues) > 0 {
 		b.WriteString("Linked issues (verified on Tangled; check whether this PR satisfies them and reference them with these exact URLs):\n")
 		for _, issue := range in.LinkedIssues {
-			fmt.Fprintf(&b, "- [%s#%s](<%s>): %s (state: %s)\n", issue.Repo, issue.Rkey, issue.URL, fallback(issue.Title, "untitled"), fallback(issue.State, "unknown"))
+			title := "untitled"
+			if strings.TrimSpace(issue.Title) != "" {
+				title = strconv.Quote(issue.Title)
+			}
+			fmt.Fprintf(&b, "- [%s#%s](<%s>): %s (state: %s)\n", issue.Repo, issue.Rkey, issue.URL, title, fallback(issue.State, "unknown"))
 			if body := strings.TrimSpace(issue.Body); body != "" {
 				fenced := markdown.WrapFence(truncateUTF8(body, maxLinkedIssueBodyBytes), "markdown")
 				b.WriteString("  " + indentLines(fenced) + "\n")
@@ -356,11 +362,19 @@ func joinBacktickList(items []string) string {
 	return strings.Join(quoted[:len(quoted)-1], ", ") + ", or " + quoted[len(quoted)-1]
 }
 
+// formatBoundedFileList renders up to limit file names, each Go-quoted so a
+// PR-controlled name stays on one line, followed by a count of the rest.
 func formatBoundedFileList(files []string, limit int) string {
-	if len(files) <= limit {
-		return strings.Join(files, ", ")
+	shown := files[:min(len(files), limit)]
+	quoted := make([]string, len(shown))
+	for i, f := range shown {
+		quoted[i] = strconv.Quote(f)
 	}
-	return fmt.Sprintf("%s (+%d more)", strings.Join(files[:limit], ", "), len(files)-limit)
+	list := strings.Join(quoted, ", ")
+	if len(files) > limit {
+		list += fmt.Sprintf(" (+%d more)", len(files)-limit)
+	}
+	return list
 }
 
 func shortSHA(oid string) string {

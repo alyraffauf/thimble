@@ -909,6 +909,8 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 	}
 	var receiptCfg atomic.Value
 	receiptCfg.Store(knotReceiptConfig{})
+	var declValue atomic.Value
+	declValue.Store(json.RawMessage(fmt.Sprintf(`{"$type":%q,"repo":%q}`, lex.CollectionRepoDeclaration, repoDID)))
 
 	// Fake PDS serving bot login, service auth, and owner repo declaration verification.
 	pdsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -927,12 +929,9 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 			})
 		case strings.HasSuffix(r.URL.Path, "com.atproto.repo.getRecord"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"uri": fmt.Sprintf("at://%s/%s/%s", ownerDID, lex.CollectionRepoDeclaration, repoSlug),
-				"cid": makeValidCID([]byte("decl")),
-				"value": map[string]any{
-					"$type": lex.CollectionRepoDeclaration,
-					"repo":  repoDID,
-				},
+				"uri":   fmt.Sprintf("at://%s/%s/%s", ownerDID, lex.CollectionRepoDeclaration, repoSlug),
+				"cid":   makeValidCID([]byte("decl")),
+				"value": declValue.Load().(json.RawMessage),
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -1081,7 +1080,30 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 
 		receiptCfg.Store(knotReceiptConfig{receipt: rec})
 
+		// Only the declaration's exact "repo" key may vouch for the repository;
+		// a case-variant alias must neither break nor satisfy verification.
+		const otherDID = "did:plc:otherwriteprop0000000000"
+		claimRepo, aliasRepo := repoDID, ""
+		switch rapid.IntRange(0, 2).Draw(t, "decl_alias") {
+		case 1:
+			aliasRepo = otherDID
+		case 2:
+			claimRepo, aliasRepo = otherDID, repoDID
+		}
+		// The alias follows "repo" so last-key-wins decoding would pick it.
+		decl := fmt.Sprintf(`{"$type":%q,"repo":%q`, lex.CollectionRepoDeclaration, claimRepo)
+		if aliasRepo != "" {
+			decl += fmt.Sprintf(`,%q:%q`, rapid.SampledFrom([]string{"REPO", "Repo", "rePO"}).Draw(t, "alias_key"), aliasRepo)
+		}
+		declValue.Store(json.RawMessage(decl + "}"))
+
 		res, err := client.CommentOnPullRequest(context.Background(), repoDID, ticketRkey, "review body", opts)
+		if claimRepo != repoDID {
+			if err == nil || !strings.Contains(err.Error(), "owner declaration points to") {
+				t.Fatalf("declaration with repo=%q alias=%q passed verification: %+v, %v", claimRepo, aliasRepo, res, err)
+			}
+			return
+		}
 		if corruption == 0 {
 			if err != nil {
 				t.Fatalf("valid receipt failed: %v", err)

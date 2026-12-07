@@ -285,14 +285,20 @@ func (c *Client) verifyRepositoryClaim(ctx context.Context, meta RepoMeta) error
 	if err := pdsClient.Get(ctx, syntax.NSID("com.atproto.repo.getRecord"), params, &rec); err != nil {
 		return fmt.Errorf("verify repository declaration on %s: %w", pdsHost, err)
 	}
-	var decl struct {
-		Repo string `json:"repo"`
-	}
+	// Decode through a map so only the exact "repo" key counts; struct
+	// decoding would also bind case-insensitive aliases such as "REPO".
+	var decl map[string]json.RawMessage
+	var repo string
 	if err := json.Unmarshal(rec.Value, &decl); err != nil {
 		return fmt.Errorf("decode repository declaration: %w", err)
 	}
-	if decl.Repo != meta.RepoDID {
-		return fmt.Errorf("owner declaration points to %q, expected %q", decl.Repo, meta.RepoDID)
+	if raw, ok := decl["repo"]; ok {
+		if err := json.Unmarshal(raw, &repo); err != nil {
+			return fmt.Errorf("decode repository declaration repo: %w", err)
+		}
+	}
+	if repo != meta.RepoDID {
+		return fmt.Errorf("owner declaration points to %q, expected %q", repo, meta.RepoDID)
 	}
 	return nil
 }

@@ -73,10 +73,9 @@ func genValidHandle() *rapid.Generator[string] {
 	})
 }
 
+// genValidSlug draws a repository slug, which must be a valid record key.
 func genValidSlug() *rapid.Generator[string] {
-	// Slugs are non-empty, contain no '/' and no whitespace.
-	slugRune := rapid.RuneFrom([]rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:~+@"))
-	return rapid.StringOfN(slugRune, 1, 24, -1)
+	return genValidRKey()
 }
 
 func genValidNSID() *rapid.Generator[string] {
@@ -117,6 +116,21 @@ func genValidRKey() *rapid.Generator[string] {
 	return rapid.StringOfN(rkeyRune, 1, 24, -1).Filter(func(s string) bool {
 		return s != "." && s != ".."
 	})
+}
+
+// oracleIsRecordKey checks the ATProto record-key grammar: 1-512 characters
+// from [A-Za-z0-9._:~-], excluding "." and "..".
+func oracleIsRecordKey(s string) bool {
+	if len(s) == 0 || len(s) > 512 || s == "." || s == ".." {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("._:~-", c) >= 0) {
+			return false
+		}
+	}
+	return true
 }
 
 func containsAnySpace(s string) bool {
@@ -278,7 +292,7 @@ func TestPropParseRepoRef_SingleDefectRejected(t *testing.T) {
 		handle := genValidHandle().Draw(t, "handle")
 		did := genValidDID().Draw(t, "did")
 		slug := genValidSlug().Draw(t, "slug")
-		defect := rapid.IntRange(0, 11).Draw(t, "defect")
+		defect := rapid.IntRange(0, 12).Draw(t, "defect")
 
 		var bad string
 		switch defect {
@@ -309,6 +323,11 @@ func TestPropParseRepoRef_SingleDefectRejected(t *testing.T) {
 		case 11: // leading whitespace inside slug after slash
 			ws := rapid.SampledFrom([]string{" ", "\t", "\v", "\f", "\u00a0"}).Draw(t, "ws")
 			bad = did + "/" + ws + slug
+		case 12: // slug that is not a valid record key
+			badSlug := rapid.SampledFrom([]string{
+				".", "..", slug + "\x00", slug + "+x", "x@" + slug, "λ" + slug, strings.Repeat("a", 513),
+			}).Draw(t, "bad_slug")
+			bad = rapid.SampledFrom([]string{handle, did}).Draw(t, "owner") + "/" + badSlug
 		}
 
 		if got, err := ParseRepoRef(bad); err == nil {
@@ -517,6 +536,12 @@ func FuzzParseRepoRef(f *testing.F) {
 		"alice.bsky.social/foo\vbar",
 		"alice.bsky.social/\u00a0foo",
 		"did:web:example.com/repo",
+		"alice.bsky.social/.",
+		"alice.bsky.social/..",
+		"alice.bsky.social/a\x00b",
+		"alice.bsky.social/a+b",
+		"alice.bsky.social/a@b",
+		"alice.bsky.social/" + strings.Repeat("a", 513),
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -547,6 +572,9 @@ func FuzzParseRepoRef(f *testing.F) {
 			}
 			if strings.HasPrefix(ref.Owner, "@") {
 				t.Fatalf("owner retained leading @: %#v from %q", ref, raw)
+			}
+			if !oracleIsRecordKey(ref.Slug) {
+				t.Fatalf("slug is not a valid record key: %#v from %q", ref, raw)
 			}
 		}
 		// Canonical round-trip idempotency.

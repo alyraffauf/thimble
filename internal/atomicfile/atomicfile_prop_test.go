@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"pgregory.net/rapid"
 )
@@ -333,15 +334,23 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 		}
 
 		var stopReaders atomic.Bool
+		var observations atomic.Int64 // reads of a writer's payload during the write phase
+		observed := make(chan struct{})
+		var observedOnce sync.Once
 		errCh := make(chan error, numWriters+numReaders)
 
-		var readerWG sync.WaitGroup
+		// Writers start only once every reader is reading.
+		var readersReady, readerWG sync.WaitGroup
 		for r := 0; r < numReaders; r++ {
+			readersReady.Add(1)
 			readerWG.Add(1)
 			go func() {
 				defer readerWG.Done()
-				for !stopReaders.Load() {
+				for first := true; first || !stopReaders.Load(); first = false {
 					data, err := os.ReadFile(target)
+					if first {
+						readersReady.Done()
+					}
 					if err != nil {
 						errCh <- fmt.Errorf("concurrent ReadFile failed (target vanished?): %w", err)
 						return
@@ -350,19 +359,34 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 						errCh <- err
 						return
 					}
+					if binary.LittleEndian.Uint32(data[0:4]) != 0 && !stopReaders.Load() {
+						observations.Add(1)
+						observedOnce.Do(func() { close(observed) })
+					}
 				}
 			}()
 		}
+		readersReady.Wait()
 
 		var writerWG sync.WaitGroup
 		for w := 0; w < numWriters; w++ {
 			writerWG.Add(1)
 			go func(w int) {
 				defer writerWG.Done()
-				for _, payload := range writerPayloads[w] {
+				for i, payload := range writerPayloads[w] {
 					if err := Write(target, payload, 0o640); err != nil {
 						errCh <- fmt.Errorf("concurrent Write failed: %w", err)
 						return
+					}
+					// Hold writer 0's remaining writes until a reader has
+					// seen some write, so reads genuinely overlap writes.
+					if w == 0 && i == 0 {
+						select {
+						case <-observed:
+						case <-time.After(10 * time.Second):
+							errCh <- errors.New("no reader observed a write")
+							return
+						}
 					}
 				}
 			}(w)
@@ -384,6 +408,17 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 		}
 		if err := verifyTaggedPayload(finalData, validSizes); err != nil {
 			rt.Fatalf("final payload invalid: %v", err)
+		}
+		// The last rename overall is some writer's final write, never the seed.
+		finalIsLastWrite := false
+		for _, payloads := range writerPayloads {
+			finalIsLastWrite = finalIsLastWrite || bytes.Equal(finalData, payloads[len(payloads)-1])
+		}
+		if !finalIsLastWrite {
+			rt.Fatalf("final version %d is not any writer's last payload", binary.LittleEndian.Uint32(finalData[0:4]))
+		}
+		if observations.Load() == 0 {
+			rt.Fatalf("readers never observed a write during the write phase")
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -476,6 +511,37 @@ func TestPropSyncDirError_UnwrapAndPredicate(t *testing.T) {
 			t.Fatalf("IsSyncDirError returned true for unrelated/nil error")
 		}
 	})
+}
+
+// A failed parent sync must be retried on the next call even though the
+// directory itself now exists, for every ancestor on the path.
+func TestMkdirAllSync_RetrySyncsParentsOfExistingDirs(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "a", "b")
+	errSync := errors.New("injected sync failure")
+
+	defer func(orig func(string) error) { syncDir = orig }(syncDir)
+	syncDir = func(string) error { return errSync }
+	if err := MkdirAllSync(target, 0o750); !errors.Is(err, errSync) || !IsSyncDirError(err) {
+		t.Fatalf("MkdirAllSync with failing sync err = %v, want SyncDirError wrapping %v", err, errSync)
+	}
+	if info, err := os.Stat(target); err != nil || !info.IsDir() {
+		t.Fatalf("directory not created before sync failure: %v, %v", info, err)
+	}
+
+	synced := map[string]bool{}
+	syncDir = func(dir string) error {
+		synced[dir] = true
+		return SyncDir(dir)
+	}
+	if err := MkdirAllSync(target, 0o750); err != nil {
+		t.Fatalf("retry MkdirAllSync failed: %v", err)
+	}
+	for _, dir := range []string{filepath.Join(root, "a"), root, filepath.Dir(root)} {
+		if !synced[dir] {
+			t.Fatalf("retry did not sync %q (synced %v)", dir, synced)
+		}
+	}
 }
 
 func TestRegressionMkdirAllSync_RejectsDanglingSymlink(t *testing.T) {

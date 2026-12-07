@@ -30,8 +30,9 @@ func (r RepoRef) String() string {
 }
 
 // ParseRepoRef parses either "did:..." or "owner/slug" without network calls.
-// Leading/trailing whitespace is rejected unless the whole input has outer
-// whitespace (trimmed once); internal whitespace and empty segments are rejected.
+// It trims surrounding whitespace, then rejects any whitespace within the
+// reference, an empty owner or slug, and a slug that is not a valid record key.
+// The slug keeps its original spelling.
 func ParseRepoRef(raw string) (RepoRef, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -67,6 +68,9 @@ func ParseRepoRef(raw string) (RepoRef, error) {
 			return RepoRef{}, fmt.Errorf("invalid owner handle in %q: %w", raw, err)
 		}
 		owner = handle.Normalize().String()
+	}
+	if _, err := syntax.ParseRecordKey(slug); err != nil {
+		return RepoRef{}, fmt.Errorf("invalid repository slug in %q: %w", raw, err)
 	}
 	return RepoRef{Owner: owner, Slug: slug}, nil
 }

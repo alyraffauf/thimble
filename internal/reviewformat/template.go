@@ -82,6 +82,30 @@ type RenderOptions struct {
 // ValidateReview checks all fields and cross-field invariants of a StructuredReview
 // and returns the normalized Verdict.
 func ValidateReview(rev StructuredReview, opts RenderOptions) (Verdict, error) {
+	return validateTrimmed(trimReview(rev), opts)
+}
+
+// trimReview trims every free-text field once so validation sees exactly the
+// text that rendering emits.
+func trimReview(rev StructuredReview) StructuredReview {
+	rev.Walkthrough = strings.TrimSpace(rev.Walkthrough)
+	rev.ReviewSummary = strings.TrimSpace(rev.ReviewSummary)
+	findings := make([]Finding, len(rev.Findings))
+	for i, f := range rev.Findings {
+		f.Headline = strings.TrimSpace(f.Headline)
+		f.Details = strings.TrimSpace(f.Details)
+		findings[i] = f
+	}
+	rev.Findings = findings
+	minors := make([]string, len(rev.MinorSuggestions))
+	for i, m := range rev.MinorSuggestions {
+		minors[i] = strings.TrimSpace(m)
+	}
+	rev.MinorSuggestions = minors
+	return rev
+}
+
+func validateTrimmed(rev StructuredReview, opts RenderOptions) (Verdict, error) {
 	if opts.RequireWalkthrough && opts.SkipWalkthrough {
 		return "", errors.New("invalid render options: RequireWalkthrough and SkipWalkthrough cannot both be true")
 	}
@@ -91,23 +115,22 @@ func ValidateReview(rev StructuredReview, opts RenderOptions) (Verdict, error) {
 		return "", err
 	}
 
-	if opts.RequireWalkthrough && strings.TrimSpace(rev.Walkthrough) == "" {
+	if opts.RequireWalkthrough && rev.Walkthrough == "" {
 		return "", errors.New("walkthrough is required for this review")
 	}
-	if opts.SkipWalkthrough && strings.TrimSpace(rev.Walkthrough) != "" {
+	if opts.SkipWalkthrough && rev.Walkthrough != "" {
 		return "", errors.New("walkthrough must be omitted when SkipWalkthrough is set")
 	}
-	if !opts.SkipWalkthrough && strings.TrimSpace(rev.Walkthrough) != "" {
+	if !opts.SkipWalkthrough && rev.Walkthrough != "" {
 		if err := validateSectionMarkdown("walkthrough", rev.Walkthrough); err != nil {
 			return "", err
 		}
 	}
 
-	summary := strings.TrimSpace(rev.ReviewSummary)
-	if summary == "" {
+	if rev.ReviewSummary == "" {
 		return "", errors.New("review_summary is required and must not be empty")
 	}
-	if err := validateSectionMarkdown("review_summary", summary); err != nil {
+	if err := validateSectionMarkdown("review_summary", rev.ReviewSummary); err != nil {
 		return "", err
 	}
 
@@ -141,7 +164,7 @@ func ValidateReview(rev StructuredReview, opts RenderOptions) (Verdict, error) {
 				return "", fmt.Errorf("findings[%d].side requires line > 0", i)
 			}
 		}
-		headline := strings.TrimSpace(f.Headline)
+		headline := f.Headline
 		if headline == "" {
 			return "", fmt.Errorf("findings[%d].headline is required", i)
 		}
@@ -151,7 +174,7 @@ func ValidateReview(rev StructuredReview, opts RenderOptions) (Verdict, error) {
 		if containsRawDetailsTag(headline) {
 			return "", fmt.Errorf("findings[%d].headline must not contain raw <details> tags", i)
 		}
-		details := strings.TrimSpace(f.Details)
+		details := f.Details
 		if details == "" {
 			return "", fmt.Errorf("findings[%d].details is required", i)
 		}
@@ -161,11 +184,10 @@ func ValidateReview(rev StructuredReview, opts RenderOptions) (Verdict, error) {
 	}
 
 	for i, s := range rev.MinorSuggestions {
-		trimmed := strings.TrimSpace(s)
-		if trimmed == "" {
+		if s == "" {
 			return "", fmt.Errorf("minor_suggestions[%d] must not be empty", i)
 		}
-		if err := validateSectionMarkdown(fmt.Sprintf("minor_suggestions[%d]", i), trimmed); err != nil {
+		if err := validateSectionMarkdown(fmt.Sprintf("minor_suggestions[%d]", i), s); err != nil {
 			return "", err
 		}
 	}
@@ -184,21 +206,20 @@ func ValidateReview(rev StructuredReview, opts RenderOptions) (Verdict, error) {
 // along with the validated Verdict (without the bot header or bottom verdict
 // line, which FormatStructured attaches).
 func RenderReview(rev StructuredReview, opts RenderOptions) (string, Verdict, error) {
-	verdict, err := ValidateReview(rev, opts)
+	rev = trimReview(rev)
+	verdict, err := validateTrimmed(rev, opts)
 	if err != nil {
 		return "", "", err
 	}
 
 	var sections []string
 
-	if !opts.SkipWalkthrough {
-		if wt := strings.TrimSpace(rev.Walkthrough); wt != "" {
-			sections = append(sections, renderDetailsBlock("Walkthrough", wt))
-		}
+	if !opts.SkipWalkthrough && rev.Walkthrough != "" {
+		sections = append(sections, renderDetailsBlock("Walkthrough", rev.Walkthrough))
 	}
 
 	var reviewBody strings.Builder
-	reviewBody.WriteString(strings.TrimSpace(rev.ReviewSummary))
+	reviewBody.WriteString(rev.ReviewSummary)
 	if len(rev.Findings) > 0 {
 		diffBaseURL := strings.TrimSpace(opts.DiffBaseURL)
 		reviewBody.WriteString("\n\n")
@@ -211,8 +232,8 @@ func RenderReview(rev StructuredReview, opts RenderOptions) (string, Verdict, er
 			fmt.Fprintf(&reviewBody, "- **%s** (%s): %s\n\n%s",
 				strings.TrimSpace(string(f.Category)),
 				loc,
-				strings.TrimSpace(f.Headline),
-				indentListContinuation(strings.TrimSpace(f.Details)),
+				f.Headline,
+				indentListContinuation(f.Details),
 			)
 		}
 	}
@@ -229,7 +250,7 @@ func RenderReview(rev StructuredReview, opts RenderOptions) (string, Verdict, er
 			if i > 0 {
 				minors.WriteString("\n")
 			}
-			minors.WriteString(formatBulletItem(strings.TrimSpace(item)))
+			minors.WriteString(formatBulletItem(item))
 		}
 		minorTitle := fmt.Sprintf("Minor suggestions (%d)", len(rev.MinorSuggestions))
 		sections = append(sections, renderDetailsBlock(minorTitle, minors.String()))
@@ -252,7 +273,7 @@ func RenderWalkthrough(walkthrough string) (string, error) {
 }
 
 func renderDetailsBlock(summary, content string) string {
-	return fmt.Sprintf("<details>\n<summary>%s</summary>\n\n%s\n\n</details>", summary, strings.TrimSpace(content))
+	return fmt.Sprintf("<details>\n<summary>%s</summary>\n\n%s\n\n</details>", summary, content)
 }
 
 func formatFindingLocation(file string, line, endLine int, side, diffBaseURL string) string {
@@ -306,8 +327,8 @@ func normalizeFindingFile(raw string) (string, error) {
 }
 
 // validateSectionMarkdown checks in a single pass that s has no unclosed
-// Markdown fences, no raw <details> tags outside fences, and no standalone
-// Verdict: lines outside fences.
+// Markdown fences, and outside fences no raw <details> tags, no HTML blocks
+// that run past blank lines, and no standalone Verdict: lines.
 func validateSectionMarkdown(field, s string) error {
 	var ft markdown.FenceTracker
 	for _, line := range strings.Split(s, "\n") {
@@ -317,6 +338,9 @@ func validateSectionMarkdown(field, s string) error {
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, "<details") || strings.Contains(lower, "</details") {
 			return fmt.Errorf("%s must not contain raw <details> or </details> tags; thimble wraps sections automatically", field)
+		}
+		if opensUnboundedHTMLBlock(lower) {
+			return fmt.Errorf("%s must not start a line with raw HTML such as <!--, <?, <!DOCTYPE, <![CDATA[, <pre, <script, <style, or <textarea; wrap it in a code span or fence", field)
 		}
 		trimmed := strings.TrimSpace(line)
 		noEmphasis := strings.NewReplacer("*", "", "_", "").Replace(trimmed)
@@ -331,32 +355,74 @@ func validateSectionMarkdown(field, s string) error {
 	return nil
 }
 
+// opensUnboundedHTMLBlock reports whether the lowercased line starts a
+// CommonMark HTML block of types 1-5. Those end only at an explicit marker
+// (such as -->, ?>, or </pre>) rather than a blank line, so they could swallow
+// the closing </details> wrapper and the verdict that follows.
+func opensUnboundedHTMLBlock(lower string) bool {
+	rest := strings.TrimLeft(lower, " ")
+	if len(lower)-len(rest) > 3 {
+		return false
+	}
+	for _, tag := range []string{"<script", "<pre", "<style", "<textarea"} {
+		if after, ok := strings.CutPrefix(rest, tag); ok && (after == "" || strings.ContainsAny(after[:1], " \t>")) {
+			return true
+		}
+	}
+	if strings.HasPrefix(rest, "<!--") || strings.HasPrefix(rest, "<?") || strings.HasPrefix(rest, "<![cdata[") {
+		return true
+	}
+	return len(rest) > 2 && rest[:2] == "<!" && 'a' <= rest[2] && rest[2] <= 'z'
+}
+
 func containsRawDetailsTag(s string) bool {
 	lower := strings.ToLower(s)
 	return strings.Contains(lower, "<details") || strings.Contains(lower, "</details")
 }
 
+// indentListContinuation indents every line as a list item continuation.
 func indentListContinuation(s string) string {
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			lines[i] = ""
-		} else {
-			lines[i] = "  " + line
-		}
+		lines[i] = indentContinuationLine(line)
 	}
 	return strings.Join(lines, "\n")
 }
 
+// formatBulletItem renders s as a list item with continuation lines indented.
 func formatBulletItem(s string) string {
-	lines := strings.Split(s, "\n")
-	lines[0] = "- " + lines[0]
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "" {
-			lines[i] = ""
-		} else {
-			lines[i] = "  " + lines[i]
-		}
+	first, rest, multiline := strings.Cut(s, "\n")
+	if !multiline {
+		return "- " + first
 	}
-	return strings.Join(lines, "\n")
+	return "- " + first + "\n" + indentListContinuation(rest)
+}
+
+// indentContinuationLine prefixes line with the two-space list item indent.
+// Leading tabs are expanded first: a tab advances to the next multiple of four
+// columns, so after a prefix it would cover fewer columns and could turn an
+// indented code line (as validated) into a fence or HTML block.
+func indentContinuationLine(line string) string {
+	if strings.TrimSpace(line) == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("  ")
+	col := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			col++
+			b.WriteByte(' ')
+			continue
+		case '\t':
+			width := 4 - col%4
+			col += width
+			b.WriteString(strings.Repeat(" ", width))
+			continue
+		}
+		b.WriteString(line[i:])
+		break
+	}
+	return b.String()
 }

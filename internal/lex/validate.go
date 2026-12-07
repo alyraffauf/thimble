@@ -93,31 +93,36 @@ func (v *Validator) ValidateJSON(collection string, raw []byte) error {
 	if _, err := newCollectionTarget(collection); err != nil {
 		return err
 	}
-	_, err := v.validateAndNormalizeJSON(collection, raw)
-	return err
+	data, err := parseJSON(collection, raw)
+	if err != nil {
+		return err
+	}
+	data = normalizeLegacyRecord(collection, data)
+	return v.validateMap(collection, data)
 }
 
 // DecodeRecord validates a record from raw DAG-CBOR bytes (preferred) or a
 // decoded JSON map and returns the corresponding generated Tangled struct.
 func (v *Validator) DecodeRecord(collection string, recordCBOR []byte, recordMap map[string]any) (any, error) {
+	if len(recordCBOR) == 0 {
+		if recordMap == nil {
+			return nil, fmt.Errorf("%w: %s: empty record payload", ErrInvalidRecord, collection)
+		}
+		raw, err := json.Marshal(recordMap)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: marshal map: %w", ErrInvalidRecord, collection, err)
+		}
+		return v.DecodeJSON(collection, raw)
+	}
 	target, err := newCollectionTarget(collection)
 	if err != nil {
 		return nil, err
 	}
-	if len(recordCBOR) > 0 {
-		if err := v.decodeCBOR(collection, recordCBOR, target); err != nil {
-			return nil, err
-		}
-		return target, nil
-	}
-	if recordMap == nil {
-		return nil, fmt.Errorf("%w: %s: empty record payload", ErrInvalidRecord, collection)
-	}
-	raw, err := json.Marshal(recordMap)
+	data, err := atdata.UnmarshalCBOR(recordCBOR)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: marshal map: %w", ErrInvalidRecord, collection, err)
+		return nil, fmt.Errorf("%w: %s: parse atdata cbor: %w", ErrInvalidRecord, collection, err)
 	}
-	if err := v.decodeJSONInto(collection, raw, target); err != nil {
+	if err := v.decodeValidated(collection, data, target); err != nil {
 		return nil, err
 	}
 	return target, nil
@@ -130,62 +135,39 @@ func (v *Validator) DecodeJSON(collection string, raw []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := v.decodeJSONInto(collection, raw, target); err != nil {
+	data, err := parseJSON(collection, raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.decodeValidated(collection, data, target); err != nil {
 		return nil, err
 	}
 	return target, nil
 }
 
-func (v *Validator) validateAndNormalizeJSON(collection string, raw []byte) ([]byte, error) {
+func parseJSON(collection string, raw []byte) (map[string]any, error) {
 	data, err := atdata.UnmarshalJSON(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: parse atdata json: %w", ErrInvalidRecord, collection, err)
 	}
-	if normalized, changed := normalizeLegacyRecord(collection, data); changed {
-		data = normalized
-		raw, err = json.Marshal(data)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: marshal normalized json: %w", ErrInvalidRecord, collection, err)
-		}
-	}
+	return data, nil
+}
+
+// decodeValidated validates data and decodes exactly the validated map into
+// target. It round-trips through DAG-CBOR because the generated decoders match
+// keys byte-for-byte and skip unknown keys, whereas encoding/json would also
+// bind case-insensitive aliases (e.g. "REPO" overriding a validated "repo").
+func (v *Validator) decodeValidated(collection string, data map[string]any, target cbg.CBORUnmarshaler) error {
+	data = normalizeLegacyRecord(collection, data)
 	if err := v.validateMap(collection, data); err != nil {
-		return nil, err
-	}
-	return raw, nil
-}
-
-func (v *Validator) decodeJSONInto(collection string, raw []byte, target any) error {
-	normalizedRaw, err := v.validateAndNormalizeJSON(collection, raw)
-	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(normalizedRaw, target); err != nil {
-		return fmt.Errorf("%w: %s: decode struct: %w", ErrInvalidRecord, collection, err)
-	}
-	return nil
-}
-
-func (v *Validator) decodeCBOR(collection string, recordCBOR []byte, target cbg.CBORUnmarshaler) error {
-	data, err := atdata.UnmarshalCBOR(recordCBOR)
+	raw, err := atdata.MarshalCBOR(data)
 	if err != nil {
-		return fmt.Errorf("%w: %s: parse atdata cbor: %w", ErrInvalidRecord, collection, err)
+		return fmt.Errorf("%w: %s: encode validated cbor: %w", ErrInvalidRecord, collection, err)
 	}
-	normalized, changed := normalizeLegacyRecord(collection, data)
-	if err := v.validateMap(collection, normalized); err != nil {
-		return err
-	}
-	if !changed {
-		if err := target.UnmarshalCBOR(bytes.NewReader(recordCBOR)); err != nil {
-			return fmt.Errorf("%w: %s: decode cbor struct: %w", ErrInvalidRecord, collection, err)
-		}
-		return nil
-	}
-	raw, err := json.Marshal(normalized)
-	if err != nil {
-		return fmt.Errorf("%w: %s: marshal normalized cbor: %w", ErrInvalidRecord, collection, err)
-	}
-	if err := json.Unmarshal(raw, target); err != nil {
-		return fmt.Errorf("%w: %s: decode normalized struct: %w", ErrInvalidRecord, collection, err)
+	if err := target.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
+		return fmt.Errorf("%w: %s: decode cbor struct: %w", ErrInvalidRecord, collection, err)
 	}
 	return nil
 }
@@ -195,22 +177,22 @@ func (v *Validator) decodeCBOR(collection string, recordCBOR []byte, target cbg.
 //
 // In the wild, some Tangled clients emit org.tangled.feed.comment with a
 // com.atproto.repo.strongRef subject that omits "$type".
-func normalizeLegacyRecord(collection string, data map[string]any) (map[string]any, bool) {
+func normalizeLegacyRecord(collection string, data map[string]any) map[string]any {
 	if collection != CollectionComment || data == nil {
-		return data, false
+		return data
 	}
 	sub, ok := data["subject"].(map[string]any)
 	if !ok {
-		return data, false
+		return data
 	}
 	if _, hasType := sub["$type"]; hasType {
-		return data, false
+		return data
 	}
 	if _, hasURI := sub["uri"].(string); !hasURI {
-		return data, false
+		return data
 	}
 	if _, hasCID := sub["cid"].(string); !hasCID {
-		return data, false
+		return data
 	}
 
 	cloned := make(map[string]any, len(data))
@@ -223,5 +205,5 @@ func normalizeLegacyRecord(collection string, data map[string]any) (map[string]a
 	}
 	subCloned["$type"] = "com.atproto.repo.strongRef"
 	cloned["subject"] = subCloned
-	return cloned, true
+	return cloned
 }

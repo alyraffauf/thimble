@@ -225,11 +225,7 @@ func New(version string) *Metrics {
 		m.attestationsPending,
 	)
 
-	ver := strings.TrimSpace(version)
-	if ver == "" {
-		ver = "dev"
-	}
-	m.buildInfo.WithLabelValues(ver, runtime.Version()).Set(1)
+	m.buildInfo.WithLabelValues(labelOr(version, "dev"), runtime.Version()).Set(1)
 	m.up.Set(1)
 
 	m.handler = promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
@@ -255,9 +251,15 @@ func (m *Metrics) Handler() http.Handler {
 }
 
 func normLabel(s string) string {
-	s = strings.TrimSpace(s)
+	return labelOr(s, "unknown")
+}
+
+// labelOr returns s as a trimmed, valid UTF-8 label value (Prometheus panics
+// on invalid UTF-8), or fallback when nothing remains.
+func labelOr(s, fallback string) string {
+	s = strings.TrimSpace(strings.ToValidUTF8(s, "\uFFFD"))
 	if s == "" {
-		return "unknown"
+		return fallback
 	}
 	return s
 }

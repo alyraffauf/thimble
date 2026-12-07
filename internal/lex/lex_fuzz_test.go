@@ -3,6 +3,8 @@ package lex
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
@@ -71,6 +73,8 @@ func FuzzValidateJSON(f *testing.F) {
 	f.Add(uint8(0), []byte(`{}`))
 	f.Add(uint8(5), []byte(`{}`))
 	f.Add(uint8(0), []byte(`not json`))
+	f.Add(uint8(4), []byte(`{"$type":"org.tangled.repo.declaration","repo":"did:plc:abcdefghijklmnopqrstuvwx","REPO":"did:plc:zzzzzzzzzzzzzzzzzzzzzzzz","createdAt":"2026-01-01T00:00:00Z"}`))
+	f.Add(uint8(0), []byte(`{"$type":"org.tangled.track.ticket","title":{"$type":"org.tangled.markup.markdown#inline","text":"real","TEXT":"alias"},"targetBranch":"main","targetbranch":"evil","createdAt":"2026-01-01T00:00:00Z"}`))
 
 	cols := seedCollections()
 	f.Fuzz(func(t *testing.T, colIdx uint8, raw []byte) {
@@ -84,8 +88,59 @@ func FuzzValidateJSON(f *testing.F) {
 		}
 		if decErr == nil {
 			assertExpectedType(t, col, dec)
+			assertDecodedMatchesValidated(t, col, raw, dec)
 		}
 	})
+}
+
+// assertDecodedMatchesValidated checks that every field of the decoded struct
+// carries the value found under the exact same key path in the validated
+// input, so no unvalidated alias key can leak into the struct.
+func assertDecodedMatchesValidated(t *testing.T, col string, raw []byte, dec any) {
+	t.Helper()
+	validated, err := atdata.UnmarshalJSON(raw)
+	if err != nil {
+		t.Fatalf("decoded input no longer parses: %v", err)
+	}
+	decodedJSON, err := json.Marshal(dec)
+	if err != nil {
+		t.Fatalf("marshal decoded %T: %v", dec, err)
+	}
+	decoded, err := atdata.UnmarshalJSON(decodedJSON)
+	if err != nil {
+		t.Fatalf("decoded %T JSON does not parse: %v", dec, err)
+	}
+	assertSubset(t, "", decoded, normalizeLegacyRecord(col, validated))
+}
+
+func assertSubset(t *testing.T, path string, got, want any) {
+	t.Helper()
+	switch g := got.(type) {
+	case map[string]any:
+		w, ok := want.(map[string]any)
+		if !ok {
+			t.Fatalf("%s: decoded object, validated %T", path, want)
+		}
+		for k, gv := range g {
+			wv, ok := w[k]
+			if !ok {
+				t.Fatalf("%s.%s: decoded field absent from validated input", path, k)
+			}
+			assertSubset(t, path+"."+k, gv, wv)
+		}
+	case []any:
+		w, ok := want.([]any)
+		if !ok || len(w) != len(g) {
+			t.Fatalf("%s: decoded array %v, validated %v", path, g, want)
+		}
+		for i := range g {
+			assertSubset(t, fmt.Sprintf("%s[%d]", path, i), g[i], w[i])
+		}
+	default:
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: decoded %#v, validated %#v", path, got, want)
+		}
+	}
 }
 
 func FuzzDecodeRecordCBOR(f *testing.F) {

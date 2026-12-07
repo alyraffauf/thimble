@@ -3,10 +3,11 @@ package gitcmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,9 +17,11 @@ const (
 	// DefaultMaxStderrBytes caps captured stderr from Git subprocesses so a
 	// noisy command cannot grow memory unboundedly.
 	DefaultMaxStderrBytes = 64 * 1024
-
-	defaultWaitDelay = 5 * time.Second
 )
+
+// waitDelay bounds how long RunCapped waits for stdout/stderr to close after
+// git exits or is canceled (a variable so tests can shorten it).
+var waitDelay = 5 * time.Second
 
 // Env returns a sanitized environment for Thimble Git subprocesses, stripping
 // inherited repo/config overrides and disabling interactive prompts and
@@ -111,10 +114,12 @@ func Run(ctx context.Context, dir string, env []string, args ...string) ([]byte,
 	return stdout, err
 }
 
-// RunCapped executes git and reads up to maxStdout bytes of stdout (if
-// maxStdout > 0). Once maxStdout+1 bytes are read, git is canceled promptly
-// rather than draining the entire output stream, while parent context
-// cancellation and real non-zero exit errors remain preserved.
+// RunCapped executes git and keeps up to maxStdout bytes of stdout (all of it
+// if maxStdout <= 0). Once stdout exceeds maxStdout, git is canceled promptly
+// rather than draining the entire output stream and the kept prefix is
+// returned with truncated set. Parent context cancellation and non-zero exits
+// not caused by the cap remain errors, and WaitDelay bounds how long a
+// lingering process holding stdout open can delay the return.
 func RunCapped(ctx context.Context, dir string, env []string, maxStdout int, args ...string) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -124,60 +129,88 @@ func RunCapped(ctx context.Context, dir string, env []string, maxStdout int, arg
 
 	cmd := exec.CommandContext(cmdCtx, "git", args...)
 	cmd.Dir = dir
-	cmd.WaitDelay = defaultWaitDelay
+	cmd.WaitDelay = waitDelay
 	if len(env) > 0 {
 		cmd.Env = env
 	} else {
 		cmd.Env = Env()
 	}
-
-	var stderr cappedBuffer
-	stderr.limit = DefaultMaxStderrBytes
-	cmd.Stderr = &stderr
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, false, fmt.Errorf("git %s stdout pipe: %w", firstArg(args), err)
+	// Wait receives watchCtx's result after Cancel returns, so reading killed
+	// after Wait is race-free.
+	var killed bool
+	cmd.Cancel = func() error {
+		err := cmd.Process.Kill()
+		killed = err == nil
+		return err
 	}
+
+	stdout := &cappedStdout{limit: maxStdout, cancel: cancel}
+	stderr := &cappedBuffer{limit: DefaultMaxStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
 	if err := cmd.Start(); err != nil {
 		return nil, false, fmt.Errorf("start git %s: %w", firstArg(args), err)
 	}
-
-	var out []byte
-	var truncated bool
-	var readErr error
-
-	if maxStdout <= 0 {
-		out, readErr = io.ReadAll(stdoutPipe)
-	} else {
-		// Read up to maxStdout+1 bytes to prove truncation, then cancel git.
-		limited := io.LimitReader(stdoutPipe, int64(maxStdout)+1)
-		out, readErr = io.ReadAll(limited)
-		if len(out) > maxStdout {
-			out = out[:maxStdout]
-			truncated = true
-			cancel()
-		}
-	}
-
 	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		return nil, false, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-	if truncated {
-		return out, true, nil
-	}
-	if readErr != nil {
-		return nil, false, fmt.Errorf("read git %s stdout: %w", firstArg(args), readErr)
+	if stdout.overflow && (waitErr == nil || stoppedByCap(waitErr, killed)) {
+		return stdout.buf.Bytes(), true, nil
 	}
 	if waitErr != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return nil, false, fmt.Errorf("git %s: %w: %s", firstArg(args), waitErr, msg)
 		}
 		return nil, false, fmt.Errorf("git %s: %w", firstArg(args), waitErr)
 	}
-	return out, false, nil
+	return stdout.buf.Bytes(), false, nil
+}
+
+// stoppedByCap reports whether waitErr only reflects the stdout cap stopping
+// git (the cancellation itself, a WaitDelay overrun on the abandoned pipe, or
+// git being killed) rather than git exiting on its own with a failure that
+// raced the cap.
+func stoppedByCap(waitErr error, killed bool) bool {
+	var exitErr *exec.ExitError
+	switch {
+	case errors.Is(waitErr, context.Canceled), errors.Is(waitErr, exec.ErrWaitDelay):
+		return true
+	case !killed || !errors.As(waitErr, &exitErr):
+		return false
+	case runtime.GOOS == "windows":
+		// Process.Kill terminates with exit code 1; Windows has no signal status.
+		return exitErr.ExitCode() == 1
+	default:
+		return !exitErr.Exited()
+	}
+}
+
+// cappedStdout keeps up to limit bytes (everything if limit <= 0) and calls
+// cancel once when output first exceeds limit. Excess bytes are discarded
+// while still reporting success, so git is stopped by cancellation rather
+// than by a write error, and os/exec's WaitDelay keeps bounding the copy.
+type cappedStdout struct {
+	buf      bytes.Buffer
+	limit    int
+	cancel   context.CancelFunc
+	overflow bool
+}
+
+func (c *cappedStdout) Write(p []byte) (int, error) {
+	if c.limit <= 0 {
+		return c.buf.Write(p)
+	}
+	if room := c.limit - c.buf.Len(); len(p) > room {
+		c.buf.Write(p[:room])
+		if !c.overflow {
+			c.overflow = true
+			c.cancel()
+		}
+		return len(p), nil
+	}
+	return c.buf.Write(p)
 }
 
 type cappedBuffer struct {

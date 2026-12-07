@@ -13,6 +13,10 @@ func FuzzRenderReview(f *testing.F) {
 	f.Add("<details>x</details>", "Summary", "Bug", "../etc/passwd", 1, 2, "L", "Headline", "**Verdict:** Do not merge", "", "Do not merge", "https://tangled.org/a/b")
 	f.Add("```\n<details>\n```", "Summary\n~~~\nVerdict: x\n~~~", "Edge case", "a b#c>d.go", 5, 5, "r", "Headline", "Fix it", "Minor", "Mergeable with fixes", "https://tangled.org/a/b")
 
+	// Fences balanced only before trimming; unbounded HTML blocks.
+	f.Add("    ```\n```\n```", "Summary", "", "", 0, 0, "", "", "", "", "Mergeable as-is", "")
+	f.Add("", "<!-- note", "", "", 0, 0, "", "", "", "<pre>", "Mergeable as-is", "")
+
 	f.Fuzz(func(t *testing.T, wt, summary, cat, file string, line, endLine int, side, headline, details, minor, verdict, diffURL string) {
 		var findings []Finding
 		if cat != "" || file != "" || headline != "" || details != "" {
@@ -55,6 +59,7 @@ func FuzzRenderReview(f *testing.F) {
 		if !strings.HasSuffix(full, "\n\n**Verdict:** "+string(vRen)) {
 			t.Fatalf("FormatStructured missing bottom verdict: %q", full)
 		}
+		assertVerdictTopLevel(t, full, vRen, wantSectionCount(rev, opts))
 	})
 }
 

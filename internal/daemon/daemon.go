@@ -497,7 +497,7 @@ func (d *Daemon) runMaintenance(ctx context.Context) {
 		stats, err := d.workspacePruner.PruneWorkspaces(ctx, workspace.PruneOptions{
 			WorktreeTTL:       d.cfg.Daemon.WorktreeTTL,
 			MirrorTTL:         d.cfg.Daemon.MirrorTTL,
-			MaxWorkspaceBytes: int64(d.cfg.Daemon.MaxWorkspaceMB) << 20,
+			MaxWorkspaceBytes: d.cfg.Daemon.MaxWorkspaceBytes(),
 			ActiveDirs:        d.sched.activeDirSnapshot(),
 		})
 		if err != nil {

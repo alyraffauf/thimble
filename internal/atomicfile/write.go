@@ -28,23 +28,24 @@ func IsSyncDirError(err error) bool {
 	return errors.As(err, &syncErr)
 }
 
-// MkdirAllSync creates path and any missing parent directories with perm,
-// syncing the parent directory of every newly created directory so directory
-// creation survives a crash.
+// syncDir is SyncDir, replaceable in tests to inject failures.
+var syncDir = SyncDir
+
+// MkdirAllSync creates path and any missing parent directories with perm, then
+// syncs the parent of every directory on the path so directory creation
+// survives a crash. Existing directories are synced too: one left by an
+// earlier attempt whose sync failed, or by a concurrent creator, would
+// otherwise never be made durable.
 func MkdirAllSync(path string, perm os.FileMode) error {
 	clean := filepath.Clean(path)
-	if info, err := os.Stat(clean); err == nil {
-		if info.IsDir() {
-			return nil
-		}
-		return &os.PathError{Op: "mkdir", Path: clean, Err: os.ErrExist}
-	}
 
 	var missing []string
-	cur := clean
-	for {
-		_, err := os.Stat(cur)
+	for cur := clean; ; {
+		info, err := os.Stat(cur)
 		if err == nil {
+			if !info.IsDir() {
+				return &os.PathError{Op: "mkdir", Path: cur, Err: os.ErrExist}
+			}
 			break
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -68,10 +69,16 @@ func MkdirAllSync(path string, perm os.FileMode) error {
 				return err
 			}
 		}
+	}
+
+	for dir := clean; ; {
 		parent := filepath.Dir(dir)
-		if err := SyncDir(parent); err != nil {
+		if parent == dir {
+			return nil
+		}
+		if err := syncDir(parent); err != nil {
 			return &SyncDirError{Dir: parent, Err: err}
 		}
+		dir = parent
 	}
-	return nil
 }

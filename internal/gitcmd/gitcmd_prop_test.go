@@ -5,10 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"pgregory.net/rapid"
@@ -419,6 +424,94 @@ func TestPropRunCapped_CapAndTruncationOracle(t *testing.T) {
 			}
 		}
 	})
+}
+
+// fakeGitScript stands in for git so tests control output size, exit status,
+// and descriptor lifetime: "git <mode> <size>".
+const fakeGitScript = `#!/bin/sh
+size=$2
+case "$1" in
+exit0) head -c "$size" /dev/zero ;;
+exit4)
+	# Write only after this shell has exited and been reaped, so the exit
+	# status is decided before any output can trip the cap.
+	(while kill -0 $$ 2>/dev/null; do sleep 0.01; done; head -c "$size" /dev/zero) &
+	exit 4 ;;
+killed) head -c "$size" /dev/zero; exec sleep 30 ;;
+hold) (sleep 5) & exec sleep 5 ;;
+esac
+`
+
+// installFakeGit puts fakeGitScript first on PATH as "git".
+func installFakeGit(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake git requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(fakeGitScript), 0o755); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// An error is returned iff git exits non-zero on its own; a cap-triggered
+// kill only marks the output truncated, even for caps near math.MaxInt.
+func TestPropRunCapped_ExitStatusVersusCap(t *testing.T) {
+	installFakeGit(t)
+	dir := t.TempDir()
+
+	rapid.Check(t, func(t *rapid.T) {
+		size := rapid.IntRange(0, 8192).Draw(t, "size")
+		maxStdout := rapid.OneOf(
+			rapid.IntRange(-2, 0),
+			rapid.IntRange(1, size+1),
+			rapid.IntRange(math.MaxInt-1, math.MaxInt),
+		).Draw(t, "max_stdout")
+		overCap := maxStdout > 0 && size > maxStdout
+		modes := []string{"exit0", "exit4"}
+		if overCap {
+			modes = append(modes, "killed") // only the cap can stop it
+		}
+		mode := rapid.SampledFrom(modes).Draw(t, "mode")
+
+		got, trunc, err := RunCapped(context.Background(), dir, nil, maxStdout, mode, strconv.Itoa(size))
+		if mode == "exit4" {
+			if err == nil || trunc || got != nil {
+				t.Fatalf("exit 4 (size=%d cap=%d) = (%d bytes, trunc=%v, err=%v), want error", size, maxStdout, len(got), trunc, err)
+			}
+			return
+		}
+		wantLen := size
+		if overCap {
+			wantLen = maxStdout
+		}
+		if err != nil || trunc != overCap || !bytes.Equal(got, make([]byte, wantLen)) {
+			t.Fatalf("%s (size=%d cap=%d) = (%d bytes, trunc=%v, err=%v), want (%d bytes, trunc=%v, nil)",
+				mode, size, maxStdout, len(got), trunc, err, wantLen, overCap)
+		}
+	})
+}
+
+// A background process holding stdout open must not outlive the deadline by
+// more than WaitDelay.
+func TestRunCapped_DeadlineBoundsHeldStdout(t *testing.T) {
+	installFakeGit(t)
+	defer func(d time.Duration) { waitDelay = d }(waitDelay)
+	waitDelay = 200 * time.Millisecond
+
+	const deadline = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	start := time.Now()
+	_, _, err := RunCapped(ctx, t.TempDir(), nil, 0, "hold", "0")
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunCapped err = %v, want context.DeadlineExceeded", err)
+	}
+	if limit := deadline + waitDelay + 2*time.Second; elapsed > limit {
+		t.Fatalf("RunCapped returned after %v, want <= %v", elapsed, limit)
+	}
 }
 
 // --- Native Go Fuzz Targets ---

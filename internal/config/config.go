@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -21,6 +22,16 @@ const (
 	ProviderOpenAI     = "openai"
 	ProviderOpenRouter = "openrouter"
 	ProviderCodex      = "codex"
+)
+
+const (
+	// MaxRetentionDays caps daemon.retention_days (100 years) so the pruning
+	// cutoff stays a valid date well inside the positive calendar range.
+	MaxRetentionDays = 36500
+
+	// MaxWorkspaceMBLimit is the largest daemon.max_workspace_mb whose byte
+	// count still fits in an int64.
+	MaxWorkspaceMBLimit int64 = math.MaxInt64 >> 20
 )
 
 // ErrInvalidConfig marks a configuration validation failure.
@@ -52,6 +63,19 @@ type DaemonConfig struct {
 	HealthAddr      string        `mapstructure:"health_addr" toml:"health_addr"`
 	LogLevel        string        `mapstructure:"log_level" toml:"log_level"`
 	LogFormat       string        `mapstructure:"log_format" toml:"log_format"`
+}
+
+// MaxWorkspaceBytes converts MaxWorkspaceMB to bytes, clamping negative values
+// to 0 (no limit) and oversized values to math.MaxInt64 instead of wrapping.
+func (d DaemonConfig) MaxWorkspaceBytes() int64 {
+	switch mb := int64(d.MaxWorkspaceMB); {
+	case mb <= 0:
+		return 0
+	case mb > MaxWorkspaceMBLimit:
+		return math.MaxInt64
+	default:
+		return mb << 20
+	}
 }
 
 // JetstreamConfig controls the Jetstream v2 stream connection.

@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/viper"
 	"pgregory.net/rapid"
@@ -100,13 +104,13 @@ func genValidListenAddr(t *rapid.T) string {
 	case 0:
 		return ""
 	case 1:
-		return fmt.Sprintf("127.0.0.1:%d", rapid.IntRange(0, 65535).Draw(t, "ipv4_port"))
+		return fmt.Sprintf("127.0.0.1:%d", rapid.IntRange(1, 65535).Draw(t, "ipv4_port"))
 	case 2:
 		return fmt.Sprintf("[::1]:%d", rapid.IntRange(1, 65535).Draw(t, "ipv6_port"))
 	case 3:
 		return fmt.Sprintf(":%d", rapid.IntRange(1, 65535).Draw(t, "bare_port"))
 	default:
-		return "localhost:http"
+		return fmt.Sprintf("localhost:%05d", rapid.IntRange(1, 65535).Draw(t, "padded_port"))
 	}
 }
 
@@ -303,19 +307,27 @@ func oracleIsListenAddr(raw string) bool {
 		return true
 	}
 	_, portStr, err := net.SplitHostPort(s)
-	if err != nil || strings.TrimSpace(portStr) == "" {
+	if err != nil || portStr == "" {
 		return false
 	}
-	if port, err := strconv.Atoi(portStr); err == nil {
-		return port >= 0 && port <= 65535
+	for _, r := range portStr {
+		if r < '0' || r > '9' {
+			return false
+		}
 	}
-	return true
+	digits := strings.TrimLeft(portStr, "0")
+	if len(digits) > 5 {
+		return false
+	}
+	port, _ := strconv.Atoi(digits)
+	return port >= 1 && port <= 65535
 }
 
 func oracleValidate(c Config) bool {
 	if c.Daemon.Concurrency < 1 || c.Daemon.ReviewTimeout <= 0 || c.Daemon.ShutdownTimeout < 0 ||
-		c.Daemon.RetentionDays < 0 || c.Daemon.WorktreeTTL < 0 || c.Daemon.MirrorTTL < 0 ||
-		c.Daemon.MaxWorkspaceMB < 0 {
+		c.Daemon.RetentionDays < 0 || c.Daemon.RetentionDays > 36500 ||
+		c.Daemon.WorktreeTTL < 0 || c.Daemon.MirrorTTL < 0 ||
+		c.Daemon.MaxWorkspaceMB < 0 || uint64(c.Daemon.MaxWorkspaceMB) > math.MaxInt64/(1<<20) {
 		return false
 	}
 	if !oracleIsListenAddr(c.Daemon.HealthAddr) {
@@ -367,7 +379,7 @@ func oracleValidate(c Config) bool {
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Agent.Provider)) {
 	case "anthropic", "openai", "openrouter", "codex":
-		if strings.TrimSpace(c.Agent.Model) == "" {
+		if strings.TrimSpace(c.Agent.Model) == "" || !utf8.ValidString(c.Agent.Model) {
 			return false
 		}
 		if strings.TrimSpace(c.Agent.BaseURL) != "" && !oracleIsHTTPURL(c.Agent.BaseURL) {
@@ -468,8 +480,12 @@ func TestPropConfigSingleDefectAlwaysRejected(t *testing.T) {
 			cfg.Daemon.ShutdownTimeout = -time.Duration(rapid.IntRange(1, 60).Draw(t, "bad_st")) * time.Second
 			desc = "daemon.shutdown_timeout < 0"
 		case 3:
-			cfg.Daemon.RetentionDays = rapid.IntRange(-30, -1).Draw(t, "bad_ret")
-			desc = "daemon.retention_days < 0"
+			if rapid.Bool().Draw(t, "ret_negative") {
+				cfg.Daemon.RetentionDays = rapid.IntRange(-30, -1).Draw(t, "bad_ret")
+			} else {
+				cfg.Daemon.RetentionDays = rapid.IntRange(MaxRetentionDays+1, math.MaxInt32).Draw(t, "huge_ret")
+			}
+			desc = "daemon.retention_days out of range"
 		case 4:
 			cfg.Daemon.WorktreeTTL = -time.Duration(rapid.IntRange(1, 10).Draw(t, "bad_wt")) * time.Minute
 			desc = "daemon.worktree_ttl < 0"
@@ -477,11 +493,17 @@ func TestPropConfigSingleDefectAlwaysRejected(t *testing.T) {
 			cfg.Daemon.MirrorTTL = -time.Duration(rapid.IntRange(1, 10).Draw(t, "bad_mt")) * time.Minute
 			desc = "daemon.mirror_ttl < 0"
 		case 6:
-			cfg.Daemon.MaxWorkspaceMB = rapid.IntRange(-100, -1).Draw(t, "bad_mb")
-			desc = "daemon.max_workspace_mb < 0"
+			if strconv.IntSize == 64 && rapid.Bool().Draw(t, "mb_huge") {
+				cfg.Daemon.MaxWorkspaceMB = rapid.IntRange(int(MaxWorkspaceMBLimit)+1, math.MaxInt).Draw(t, "huge_mb")
+			} else {
+				cfg.Daemon.MaxWorkspaceMB = rapid.IntRange(-100, -1).Draw(t, "bad_mb")
+			}
+			desc = "daemon.max_workspace_mb out of range"
 		case 7:
 			cfg.Daemon.HealthAddr = rapid.SampledFrom([]string{
 				"127.0.0.1", "127.0.0.1:", ":99999", "127.0.0.1:-1", "127.0.0.1:65536", "bad::addr:80",
+				":0", "127.0.0.1:18446744073709551697", "localhost:http", "[::1]:https",
+				"127.0.0.1:0x50", "127.0.0.1:+80", "127.0.0.1: 80", "127.0.0.1:8_0",
 			}).Draw(t, "bad_health")
 			desc = "daemon.health_addr invalid"
 		case 8:
@@ -542,8 +564,8 @@ func TestPropConfigSingleDefectAlwaysRejected(t *testing.T) {
 			cfg.Agent.Provider = rapid.SampledFrom([]string{"", "gemini", "ollama", "claude"}).Draw(t, "bad_provider")
 			desc = "agent.provider invalid"
 		case 24:
-			cfg.Agent.Model = rapid.SampledFrom([]string{"", "   ", "\t"}).Draw(t, "bad_model")
-			desc = "agent.model empty"
+			cfg.Agent.Model = rapid.SampledFrom([]string{"", "   ", "\t", "gpt\xff", "\xc3("}).Draw(t, "bad_model")
+			desc = "agent.model empty or invalid UTF-8"
 		case 25:
 			cfg.Agent.BaseURL = rapid.SampledFrom([]string{"ftp://localhost:8080", "localhost:8080", "https://", "ws://example.com"}).Draw(t, "bad_baseurl")
 			desc = "agent.base_url invalid"
@@ -780,29 +802,63 @@ func TestPropConfigLoadTOMLRoundTrip(t *testing.T) {
 	})
 }
 
+// genProviderSpelling renders provider with random per-letter case and
+// surrounding whitespace, all of which Load must normalize away.
+func genProviderSpelling(t *rapid.T, label, provider string) string {
+	upper := rapid.SliceOfN(rapid.Bool(), len(provider), len(provider)).Draw(t, label+"_upper")
+	var b strings.Builder
+	b.WriteString(rapid.SampledFrom([]string{"", " ", "\t"}).Draw(t, label+"_lpad"))
+	for i, r := range provider {
+		if upper[i] {
+			r = unicode.ToUpper(r)
+		}
+		b.WriteRune(r)
+	}
+	b.WriteString(rapid.SampledFrom([]string{"", " ", "\t "}).Draw(t, label+"_rpad"))
+	return b.String()
+}
+
 func TestPropConfigEnvProviderSwitchSecurity(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	rapid.Check(t, func(rt *rapid.T) {
 		clearConfigEnv(t)
 
-		fileProv := rapid.SampledFrom(allProviders).Draw(rt, "file_provider")
-		envProv := rapid.SampledFrom(allProviders).Draw(rt, "env_provider")
+		// An omitted file provider defaults to anthropic.
+		fileProv := rapid.SampledFrom(append([]string{""}, allProviders...)).Draw(rt, "file_provider")
+		wantFileProv := fileProv
+		if wantFileProv == "" {
+			wantFileProv = ProviderAnthropic
+		}
 		fileModel := "file-model-" + rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, "file_model")
 		fileBaseURL := genValidHTTPURL(rt)
 
-		setEnvModel := rapid.Bool().Draw(rt, "set_env_model")
-		setEnvBaseURL := rapid.Bool().Draw(rt, "set_env_base_url")
-		envModel := "env-model-" + rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, "env_model")
-		envBaseURL := genValidHTTPURL(rt)
-
-		tomlText := fmt.Sprintf("[agent]\nprovider = %q\nmodel = %q\nbase_url = %q\n", fileProv, fileModel, fileBaseURL)
+		var tomlText strings.Builder
+		tomlText.WriteString("[agent]\n")
+		if fileProv != "" {
+			fmt.Fprintf(&tomlText, "provider = %q\n", genProviderSpelling(rt, "file_spelling", fileProv))
+		}
+		fmt.Fprintf(&tomlText, "model = %q\nbase_url = %q\n", fileModel, fileBaseURL)
 		path := filepath.Join(tmpDir, "provider.toml")
-		if err := os.WriteFile(path, []byte(tomlText), 0o600); err != nil {
+		if err := os.WriteFile(path, []byte(tomlText.String()), 0o600); err != nil {
 			rt.Fatalf("write toml: %v", err)
 		}
 
-		t.Setenv("THIMBLE_AGENT_PROVIDER", envProv)
+		// A blank override must leave the file's provider in effect.
+		wantProv := wantFileProv
+		switch rapid.IntRange(0, 2).Draw(rt, "env_provider_kind") {
+		case 0: // unset
+		case 1:
+			t.Setenv("THIMBLE_AGENT_PROVIDER", rapid.SampledFrom([]string{"", "   ", "\t"}).Draw(rt, "blank_env_provider"))
+		default:
+			wantProv = rapid.SampledFrom(allProviders).Draw(rt, "env_provider")
+			t.Setenv("THIMBLE_AGENT_PROVIDER", genProviderSpelling(rt, "env_spelling", wantProv))
+		}
+
+		envModel := "env-model-" + rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, "env_model")
+		envBaseURL := genValidHTTPURL(rt)
+		setEnvModel := rapid.Bool().Draw(rt, "set_env_model")
+		setEnvBaseURL := rapid.Bool().Draw(rt, "set_env_base_url")
 		if setEnvModel {
 			t.Setenv("THIMBLE_AGENT_MODEL", envModel)
 		}
@@ -810,50 +866,131 @@ func TestPropConfigEnvProviderSwitchSecurity(t *testing.T) {
 			t.Setenv("THIMBLE_AGENT_BASE_URL", envBaseURL)
 		}
 
-		loaded, err := Load(viper.New(), path)
-		if err != nil {
-			rt.Fatalf("Load() failed: %v", err)
+		// Switching providers MUST NOT inherit the file's model or base_url.
+		wantModel, wantBaseURL := fileModel, strings.TrimRight(fileBaseURL, "/")
+		if wantProv != wantFileProv {
+			wantModel, wantBaseURL = oracleDefaultModel(wantProv), ""
 		}
-		if err := loaded.Validate(); err != nil {
-			rt.Fatalf("Validate() failed: %v", err)
+		if setEnvModel {
+			wantModel = envModel
+		}
+		if setEnvBaseURL {
+			wantBaseURL = strings.TrimRight(envBaseURL, "/")
 		}
 
-		if loaded.Agent.Provider != envProv {
-			rt.Fatalf("provider = %q, want %q", loaded.Agent.Provider, envProv)
-		}
-
-		if envProv != fileProv {
-			// Switching providers MUST NOT inherit file's model or base_url.
-			wantModel := oracleDefaultModel(envProv)
-			if setEnvModel {
-				wantModel = envModel
+		// A reused Viper already has AutomaticEnv active on the second Load.
+		v := viper.New()
+		for pass := range 2 {
+			loaded, err := Load(v, path)
+			if err != nil {
+				rt.Fatalf("pass %d: Load() failed: %v", pass, err)
 			}
-			wantBaseURL := ""
-			if setEnvBaseURL {
-				wantBaseURL = strings.TrimRight(envBaseURL, "/")
+			if err := loaded.Validate(); err != nil {
+				rt.Fatalf("pass %d: Validate() failed: %v", pass, err)
 			}
-			if loaded.Agent.Model != wantModel {
-				rt.Fatalf("switched %s->%s: model=%q, want %q", fileProv, envProv, loaded.Agent.Model, wantModel)
-			}
-			if loaded.Agent.BaseURL != wantBaseURL {
-				rt.Fatalf("switched %s->%s: base_url=%q, want %q (leaked fileBaseURL=%q)",
-					fileProv, envProv, loaded.Agent.BaseURL, wantBaseURL, fileBaseURL)
-			}
-		} else {
-			// Same provider preserves file values unless overridden by env.
-			wantModel := fileModel
-			if setEnvModel {
-				wantModel = envModel
-			}
-			wantBaseURL := strings.TrimRight(fileBaseURL, "/")
-			if setEnvBaseURL {
-				wantBaseURL = strings.TrimRight(envBaseURL, "/")
+			if loaded.Agent.Provider != wantProv {
+				rt.Fatalf("pass %d: provider = %q, want %q", pass, loaded.Agent.Provider, wantProv)
 			}
 			if loaded.Agent.Model != wantModel || loaded.Agent.BaseURL != wantBaseURL {
-				rt.Fatalf("same provider %s: got model=%q base=%q, want model=%q base=%q",
-					envProv, loaded.Agent.Model, loaded.Agent.BaseURL, wantModel, wantBaseURL)
+				rt.Fatalf("pass %d: file %s -> effective %s: got model=%q base=%q, want model=%q base=%q",
+					pass, wantFileProv, wantProv, loaded.Agent.Model, loaded.Agent.BaseURL, wantModel, wantBaseURL)
 			}
 		}
+	})
+}
+
+func TestPropConfigLimitBoundaries(t *testing.T) {
+	cfg := DefaultConfig()
+	check := func(name string, mutate func(*Config), wantOK bool) {
+		t.Helper()
+		c := cfg
+		mutate(&c)
+		if err := c.Validate(); (err == nil) != wantOK {
+			t.Fatalf("%s: Validate() err = %v, want ok=%t", name, err, wantOK)
+		}
+	}
+
+	check("max retention", func(c *Config) { c.Daemon.RetentionDays = MaxRetentionDays }, true)
+	check("retention successor", func(c *Config) { c.Daemon.RetentionDays = MaxRetentionDays + 1 }, false)
+	cutoff := time.Now().UTC().AddDate(0, 0, -MaxRetentionDays)
+	if cutoff.Year() < 1 || !cutoff.Before(time.Now()) {
+		t.Fatalf("MaxRetentionDays cutoff %v is not a past positive-year date", cutoff)
+	}
+
+	if strconv.IntSize == 64 {
+		limit := int(MaxWorkspaceMBLimit)
+		check("max workspace", func(c *Config) { c.Daemon.MaxWorkspaceMB = limit }, true)
+		check("workspace successor", func(c *Config) { c.Daemon.MaxWorkspaceMB = limit + 1 }, false)
+		check("workspace MaxInt", func(c *Config) { c.Daemon.MaxWorkspaceMB = math.MaxInt }, false)
+	} else {
+		// Every non-negative 32-bit int is within MaxWorkspaceMBLimit.
+		check("workspace MaxInt", func(c *Config) { c.Daemon.MaxWorkspaceMB = math.MaxInt }, true)
+	}
+}
+
+func TestPropConfigMaxWorkspaceBytesNeverWraps(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		mb := rapid.Int().Draw(t, "max_workspace_mb")
+		got := DaemonConfig{MaxWorkspaceMB: mb}.MaxWorkspaceBytes()
+		want := new(big.Int).Lsh(big.NewInt(int64(mb)), 20)
+		switch {
+		case mb <= 0:
+			want.SetInt64(0)
+		case !want.IsInt64():
+			want.SetInt64(math.MaxInt64)
+		}
+		if got != want.Int64() {
+			t.Fatalf("MaxWorkspaceBytes(%d) = %d, want %d", mb, got, want.Int64())
+		}
+	})
+}
+
+func TestPropConfigStrictNumericDecoding(t *testing.T) {
+	clearConfigEnv(t)
+	path := filepath.Join(t.TempDir(), "numbers.toml")
+	load := func(t *rapid.T, toml string) (*Config, error) {
+		if err := os.WriteFile(path, []byte(toml), 0o600); err != nil {
+			t.Fatalf("write toml: %v", err)
+		}
+		return Load(viper.New(), path)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		// TOML values weak decoding would wrap or truncate must be rejected.
+		bad := rapid.SampledFrom([]string{
+			"[jetstream]\nstart_cursor = -1\n",
+			"[jetstream]\nstart_cursor = 1.9\n",
+			"[jetstream]\nstart_cursor = -0.5\n",
+			"[jetstream]\nstart_cursor = 1e30\n",
+			"[daemon]\nconcurrency = 2.5\n",
+			"[daemon]\nretention_days = -1.5\n",
+			"[daemon]\nmax_workspace_mb = 1e300\n",
+			"[agent]\nmax_tokens = inf\n",
+			"[agent]\nmax_turns = nan\n",
+		}).Draw(rt, "bad_toml")
+		if _, err := load(rt, bad); err == nil {
+			rt.Fatalf("Load accepted lossy numeric TOML %q", bad)
+		}
+
+		// Integral floats and in-range integers still decode exactly.
+		cursor := rapid.Uint64Range(0, 1<<53).Draw(rt, "toml_cursor")
+		cfg, err := load(rt, fmt.Sprintf("[jetstream]\nstart_cursor = %d.0\n[daemon]\nconcurrency = %d\n", cursor, cursor%32+1))
+		if err != nil || cfg.Jetstream.StartCursor != cursor || cfg.Daemon.Concurrency != int(cursor%32+1) {
+			rt.Fatalf("Load(start_cursor = %d.0) = %+v, %v", cursor, cfg, err)
+		}
+
+		// Env strings keep full-range strconv parsing.
+		envCursor := rapid.Uint64().Draw(rt, "env_cursor")
+		t.Setenv("THIMBLE_JETSTREAM_START_CURSOR", strconv.FormatUint(envCursor, 10))
+		cfg, err = load(rt, "[jetstream]\nstart_cursor = 1\n")
+		if err != nil || cfg.Jetstream.StartCursor != envCursor {
+			rt.Fatalf("env start_cursor %d: got %+v, %v", envCursor, cfg, err)
+		}
+		t.Setenv("THIMBLE_JETSTREAM_START_CURSOR", "-1")
+		if _, err := load(rt, ""); err == nil {
+			rt.Fatal("Load accepted negative env start_cursor")
+		}
+		_ = os.Unsetenv("THIMBLE_JETSTREAM_START_CURSOR")
 	})
 }
 

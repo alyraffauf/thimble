@@ -2,34 +2,24 @@ package metrics
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 	"pgregory.net/rapid"
 )
-
-// --- Independent Prometheus Text Exposition Parser ---
-// Parses standard text/plain; version=0.0.4 output from scratch without sharing
-// any code with prometheus/client_golang.
-
-type parsedSample struct {
-	name   string
-	labels map[string]string
-	value  float64
-}
-
-type parsedExposition struct {
-	help    map[string]string
-	typ     map[string]string
-	samples map[string]parsedSample // canonical key -> sample
-}
 
 func canonicalSampleKey(name string, labels map[string]string) string {
 	if len(labels) == 0 {
@@ -55,127 +45,95 @@ func canonicalSampleKey(name string, labels map[string]string) string {
 	return b.String()
 }
 
-func parsePrometheusText(body string) (*parsedExposition, error) {
-	exp := &parsedExposition{
-		help:    make(map[string]string),
-		typ:     make(map[string]string),
-		samples: make(map[string]parsedSample),
+// wantFamilyTypes lists every thimble_* metric family with its exposition type.
+var wantFamilyTypes = map[string]dto.MetricType{
+	"thimble_build_info":                         dto.MetricType_GAUGE,
+	"thimble_up":                                 dto.MetricType_GAUGE,
+	"thimble_jetstream_connected":                dto.MetricType_GAUGE,
+	"thimble_jetstream_batches_total":            dto.MetricType_COUNTER,
+	"thimble_jetstream_errors_total":             dto.MetricType_COUNTER,
+	"thimble_jetstream_events_total":             dto.MetricType_COUNTER,
+	"thimble_jetstream_cursor":                   dto.MetricType_GAUGE,
+	"thimble_jetstream_lag_seconds":              dto.MetricType_GAUGE,
+	"thimble_review_queue_depth":                 dto.MetricType_GAUGE,
+	"thimble_reviews_in_flight":                  dto.MetricType_GAUGE,
+	"thimble_review_queue_rejected_total":        dto.MetricType_COUNTER,
+	"thimble_reviews_total":                      dto.MetricType_COUNTER,
+	"thimble_review_duration_seconds":            dto.MetricType_HISTOGRAM,
+	"thimble_review_turns":                       dto.MetricType_HISTOGRAM,
+	"thimble_review_sessions_resumed_total":      dto.MetricType_COUNTER,
+	"thimble_comments_posted_total":              dto.MetricType_COUNTER,
+	"thimble_llm_tokens_total":                   dto.MetricType_COUNTER,
+	"thimble_llm_requests_total":                 dto.MetricType_COUNTER,
+	"thimble_llm_request_duration_seconds":       dto.MetricType_HISTOGRAM,
+	"thimble_agent_tool_calls_total":             dto.MetricType_COUNTER,
+	"thimble_workspace_prepare_duration_seconds": dto.MetricType_HISTOGRAM,
+	"thimble_workspace_pruned_total":             dto.MetricType_COUNTER,
+	"thimble_workspace_bytes_reclaimed_total":    dto.MetricType_COUNTER,
+	"thimble_retention_pruned_rows_total":        dto.MetricType_COUNTER,
+	"thimble_attestations_retried_total":         dto.MetricType_COUNTER,
+	"thimble_attestations_pending":               dto.MetricType_GAUGE,
+}
+
+// scrapeThimbleSamples parses a text exposition with the Prometheus parser and
+// flattens every thimble_* family into canonical sample keys, checking family
+// types, HELP text, label hygiene, and that no label set repeats in a family.
+func scrapeThimbleSamples(t *rapid.T, body string) map[string]float64 {
+	parser := expfmt.NewTextParser(model.UTF8Validation)
+	families, err := parser.TextToMetricFamilies(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("parse exposition: %v\nbody:\n%s", err, body)
 	}
-	lines := strings.Split(body, "\n")
-	for lineNo, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "# HELP ") {
-			rest := strings.TrimPrefix(line, "# HELP ")
-			name, desc, ok := strings.Cut(rest, " ")
-			if !ok {
-				return nil, fmt.Errorf("line %d: malformed HELP: %q", lineNo+1, line)
-			}
-			exp.help[name] = desc
-			continue
-		}
-		if strings.HasPrefix(line, "# TYPE ") {
-			rest := strings.TrimPrefix(line, "# TYPE ")
-			name, mtype, ok := strings.Cut(rest, " ")
-			if !ok {
-				return nil, fmt.Errorf("line %d: malformed TYPE: %q", lineNo+1, line)
-			}
-			exp.typ[name] = mtype
-			continue
-		}
-		if strings.HasPrefix(line, "#") {
-			continue
-		}
 
-		// Parse sample: metric_name[{k="v",...}] value [timestamp]
-		var name string
-		labels := make(map[string]string)
-		var valPart string
-
-		braceIdx := strings.IndexByte(line, '{')
-		spaceIdx := strings.IndexByte(line, ' ')
-		if braceIdx != -1 && (spaceIdx == -1 || braceIdx < spaceIdx) {
-			name = line[:braceIdx]
-			// Scan label list handling backslash-escaped quotes inside label values.
-			i := braceIdx + 1
-			for i < len(line) && line[i] != '}' {
-				for i < len(line) && (line[i] == ' ' || line[i] == ',') {
-					i++
-				}
-				if i < len(line) && line[i] == '}' {
-					break
-				}
-				eq := strings.IndexByte(line[i:], '=')
-				if eq == -1 {
-					return nil, fmt.Errorf("line %d: missing '=' in labels: %q", lineNo+1, line)
-				}
-				k := line[i : i+eq]
-				i += eq + 1
-				if i >= len(line) || line[i] != '"' {
-					return nil, fmt.Errorf("line %d: expected '\"' for label %q: %q", lineNo+1, k, line)
-				}
-				i++ // skip opening quote
-				var val strings.Builder
-				closed := false
-				for i < len(line) {
-					ch := line[i]
-					i++
-					if ch == '\\' {
-						if i >= len(line) {
-							return nil, fmt.Errorf("line %d: dangling escape in label %q", lineNo+1, k)
-						}
-						esc := line[i]
-						i++
-						switch esc {
-						case 'n':
-							val.WriteByte('\n')
-						case '"':
-							val.WriteByte('"')
-						case '\\':
-							val.WriteByte('\\')
-						default:
-							val.WriteByte('\\')
-							val.WriteByte(esc)
-						}
-						continue
-					}
-					if ch == '"' {
-						closed = true
-						break
-					}
-					val.WriteByte(ch)
-				}
-				if !closed {
-					return nil, fmt.Errorf("line %d: unclosed quote for label %q", lineNo+1, k)
-				}
-				labels[k] = val.String()
-			}
-			if i >= len(line) || line[i] != '}' {
-				return nil, fmt.Errorf("line %d: missing closing '}': %q", lineNo+1, line)
-			}
-			valPart = strings.TrimSpace(line[i+1:])
-		} else {
-			if spaceIdx == -1 {
-				return nil, fmt.Errorf("line %d: missing sample value: %q", lineNo+1, line)
-			}
-			name = line[:spaceIdx]
-			valPart = strings.TrimSpace(line[spaceIdx+1:])
+	samples := make(map[string]float64)
+	add := func(name string, labels map[string]string, v float64) {
+		k := canonicalSampleKey(name, labels)
+		if _, dup := samples[k]; dup {
+			t.Fatalf("duplicate label set in exposition: %s", k)
 		}
-
-		// Strip optional trailing timestamp if present.
-		if sp := strings.IndexByte(valPart, ' '); sp != -1 {
-			valPart = valPart[:sp]
-		}
-		v, err := strconv.ParseFloat(valPart, 64)
-		if err != nil {
-			return nil, fmt.Errorf("line %d: parse float %q: %w", lineNo+1, valPart, err)
-		}
-		key := canonicalSampleKey(name, labels)
-		exp.samples[key] = parsedSample{name: name, labels: labels, value: v}
+		samples[k] = v
 	}
-	return exp, nil
+	for name, fam := range families {
+		if !strings.HasPrefix(name, "thimble_") {
+			continue
+		}
+		wantType, ok := wantFamilyTypes[name]
+		if !ok {
+			t.Fatalf("unexpected metric family %q", name)
+		}
+		if fam.GetType() != wantType {
+			t.Fatalf("family %q type = %v, want %v", name, fam.GetType(), wantType)
+		}
+		if fam.GetHelp() == "" {
+			t.Fatalf("family %q has no HELP text", name)
+		}
+		for _, m := range fam.GetMetric() {
+			labels := make(map[string]string, len(m.GetLabel()))
+			for _, lp := range m.GetLabel() {
+				lv := lp.GetValue()
+				if lv == "" || strings.TrimSpace(lv) != lv || !utf8.ValidString(lv) {
+					t.Fatalf("family %q label %q has unnormalized value %q", name, lp.GetName(), lv)
+				}
+				labels[lp.GetName()] = lv
+			}
+			switch wantType {
+			case dto.MetricType_COUNTER:
+				add(name, labels, m.GetCounter().GetValue())
+			case dto.MetricType_GAUGE:
+				add(name, labels, m.GetGauge().GetValue())
+			case dto.MetricType_HISTOGRAM:
+				h := m.GetHistogram()
+				for _, bucket := range h.GetBucket() {
+					bl := maps.Clone(labels)
+					bl["le"] = strconv.FormatFloat(bucket.GetUpperBound(), 'g', -1, 64)
+					add(name+"_bucket", bl, float64(bucket.GetCumulativeCount()))
+				}
+				add(name+"_sum", labels, h.GetSampleSum())
+				add(name+"_count", labels, float64(h.GetSampleCount()))
+			}
+		}
+	}
+	return samples
 }
 
 // --- Independent Reference Model ---
@@ -205,12 +163,41 @@ func (h *refHistogram) observe(v float64) {
 	}
 }
 
+// labelCases pairs raw label inputs with their expected exposed values,
+// including invalid UTF-8 (each maximal invalid run becomes one U+FFFD).
+var labelCases = map[string]string{
+	"":                            "unknown",
+	"   ":                         "unknown",
+	"\t\n":                        "unknown",
+	"stream":                      "stream",
+	" fatal ":                     "fatal",
+	"anthropic":                   "anthropic",
+	"claude-sonnet":               "claude-sonnet",
+	"pull":                        "pull",
+	"review\"quoted\\slash\nline": "review\"quoted\\slash\nline",
+	"unicode-λ":                   "unicode-λ",
+	"bad-\xff-byte":               "bad-\uFFFD-byte",
+	" \xc3\x28 ":                  "\uFFFD(",
+	"\xff\xfe\xfd":                "\uFFFD",
+	"model\xe2\x82":               "model\uFFFD",
+}
+
+// versionCases pairs raw build versions with their expected build_info label.
+var versionCases = map[string]string{
+	"":                  "dev",
+	"   ":               "dev",
+	"v0.1.0":            "v0.1.0",
+	" 1.2.3-rc1 ":       "1.2.3-rc1",
+	"dev\"quote\\slash": "dev\"quote\\slash",
+	"v1\xff":            "v1\uFFFD",
+}
+
 func refNormLabel(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "unknown"
+	want, ok := labelCases[s]
+	if !ok {
+		panic(fmt.Sprintf("label %q has no expected value in labelCases", s))
 	}
-	return s
+	return want
 }
 
 func refStatus(ok bool) string {
@@ -248,13 +235,9 @@ type metricsSM struct {
 }
 
 func newMetricsSM(version string) *metricsSM {
-	ver := strings.TrimSpace(version)
-	if ver == "" {
-		ver = "dev"
-	}
 	return &metricsSM{
 		sut:        New(version),
-		version:    ver,
+		version:    versionCases[version],
 		counters:   make(map[string]float64),
 		histograms: make(map[string]*refHistogram),
 		histMeta: make(map[string]struct {
@@ -288,18 +271,7 @@ func (sm *metricsSM) observeHist(name string, labels map[string]string, buckets 
 }
 
 func genLabel() *rapid.Generator[string] {
-	return rapid.SampledFrom([]string{
-		"",
-		"   ",
-		"\t\n",
-		"stream",
-		" fatal ",
-		"anthropic",
-		"claude-sonnet",
-		"pull",
-		"review\"quoted\\slash\nline",
-		"unicode-λ",
-	})
+	return rapid.SampledFrom(slices.Sorted(maps.Keys(labelCases)))
 }
 
 func genDuration() *rapid.Generator[time.Duration] {
@@ -569,10 +541,7 @@ func (sm *metricsSM) verifyExposition(t *rapid.T) {
 		t.Fatalf("GET /metrics status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
 
-	exp, err := parsePrometheusText(rec.Body.String())
-	if err != nil {
-		t.Fatalf("parsePrometheusText failed: %v\nbody:\n%s", err, rec.Body.String())
-	}
+	gotThimble := scrapeThimbleSamples(t, rec.Body.String())
 
 	// Build exact expected map of ALL thimble_* samples.
 	want := make(map[string]float64)
@@ -616,35 +585,6 @@ func (sm *metricsSM) verifyExposition(t *rapid.T) {
 		want[canonicalSampleKey(meta.name+"_count", meta.labels)] = float64(h.total)
 	}
 
-	// Extract all rendered thimble_* samples and verify label hygiene & exact equality.
-	gotThimble := make(map[string]parsedSample)
-	for k, s := range exp.samples {
-		if !strings.HasPrefix(s.name, "thimble_") {
-			continue
-		}
-		gotThimble[k] = s
-		// Label hygiene: no empty label values and no leading/trailing whitespace.
-		for lk, lv := range s.labels {
-			if lv == "" {
-				t.Fatalf("empty label value for %s label %q", s.name, lk)
-			}
-			if strings.TrimSpace(lv) != lv {
-				t.Fatalf("untrimmed label value %q for %s label %q", lv, s.name, lk)
-			}
-		}
-		// Base metric family must have HELP and TYPE headers.
-		fam := s.name
-		fam = strings.TrimSuffix(fam, "_bucket")
-		fam = strings.TrimSuffix(fam, "_sum")
-		fam = strings.TrimSuffix(fam, "_count")
-		if _, ok := exp.help[fam]; !ok {
-			t.Fatalf("missing # HELP for metric family %q", fam)
-		}
-		if _, ok := exp.typ[fam]; !ok {
-			t.Fatalf("missing # TYPE for metric family %q", fam)
-		}
-	}
-
 	// Bidirectional exact comparison: every expected sample exists with matching value,
 	// and no unexpected thimble_* sample leaked into exposition.
 	for k, wantV := range want {
@@ -652,20 +592,20 @@ func (sm *metricsSM) verifyExposition(t *rapid.T) {
 		if !ok {
 			t.Fatalf("missing expected sample %s (want %v)", k, wantV)
 		}
-		if !approxEqual(got.value, wantV) {
-			t.Fatalf("sample %s = %v, want %v", k, got.value, wantV)
+		if !approxEqual(got, wantV) {
+			t.Fatalf("sample %s = %v, want %v", k, got, wantV)
 		}
 	}
 	for k, got := range gotThimble {
 		if _, ok := want[k]; !ok {
-			t.Fatalf("unexpected extra thimble sample %s = %v", k, got.value)
+			t.Fatalf("unexpected extra thimble sample %s = %v", k, got)
 		}
 	}
 }
 
 func TestPropMetrics_StateMachineExpositionOracle(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		version := rapid.SampledFrom([]string{"", "   ", "v0.1.0", " 1.2.3-rc1 ", "dev\"quote\\slash"}).Draw(t, "version")
+		version := rapid.SampledFrom(slices.Sorted(maps.Keys(versionCases))).Draw(t, "version")
 		sm := newMetricsSM(version)
 		t.Repeat(rapid.StateMachineActions(sm))
 		// Always verify full Prometheus HTTP exposition at the end of every trace.

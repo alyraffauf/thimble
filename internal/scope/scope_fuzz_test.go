@@ -16,6 +16,10 @@ func FuzzParseMentionCommand(f *testing.F) {
 	f.Add("> @thimble.bsky.social review", "thimble.bsky.social")
 	f.Add("`@thimble.bsky.social review`", "thimble.bsky.social")
 	f.Add("@thimble.bsky.social: /full", "")
+	f.Add("- ```\n  @thimble.bsky.social review\n  ```", "thimble.bsky.social")
+	f.Add("> quoted\n@thimble.bsky.social review", "thimble.bsky.social")
+	f.Add(" \t@thimble.bsky.social review", "thimble.bsky.social")
+	f.Add("<!--\n@thimble.bsky.social review\n-->", "thimble.bsky.social")
 
 	f.Fuzz(func(t *testing.T, text, botHandle string) {
 		var bots []string

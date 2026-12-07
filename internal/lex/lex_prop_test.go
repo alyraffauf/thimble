@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +200,28 @@ func genValidRepoDeclaration(t *rapid.T) *tangled.RepoDeclaration {
 	}
 }
 
+func genValidRecord(t *rapid.T) (string, cbg.CBORMarshaler) {
+	col := rapid.SampledFrom([]string{
+		CollectionTicket,
+		CollectionPatch,
+		CollectionComment,
+		CollectionRepoManifest,
+		CollectionRepoDeclaration,
+	}).Draw(t, "collection")
+	switch col {
+	case CollectionTicket:
+		return col, genValidTrackTicket(t)
+	case CollectionPatch:
+		return col, genValidReviewPatch(t)
+	case CollectionComment:
+		return col, genValidFeedComment(t)
+	case CollectionRepoManifest:
+		return col, genValidRepoManifest(t)
+	default:
+		return col, genValidRepoDeclaration(t)
+	}
+}
+
 func marshalStructToJSONAndCBOR(t *rapid.T, rec cbg.CBORMarshaler) ([]byte, map[string]any, []byte) {
 	t.Helper()
 	jsonBytes, err := json.Marshal(rec)
@@ -219,27 +243,7 @@ func TestPropValidRecordsJSONAndCBORRoundTripEquivalence(t *testing.T) {
 	v := mustValidator(t)
 
 	rapid.Check(t, func(t *rapid.T) {
-		col := rapid.SampledFrom([]string{
-			CollectionTicket,
-			CollectionPatch,
-			CollectionComment,
-			CollectionRepoManifest,
-			CollectionRepoDeclaration,
-		}).Draw(t, "collection")
-
-		var orig cbg.CBORMarshaler
-		switch col {
-		case CollectionTicket:
-			orig = genValidTrackTicket(t)
-		case CollectionPatch:
-			orig = genValidReviewPatch(t)
-		case CollectionComment:
-			orig = genValidFeedComment(t)
-		case CollectionRepoManifest:
-			orig = genValidRepoManifest(t)
-		case CollectionRepoDeclaration:
-			orig = genValidRepoDeclaration(t)
-		}
+		col, orig := genValidRecord(t)
 
 		jsonBytes, jsonMap, cborBytes := marshalStructToJSONAndCBOR(t, orig)
 
@@ -350,6 +354,98 @@ func TestPropLegacyFeedCommentWithoutSubjectType(t *testing.T) {
 		jCBOR, _ := json.Marshal(decCBOR)
 		if !bytes.Equal(jMap, jOrig) || !bytes.Equal(jCBOR, jOrig) {
 			t.Fatalf("legacy comment decode diverged:\n orig: %s\n map:  %s\n cbor: %s", jOrig, jMap, jCBOR)
+		}
+	})
+}
+
+// stringField addresses a string-valued key inside a decoded JSON object.
+type stringField struct {
+	obj map[string]any
+	key string
+}
+
+func collectStringFields(v any, out *[]stringField) {
+	switch v := v.(type) {
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			if _, ok := v[k].(string); ok {
+				*out = append(*out, stringField{obj: v, key: k})
+			} else {
+				collectStringFields(v[k], out)
+			}
+		}
+	case []any:
+		for _, e := range v {
+			collectStringFields(e, out)
+		}
+	}
+}
+
+// genCaseVariant flips the case of at least one ASCII letter in key.
+func genCaseVariant(t *rapid.T, key string) string {
+	var letters []int
+	for i := range len(key) {
+		if c := key[i] | 0x20; 'a' <= c && c <= 'z' {
+			letters = append(letters, i)
+		}
+	}
+	flips := rapid.SliceOfNDistinct(rapid.SampledFrom(letters), 1, -1, rapid.ID[int]).Draw(t, "flips")
+	b := []byte(key)
+	for _, i := range flips {
+		b[i] ^= 0x20
+	}
+	return string(b)
+}
+
+// Schema validation matches keys exactly, so decoding must ignore keys that
+// differ from a schema field only by case instead of letting them override
+// the validated value, at the top level and inside nested objects.
+func TestPropCaseVariantKeyAliasesIgnored(t *testing.T) {
+	v := mustValidator(t)
+
+	rapid.Check(t, func(t *rapid.T) {
+		col, orig := genValidRecord(t)
+		_, jsonMap, _ := marshalStructToJSONAndCBOR(t, orig)
+		want, _ := json.Marshal(orig)
+
+		var fields []stringField
+		collectStringFields(jsonMap, &fields)
+		for i := range rapid.IntRange(1, 4).Draw(t, "n_aliases") {
+			f := rapid.SampledFrom(fields).Draw(t, fmt.Sprintf("alias_field_%d", i))
+			alias := genCaseVariant(t, f.key)
+			if _, exists := f.obj[alias]; !exists {
+				f.obj[alias] = "alias-" + f.obj[f.key].(string)
+			}
+		}
+
+		mutated, err := json.Marshal(jsonMap)
+		if err != nil {
+			t.Fatalf("marshal aliased json: %v", err)
+		}
+		atMap, err := atdata.UnmarshalJSON(mutated)
+		if err != nil {
+			t.Fatalf("atdata.UnmarshalJSON: %v", err)
+		}
+		mutatedCBOR, err := atdata.MarshalCBOR(atMap)
+		if err != nil {
+			t.Fatalf("atdata.MarshalCBOR: %v", err)
+		}
+
+		for _, path := range []struct {
+			name   string
+			decode func() (any, error)
+		}{
+			{"json", func() (any, error) { return v.DecodeJSON(col, mutated) }},
+			{"map", func() (any, error) { return v.DecodeRecord(col, nil, jsonMap) }},
+			{"cbor", func() (any, error) { return v.DecodeRecord(col, mutatedCBOR, nil) }},
+		} {
+			got, err := path.decode()
+			if err != nil {
+				t.Fatalf("%s decode of aliased %s failed: %v\ninput=%s", path.name, col, err, mutated)
+			}
+			if j, _ := json.Marshal(got); !bytes.Equal(j, want) {
+				t.Fatalf("%s decode honored a case-variant alias:\n got:  %s\n want: %s\ninput=%s", path.name, j, want, mutated)
+			}
 		}
 	})
 }

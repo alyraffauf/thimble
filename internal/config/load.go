@@ -3,12 +3,15 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/go-viper/mapstructure/v2"
@@ -94,10 +97,14 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 		}
 	}
 
-	// Capture the file's agent.provider before enabling THIMBLE_ env overrides
-	// so switching provider via THIMBLE_AGENT_PROVIDER cannot inherit another
-	// provider's base_url or model (e.g. leaking Codex tokens to a local OpenAI server).
-	fileProvider := strings.ToLower(strings.TrimSpace(v.GetString("agent.provider")))
+	// Read the file's agent.provider without consulting THIMBLE_ env overrides
+	// (which may already be active on a reused v) so switching provider via
+	// THIMBLE_AGENT_PROVIDER cannot inherit another provider's base_url or model
+	// (e.g. leaking Codex tokens to a local OpenAI server).
+	fileProvider, err := configFileProvider(v.ConfigFileUsed())
+	if err != nil {
+		return nil, err
+	}
 
 	v.SetEnvPrefix("THIMBLE")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
@@ -107,6 +114,7 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 	decodeHook := mapstructure.ComposeDecodeHookFunc(
 		mapstructure.StringToTimeDurationHookFunc(),
 		mapstructure.StringToSliceHookFunc(","),
+		strictIntegerHook,
 	)
 	if err := v.Unmarshal(&cfg, viper.DecodeHook(decodeHook)); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
@@ -124,22 +132,14 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 		cfg.Jetstream.APIKey = key
 	}
 
-	if envProvider, ok := os.LookupEnv("THIMBLE_AGENT_PROVIDER"); ok {
-		nextProvider := strings.ToLower(strings.TrimSpace(envProvider))
-		if nextProvider != "" && nextProvider != fileProvider {
-			envModel, hasEnvModel := os.LookupEnv("THIMBLE_AGENT_MODEL")
-			envBaseURL, hasEnvBaseURL := os.LookupEnv("THIMBLE_AGENT_BASE_URL")
-			if !hasEnvModel {
-				cfg.Agent.Model = ""
-			} else {
-				cfg.Agent.Model = envModel
-			}
-			if !hasEnvBaseURL {
-				cfg.Agent.BaseURL = ""
-			} else {
-				cfg.Agent.BaseURL = envBaseURL
-			}
-		}
+	provider := fileProvider
+	if override := normalizeProvider(os.Getenv("THIMBLE_AGENT_PROVIDER")); override != "" {
+		provider = override
+	}
+	cfg.Agent.Provider = provider
+	if provider != fileProvider {
+		cfg.Agent.Model = os.Getenv("THIMBLE_AGENT_MODEL")
+		cfg.Agent.BaseURL = os.Getenv("THIMBLE_AGENT_BASE_URL")
 	}
 
 	explicitDataDir := strings.TrimSpace(cfg.Daemon.DataDir) != ""
@@ -147,11 +147,74 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 	return &cfg, nil
 }
 
+// configFileProvider returns the normalized agent.provider from the config file
+// at path alone (ignoring env and flags), defaulting to anthropic.
+func configFileProvider(path string) (string, error) {
+	var provider string
+	if path != "" {
+		fv := viper.New()
+		fv.SetConfigFile(path)
+		if filepath.Ext(path) == "" {
+			fv.SetConfigType("toml")
+		}
+		if err := fv.ReadInConfig(); err != nil {
+			return "", fmt.Errorf("read config %q: %w", path, err)
+		}
+		provider = normalizeProvider(fv.GetString("agent.provider"))
+	}
+	if provider == "" {
+		return ProviderAnthropic, nil
+	}
+	return provider, nil
+}
+
+func normalizeProvider(provider string) string {
+	return strings.ToLower(strings.TrimSpace(provider))
+}
+
+// strictIntegerHook rejects numeric config values that weak decoding would
+// silently wrap or truncate into an integer field: negative values for
+// unsigned fields, non-integral floats, and values outside the field's range.
+// Strings pass through to mapstructure's strconv-based parsing.
+func strictIntegerHook(_ reflect.Type, to reflect.Type, data any) (any, error) {
+	target := reflect.New(to).Elem()
+	signed := target.CanInt()
+	if !signed && !target.CanUint() {
+		return data, nil
+	}
+
+	var overflows bool
+	switch val := reflect.ValueOf(data); {
+	case val.CanInt():
+		i := val.Int()
+		overflows = signed && target.OverflowInt(i) || !signed && (i < 0 || target.OverflowUint(uint64(i)))
+	case val.CanUint():
+		u := val.Uint()
+		overflows = signed && (u > math.MaxInt64 || target.OverflowInt(int64(u))) || !signed && target.OverflowUint(u)
+	case val.CanFloat():
+		f := val.Float()
+		if f != math.Trunc(f) {
+			return nil, fmt.Errorf("cannot decode non-integral number %v into %s", f, to)
+		}
+		if signed {
+			overflows = f < -(1<<63) || f >= 1<<63 || target.OverflowInt(int64(f))
+		} else {
+			overflows = f < 0 || f >= 1<<64 || target.OverflowUint(uint64(f))
+		}
+	default:
+		return data, nil
+	}
+	if overflows {
+		return nil, fmt.Errorf("number %v is out of range for %s", data, to)
+	}
+	return data, nil
+}
+
 // ApplyProviderOverride applies a CLI provider override, clearing inherited
 // base_url and model from a previous provider unless explicitly supplied.
 func (c *Config) ApplyProviderOverride(provider, model, baseURL string) {
-	nextProvider := strings.ToLower(strings.TrimSpace(provider))
-	if nextProvider != "" && nextProvider != strings.ToLower(strings.TrimSpace(c.Agent.Provider)) {
+	nextProvider := normalizeProvider(provider)
+	if nextProvider != "" && nextProvider != normalizeProvider(c.Agent.Provider) {
 		c.Agent.Provider = nextProvider
 		if strings.TrimSpace(baseURL) == "" {
 			c.Agent.BaseURL = ""
@@ -202,7 +265,7 @@ func (c *Config) normalize(explicitDataDir bool) {
 
 	c.Tangled.AppViewURL = strings.TrimRight(strings.TrimSpace(c.Tangled.AppViewURL), "/")
 	c.Tangled.GitHost = strings.TrimRight(strings.TrimSpace(c.Tangled.GitHost), "/")
-	c.Agent.Provider = strings.ToLower(strings.TrimSpace(c.Agent.Provider))
+	c.Agent.Provider = normalizeProvider(c.Agent.Provider)
 	if c.Agent.Provider == "" {
 		c.Agent.Provider = ProviderAnthropic
 	}
@@ -251,13 +314,13 @@ func validateListenAddr(field, raw string) error {
 	if err != nil {
 		return fmt.Errorf("%s must be host:port, got %q: %w", field, raw, err)
 	}
-	if strings.TrimSpace(portStr) == "" {
+	if portStr == "" {
 		return fmt.Errorf("%s must include a port, got %q", field, raw)
 	}
-	if port, err := strconv.Atoi(portStr); err == nil {
-		if port < 0 || port > 65535 {
-			return fmt.Errorf("%s port must be between 0 and 65535, got %d", field, port)
-		}
+	// Base-10 ParseUint accepts only ASCII digits, rejecting signs, hex, and
+	// service names (which resolve differently per host).
+	if port, err := strconv.ParseUint(portStr, 10, 16); err != nil || port == 0 {
+		return fmt.Errorf("%s port must be between 1 and 65535, got %q", field, portStr)
 	}
 	return nil
 }
@@ -275,8 +338,8 @@ func (c *Config) Validate() error {
 	if c.Daemon.ShutdownTimeout < 0 {
 		errs = append(errs, fmt.Errorf("daemon.shutdown_timeout must be >= 0, got %s", c.Daemon.ShutdownTimeout))
 	}
-	if c.Daemon.RetentionDays < 0 {
-		errs = append(errs, fmt.Errorf("daemon.retention_days must be >= 0, got %d", c.Daemon.RetentionDays))
+	if c.Daemon.RetentionDays < 0 || c.Daemon.RetentionDays > MaxRetentionDays {
+		errs = append(errs, fmt.Errorf("daemon.retention_days must be between 0 and %d, got %d", MaxRetentionDays, c.Daemon.RetentionDays))
 	}
 	if c.Daemon.WorktreeTTL < 0 {
 		errs = append(errs, fmt.Errorf("daemon.worktree_ttl must be >= 0, got %s", c.Daemon.WorktreeTTL))
@@ -284,8 +347,8 @@ func (c *Config) Validate() error {
 	if c.Daemon.MirrorTTL < 0 {
 		errs = append(errs, fmt.Errorf("daemon.mirror_ttl must be >= 0, got %s", c.Daemon.MirrorTTL))
 	}
-	if c.Daemon.MaxWorkspaceMB < 0 {
-		errs = append(errs, fmt.Errorf("daemon.max_workspace_mb must be >= 0, got %d", c.Daemon.MaxWorkspaceMB))
+	if c.Daemon.MaxWorkspaceMB < 0 || int64(c.Daemon.MaxWorkspaceMB) > MaxWorkspaceMBLimit {
+		errs = append(errs, fmt.Errorf("daemon.max_workspace_mb must be between 0 and %d, got %d", MaxWorkspaceMBLimit, c.Daemon.MaxWorkspaceMB))
 	}
 	if err := validateListenAddr("daemon.health_addr", c.Daemon.HealthAddr); err != nil {
 		errs = append(errs, err)
@@ -348,11 +411,12 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("mentions.allowlist must not be empty when mentions.allowed_callers is allowlist"))
 	}
 
-	provider := strings.ToLower(strings.TrimSpace(c.Agent.Provider))
-	switch provider {
+	switch normalizeProvider(c.Agent.Provider) {
 	case ProviderAnthropic, ProviderOpenAI, ProviderOpenRouter, ProviderCodex:
 		if strings.TrimSpace(c.Agent.Model) == "" {
 			errs = append(errs, errors.New("agent.model must not be empty"))
+		} else if !utf8.ValidString(c.Agent.Model) {
+			errs = append(errs, fmt.Errorf("agent.model must be valid UTF-8, got %q", c.Agent.Model))
 		}
 		if strings.TrimSpace(c.Agent.BaseURL) != "" {
 			if err := validateHTTPURL("agent.base_url", c.Agent.BaseURL); err != nil {

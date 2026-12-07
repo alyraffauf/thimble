@@ -20,13 +20,15 @@ const (
 )
 
 // ParseMentionCommand extracts a recognized `@bot <command>` directive from
-// top-level Markdown comment text while ignoring fenced code blocks, multiline
-// inline code spans, indented code blocks, and blockquotes.
+// Markdown comment text. Only lines of top-level CommonMark paragraphs count,
+// so code (fenced, indented, or inline, at any nesting), block quotes
+// (including lazy continuation lines), lists, HTML blocks, and headings never
+// carry a directive.
 //
 // Only standalone single-word commands (`review`, `rereview`, `full`,
-// `walkthrough`, `pause`, `resume`, with optional leading `/`) at the start of
-// an unquoted line are recognized so freeform mentions, quotes, and prose never
-// invoke the bot or LLM.
+// `walkthrough`, `pause`, `resume`, with optional leading `/`) filling a whole
+// line indented at most three spaces are recognized, so freeform mentions,
+// quotes, and prose never invoke the bot or LLM.
 func ParseMentionCommand(text string, botHandles []string) MentionCommand {
 	normalizedBots := make(map[string]struct{}, len(botHandles))
 	for _, h := range botHandles {
@@ -35,18 +37,12 @@ func ParseMentionCommand(text string, botHandles []string) MentionCommand {
 		}
 	}
 
-	prose := markdown.StripCode(text)
-	for _, rawLine := range strings.Split(prose, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		// Ignore indented code blocks (4+ spaces or leading tab).
-		if isIndentedCode(line) {
-			continue
+	for _, line := range markdown.TopLevelParagraphLines(text) {
+		trimmed := strings.TrimLeft(line, " ")
+		if len(line)-len(trimmed) > 3 {
+			continue // paragraph continuation indented like code
 		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, ">") {
-			continue
-		}
-		rest, ok := leadingBotMention(trimmed, normalizedBots)
+		rest, ok := leadingBotMention(strings.TrimRight(trimmed, " \t"), normalizedBots)
 		if !ok {
 			continue
 		}
@@ -55,17 +51,6 @@ func ParseMentionCommand(text string, botHandles []string) MentionCommand {
 		}
 	}
 	return CommandNone
-}
-
-func isIndentedCode(line string) bool {
-	if strings.HasPrefix(line, "\t") {
-		return true
-	}
-	spaces := 0
-	for i := 0; i < len(line) && line[i] == ' '; i++ {
-		spaces++
-	}
-	return spaces >= 4
 }
 
 func leadingBotMention(line string, botHandles map[string]struct{}) (string, bool) {
