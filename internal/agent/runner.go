@@ -175,7 +175,8 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 	allTools := make([]Tool, 0, len(localTools)+10)
 	allTools = append(allTools, localTools...)
 	allTools = append(allTools, browseBox.tools()...)
-	allTools = append(allTools, submitBox.tool())
+	submitTool := submitBox.tool()
+	allTools = append(allTools, submitTool)
 
 	toolDefs := make([]llm.ToolDef, 0, len(allTools))
 	toolMap := make(map[string]ToolHandler, len(allTools))
@@ -205,6 +206,7 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		totalUsage llm.Usage
 		stopReason = llm.StopMaxTurns
 		nudged     bool
+		wrappingUp bool
 		turnsUsed  int
 	)
 
@@ -268,8 +270,26 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		return buildResult(), fmt.Errorf("agent turn %d (%s): %w", turnsUsed, r.provider.Name(), err)
 	}
 
-	for turn := 0; turn < maxTurns; turn++ {
+	for turn := 0; ; turn++ {
+		if turn >= maxTurns {
+			// The exploration budget is spent. If nothing has been posted
+			// yet, allow a few extra turns that can only post the review,
+			// so the work done so far reaches the pull request instead of
+			// being discarded.
+			if sub.status != submissionNone || turn >= maxTurns+wrapUpTurns {
+				break
+			}
+			if !wrappingUp {
+				wrappingUp = true
+				messages = appendUserText(messages, wrapUpText)
+			}
+		}
 		turnsUsed = turn + 1
+		turnTools, turnToolMap := toolDefs, toolMap
+		if wrappingUp {
+			turnTools = []llm.ToolDef{submitTool.Def}
+			turnToolMap = map[string]ToolHandler{submitTool.Def.Name: submitTool.Handler}
+		}
 		reqMessages, err := boundMessagesForRequest(messages, maxRequestHistoryBytes)
 		if err != nil {
 			return failTurn(err)
@@ -279,7 +299,7 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 			Model:           r.cfg.Model,
 			System:          systemPrompt,
 			Messages:        reqMessages,
-			Tools:           toolDefs,
+			Tools:           turnTools,
 			MaxTokens:       maxTokens,
 			SessionID:       sessionID,
 			ReasoningEffort: r.cfg.ReasoningEffort,
@@ -349,7 +369,7 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 				}
 
 				metricToolName := "unknown"
-				if _, known := toolMap[call.Name]; known {
+				if _, known := turnToolMap[call.Name]; known {
 					metricToolName = call.Name
 				}
 
@@ -364,7 +384,7 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 					continue
 				}
 
-				out, toolErr := executeValidatedTool(ctx, toolMap, call)
+				out, toolErr := executeValidatedTool(ctx, turnToolMap, call)
 				block := llm.ContentBlock{
 					Type:      llm.BlockToolResult,
 					ToolUseID: call.ID,
@@ -432,6 +452,7 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		"provider", r.provider.Name(),
 		"model", resolvedModel,
 		"turns", turnsUsed,
+		"wrapped_up", wrappingUp,
 		"resumed", resumed,
 		"input_tokens", totalUsage.InputTokens,
 		"output_tokens", totalUsage.OutputTokens,

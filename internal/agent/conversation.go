@@ -572,6 +572,27 @@ func serializedArrayBytes(sizes []int) int {
 
 const reviewNudgeText = "You have not posted your review yet. Call `comment_on_pull_request` now to post your review (or a brief confirmation if no substantive issues were found)."
 
+// wrapUpTurns is how many turns past max_turns the runner allows, with only
+// comment_on_pull_request available, when nothing has been posted yet.
+const wrapUpTurns = 2
+
+const wrapUpText = "You have used your turn budget for exploring this pull request, and only `comment_on_pull_request` is available now. Post your review with what you have verified so far. Do not report anything you have not checked, and say briefly which parts of the change you did not get to."
+
+// appendUserText adds text to the trailing user message (normally the latest
+// tool results) so the transcript keeps alternating roles and the note does
+// not become a new prompt boundary. It appends a user message otherwise.
+func appendUserText(messages []llm.Message, text string) []llm.Message {
+	block := llm.ContentBlock{Type: llm.BlockText, Text: text}
+	if n := len(messages); n > 0 && messages[n-1].Role == llm.RoleUser && hasToolResult(messages[n-1]) {
+		last := messages[n-1]
+		content := make([]llm.ContentBlock, 0, len(last.Content)+1)
+		content = append(content, last.Content...)
+		messages[n-1] = llm.Message{Role: last.Role, Content: append(content, block)}
+		return messages
+	}
+	return append(messages, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{block}})
+}
+
 func isNudgeMessage(m llm.Message) bool {
 	return m.Role == llm.RoleUser &&
 		len(m.Content) == 1 &&
