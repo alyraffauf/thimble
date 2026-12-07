@@ -335,27 +335,14 @@ func (m *SessionManager) doAuthenticated(ctx context.Context, fn func(*atclient.
 	if m.hasConfigPassword() {
 		return m.withSessionRetry(ctx, fn)
 	}
-	account, source, err := m.activeAccount()
+	account, source, unlock, err := m.lockActiveAccount(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNotAuthenticated) && m.account == "" {
 			return ErrNotConfigured
 		}
-		return err
-	}
-	unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
-	if err != nil {
 		return err
 	}
 	defer unlock()
-
-	// Re-resolve active account under lock in case it changed while waiting.
-	account, source, err = m.activeAccount()
-	if err != nil {
-		if errors.Is(err, ErrNotAuthenticated) && m.account == "" {
-			return ErrNotConfigured
-		}
-		return err
-	}
 
 	client, _, err := m.apiClientForAccountLocked(ctx, account, source, true)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -26,8 +27,27 @@ const (
 	maxPathInstructionBytes  = 4 * 1024
 	maxSymlinkTargetBytes    = 4 * 1024
 	lsTreeBatchSize          = 64
-	maxLSTreeBytes           = 256 * 1024
+
+	// maxGlobSegments caps the number of '/'-separated segments in a compiled
+	// pattern (after collapsing consecutive '**' segments).
+	maxGlobSegments = 64
+	// maxGlobMatchWork bounds the matcher work (one unit per pattern segment
+	// per path segment) spent by a single FilterPaths or MatchPathInstructions
+	// call, so a large PR combined with many patterns cannot pin a CPU.
+	maxGlobMatchWork = 1 << 25
+	// maxCandidateDirs and maxCandidateDepth bound the ancestor directories
+	// probed for AGENTS.md/CLAUDE.md files.
+	maxCandidateDirs  = 512
+	maxCandidateDepth = 32
 )
+
+// lsTreeByteLimit caps one ls-tree batch's output. It is a variable only so
+// tests can force truncation without building multi-megabyte trees.
+var lsTreeByteLimit = 256 * 1024
+
+// ErrMatchBudgetExceeded reports that glob matching stopped early because it
+// exhausted the per-call work budget.
+var ErrMatchBudgetExceeded = errors.New("glob matching work budget exceeded")
 
 // Config holds per-repository review settings parsed from .thimble.toml on the
 // target branch commit.
@@ -63,14 +83,35 @@ type Bundle struct {
 	Config       Config
 	Instructions []InstructionDoc
 	ConfigError  string
+	// Truncated reports that instruction discovery was incomplete (too many
+	// candidate directories, ls-tree output cap, or matcher budget), so some
+	// AGENTS.md/CLAUDE.md files or ignore rules may have been omitted.
+	Truncated bool
+	// Warnings explains each reason discovery or matching was incomplete.
+	Warnings []string
 }
 
 // CompiledGlob is a pre-parsed, validated glob pattern.
 type CompiledGlob struct {
-	raw        string
-	simple     bool // no '/' and no '**': matches either full path or basename
-	hasGlobStr bool // contains '**' segment
-	segs       []string
+	raw                 string
+	simple              bool // no '/' and no '**': matches either full path or basename
+	hasRecursiveSegment bool // contains a '**' segment
+	segments            []string
+}
+
+// parsedPath is a cleaned Git path split into segments once so it can be
+// matched against many patterns without re-parsing.
+type parsedPath struct {
+	cleaned  string
+	segments []string
+}
+
+func parsePath(filePath string) (parsedPath, bool) {
+	cleaned := cleanGitPath(filePath)
+	if cleaned == "" || cleaned == "." {
+		return parsedPath{}, false
+	}
+	return parsedPath{cleaned: cleaned, segments: strings.Split(cleaned, "/")}, true
 }
 
 // CompileGlob parses and validates a glob pattern once.
@@ -85,21 +126,32 @@ func CompileGlob(pattern string) (CompiledGlob, error) {
 		}
 		return CompiledGlob{raw: cleaned, simple: true}, nil
 	}
-	segs := strings.Split(cleaned, "/")
-	hasDoublestar := false
-	for _, seg := range segs {
+	rawSegments := strings.Split(cleaned, "/")
+	// Consecutive '**' segments are equivalent to a single '**'; collapsing
+	// them keeps the matcher's work proportional to meaningful segments.
+	segments := make([]string, 0, len(rawSegments))
+	hasRecursive := false
+	for _, seg := range rawSegments {
 		if seg == "**" {
-			hasDoublestar = true
+			hasRecursive = true
+			if len(segments) > 0 && segments[len(segments)-1] == "**" {
+				continue
+			}
+			segments = append(segments, seg)
 			continue
 		}
 		if _, err := path.Match(seg, "x"); err != nil {
 			return CompiledGlob{}, fmt.Errorf("invalid glob pattern %q: %w", pattern, err)
 		}
+		segments = append(segments, seg)
+	}
+	if len(segments) > maxGlobSegments {
+		return CompiledGlob{}, fmt.Errorf("glob pattern %q has more than %d segments", pattern, maxGlobSegments)
 	}
 	return CompiledGlob{
-		raw:        cleaned,
-		hasGlobStr: hasDoublestar,
-		segs:       segs,
+		raw:                 cleaned,
+		hasRecursiveSegment: hasRecursive,
+		segments:            segments,
 	}, nil
 }
 
@@ -107,31 +159,64 @@ func CompileGlob(pattern string) (CompiledGlob, error) {
 // Edge whitespace in filePath is preserved so filenames with leading/trailing
 // spaces are not altered.
 func (g CompiledGlob) Match(filePath string) bool {
-	cleaned := cleanGitPath(filePath)
-	if cleaned == "" || cleaned == "." {
+	p, ok := parsePath(filePath)
+	if !ok {
 		return false
 	}
+	return g.matchParsed(p)
+}
+
+// matchCost is the work charged against a matchBudget for matching p.
+func (g CompiledGlob) matchCost(p parsedPath) int64 {
 	if g.simple {
-		if ok, _ := path.Match(g.raw, cleaned); ok {
+		return 2
+	}
+	return int64(len(g.segments)) * int64(len(p.segments)+1)
+}
+
+func (g CompiledGlob) matchParsed(p parsedPath) bool {
+	if g.simple {
+		if ok, _ := path.Match(g.raw, p.cleaned); ok {
 			return true
 		}
-		ok, _ := path.Match(g.raw, path.Base(cleaned))
+		ok, _ := path.Match(g.raw, path.Base(p.cleaned))
 		return ok
 	}
-	fSegs := strings.Split(cleaned, "/")
-	if !g.hasGlobStr {
-		if len(g.segs) != len(fSegs) {
+	if !g.hasRecursiveSegment {
+		if len(g.segments) != len(p.segments) {
 			return false
 		}
-		for i := range g.segs {
-			ok, _ := path.Match(g.segs[i], fSegs[i])
+		for i := range g.segments {
+			ok, _ := path.Match(g.segments[i], p.segments[i])
 			if !ok {
 				return false
 			}
 		}
 		return true
 	}
-	return matchSegmentsRolling(g.segs, fSegs)
+	return matchSegmentsRolling(g.segments, p.segments)
+}
+
+// matchBudget meters matcher work for one FilterPaths or
+// MatchPathInstructions call.
+type matchBudget struct {
+	remaining int64
+}
+
+func newMatchBudget() *matchBudget {
+	return &matchBudget{remaining: maxGlobMatchWork}
+}
+
+// match reports whether g matches p, or ok=false when the budget cannot pay
+// for the attempt.
+func (b *matchBudget) match(g CompiledGlob, p parsedPath) (matched, ok bool) {
+	cost := g.matchCost(p)
+	if cost > b.remaining {
+		b.remaining = 0
+		return false, false
+	}
+	b.remaining -= cost
+	return g.matchParsed(p), true
 }
 
 func cleanGitPath(p string) string {
@@ -235,24 +320,31 @@ func MatchGlob(pattern, filePath string) bool {
 }
 
 // FilterPaths splits filePaths into included and ignored lists according to
-// ignorePatterns, compiling each pattern once.
-func FilterPaths(filePaths, ignorePatterns []string) (included, ignored []string) {
-	if len(ignorePatterns) == 0 {
-		return append([]string(nil), filePaths...), nil
-	}
-	compiled := make([]CompiledGlob, 0, len(ignorePatterns))
-	for _, pat := range ignorePatterns {
-		if cg, err := CompileGlob(pat); err == nil {
-			compiled = append(compiled, cg)
-		}
-	}
+// ignorePatterns, compiling each pattern and parsing each path once.
+//
+// Matching is bounded by a work budget. When it runs out, FilterPaths stops
+// matching, keeps every not-yet-classified path in included (so the review
+// sees more files, never fewer), and returns ErrMatchBudgetExceeded.
+func FilterPaths(filePaths, ignorePatterns []string) (included, ignored []string, err error) {
+	compiled := compilePatterns(ignorePatterns)
 	if len(compiled) == 0 {
-		return append([]string(nil), filePaths...), nil
+		return append([]string(nil), filePaths...), nil, nil
 	}
-	for _, fp := range filePaths {
+	budget := newMatchBudget()
+	for i, fp := range filePaths {
+		p, ok := parsePath(fp)
+		if !ok {
+			included = append(included, fp)
+			continue
+		}
 		matched := false
 		for _, cg := range compiled {
-			if cg.Match(fp) {
+			hit, paid := budget.match(cg, p)
+			if !paid {
+				included = append(included, filePaths[i:]...)
+				return included, ignored, fmt.Errorf("ignore_paths: %w after %d of %d files", ErrMatchBudgetExceeded, i, len(filePaths))
+			}
+			if hit {
 				matched = true
 				break
 			}
@@ -263,24 +355,51 @@ func FilterPaths(filePaths, ignorePatterns []string) (included, ignored []string
 			included = append(included, fp)
 		}
 	}
-	return included, ignored
+	return included, ignored, nil
+}
+
+func compilePatterns(patterns []string) []CompiledGlob {
+	compiled := make([]CompiledGlob, 0, len(patterns))
+	for _, pat := range patterns {
+		if cg, err := CompileGlob(pat); err == nil {
+			compiled = append(compiled, cg)
+		}
+	}
+	return compiled
 }
 
 // MatchPathInstructions returns all path_instructions rules that match at least
-// one file in changedFiles, compiling each rule pattern once.
-func MatchPathInstructions(rules []PathInstruction, changedFiles []string) []MatchedPathInstruction {
+// one file in changedFiles, compiling each rule pattern and parsing each path
+// once.
+//
+// Matching is bounded by a work budget. When it runs out, the rules matched so
+// far are returned together with ErrMatchBudgetExceeded.
+func MatchPathInstructions(rules []PathInstruction, changedFiles []string) ([]MatchedPathInstruction, error) {
 	if len(rules) == 0 || len(changedFiles) == 0 {
-		return nil
+		return nil, nil
 	}
+	parsed := make([]parsedPath, len(changedFiles))
+	valid := make([]bool, len(changedFiles))
+	for i, fp := range changedFiles {
+		parsed[i], valid[i] = parsePath(fp)
+	}
+	budget := newMatchBudget()
 	var out []MatchedPathInstruction
-	for _, rule := range rules {
+	for ruleIdx, rule := range rules {
 		cg, err := CompileGlob(rule.Path)
 		if err != nil {
 			continue
 		}
 		var matched []string
-		for _, fp := range changedFiles {
-			if cg.Match(fp) {
+		for i, fp := range changedFiles {
+			if !valid[i] {
+				continue
+			}
+			hit, paid := budget.match(cg, parsed[i])
+			if !paid {
+				return out, fmt.Errorf("path_instructions: %w after %d of %d rules", ErrMatchBudgetExceeded, ruleIdx, len(rules))
+			}
+			if hit {
 				matched = append(matched, fp)
 			}
 		}
@@ -292,19 +411,37 @@ func MatchPathInstructions(rules []PathInstruction, changedFiles []string) []Mat
 			})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // CandidateInstructionPaths returns the ordered list of AGENTS.md and CLAUDE.md
 // paths to inspect in the target commit: root files first, followed by ancestor
 // directories of changedFiles from shallowest to deepest.
-func CandidateInstructionPaths(changedFiles []string) []string {
-	candidates := []string{"AGENTS.md", "CLAUDE.md"}
+//
+// Only ancestors up to maxCandidateDepth segments deep are considered, and at
+// most maxCandidateDirs directories (the shallowest, then lexically first) are
+// returned. truncated reports whether either bound dropped a directory.
+func CandidateInstructionPaths(changedFiles []string) (candidates []string, truncated bool) {
+	candidates = []string{"AGENTS.md", "CLAUDE.md"}
 	dirSet := make(map[string]struct{})
 	var dirs []string
 	for _, fp := range changedFiles {
 		clean := cleanGitPath(fp)
-		for dir := path.Dir(clean); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
+		depth := 0
+		for i := 0; i < len(clean); i++ {
+			if clean[i] != '/' {
+				continue
+			}
+			dir := clean[:i]
+			if dir == "" || dir == "." {
+				// A leading '/' produces no ancestor directory.
+				continue
+			}
+			depth++
+			if depth > maxCandidateDepth {
+				truncated = true
+				break
+			}
 			if _, ok := dirSet[dir]; !ok {
 				dirSet[dir] = struct{}{}
 				dirs = append(dirs, dir)
@@ -319,10 +456,14 @@ func CandidateInstructionPaths(changedFiles []string) []string {
 		}
 		return strings.Compare(a, b)
 	})
+	if len(dirs) > maxCandidateDirs {
+		dirs = dirs[:maxCandidateDirs]
+		truncated = true
+	}
 	for _, dir := range dirs {
 		candidates = append(candidates, dir+"/AGENTS.md", dir+"/CLAUDE.md")
 	}
-	return candidates
+	return candidates, truncated
 }
 
 type treeEntry struct {
@@ -343,7 +484,10 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 	var bundle Bundle
 	// 1. Load .thimble.toml first so ignore_paths can filter changedFiles before
 	// scanning nested instruction directories.
-	cfgEntries, err := gitTreeEntriesBatch(ctx, repoDir, ref, []string{ConfigFileName})
+	cfgEntries, cfgListTruncated, err := gitTreeEntriesBatch(ctx, repoDir, ref, []string{ConfigFileName})
+	if err == nil && cfgListTruncated {
+		err = fmt.Errorf("ls-tree output exceeds %d byte limit", lsTreeByteLimit)
+	}
 	if err != nil {
 		bundle.ConfigError = fmt.Sprintf("read %s metadata: %v", ConfigFileName, err)
 	} else if entry, found := cfgEntries[ConfigFileName]; found {
@@ -362,20 +506,29 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 		}
 	}
 
-	relevantFiles, _ := FilterPaths(changedFiles, bundle.Config.IgnorePaths)
-	candidates := CandidateInstructionPaths(relevantFiles)
+	relevantFiles, _, filterErr := FilterPaths(changedFiles, bundle.Config.IgnorePaths)
+	if filterErr != nil {
+		bundle.markTruncated(fmt.Sprintf("instruction discovery: %v", filterErr))
+	}
+	candidates, candidatesTruncated := CandidateInstructionPaths(relevantFiles)
+	if candidatesTruncated {
+		bundle.markTruncated(fmt.Sprintf("instruction discovery limited to %d directories up to %d levels deep", maxCandidateDirs, maxCandidateDepth))
+	}
 
 	// 2. Discover which candidate docs actually exist in batched ls-tree calls
 	// instead of spawning one git subprocess per candidate.
 	existing := make(map[string]treeEntry)
 	for i := 0; i < len(candidates); i += lsTreeBatchSize {
 		end := min(i+lsTreeBatchSize, len(candidates))
-		batch, berr := gitTreeEntriesBatch(ctx, repoDir, ref, candidates[i:end])
+		batch, batchTruncated, berr := gitTreeEntriesBatch(ctx, repoDir, ref, candidates[i:end])
 		if berr != nil {
 			if bundle.ConfigError == "" {
 				bundle.ConfigError = fmt.Sprintf("list repository instruction docs: %v", berr)
 			}
 			break
+		}
+		if batchTruncated {
+			bundle.markTruncated(fmt.Sprintf("instruction discovery: ls-tree output exceeded %d byte limit", lsTreeByteLimit))
 		}
 		for k, v := range batch {
 			existing[k] = v
@@ -425,6 +578,13 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 	return bundle
 }
 
+func (b *Bundle) markTruncated(reason string) {
+	b.Truncated = true
+	if !slices.Contains(b.Warnings, reason) {
+		b.Warnings = append(b.Warnings, reason)
+	}
+}
+
 // readGitEntryBounded reads up to maxBytes of a tree entry, following in-repo
 // symlinks up to 3 hops without escaping the repository tree.
 func readGitEntryBounded(ctx context.Context, repoDir, ref, relPath string, entry treeEntry, maxBytes int) ([]byte, bool, error) {
@@ -440,17 +600,22 @@ func readGitEntryBounded(ctx context.Context, repoDir, ref, relPath string, entr
 			if err != nil {
 				return nil, false, err
 			}
-			target := strings.TrimSpace(string(data))
-			if target == "" || strings.HasPrefix(target, "/") {
+			// Git stores the exact link target bytes; whitespace is part of
+			// the target name and must not be trimmed.
+			target := string(data)
+			if target == "" || strings.HasPrefix(target, "/") || strings.ContainsRune(target, 0) {
 				return nil, false, fmt.Errorf("invalid symlink target %q", target)
 			}
 			resolved := path.Clean(path.Join(path.Dir(current), target))
 			if resolved == "." || resolved == ".." || strings.HasPrefix(resolved, "../") {
 				return nil, false, fmt.Errorf("symlink %q escapes repository", current)
 			}
-			nextEntries, err := gitTreeEntriesBatch(ctx, repoDir, ref, []string{resolved})
+			nextEntries, listTruncated, err := gitTreeEntriesBatch(ctx, repoDir, ref, []string{resolved})
 			if err != nil {
 				return nil, false, err
+			}
+			if listTruncated {
+				return nil, false, fmt.Errorf("ls-tree output for %q exceeds %d byte limit", resolved, lsTreeByteLimit)
 			}
 			next, ok := nextEntries[resolved]
 			if !ok {
@@ -474,19 +639,30 @@ func readGitEntryBounded(ctx context.Context, repoDir, ref, relPath string, entr
 	return nil, false, fmt.Errorf("symlink loop resolving %q", relPath)
 }
 
-func gitTreeEntriesBatch(ctx context.Context, repoDir, ref string, relPaths []string) (map[string]treeEntry, error) {
+// gitTreeEntriesBatch lists blob entries for relPaths at ref. truncated
+// reports that ls-tree output hit lsTreeByteLimit; the partial trailing record
+// is discarded and some requested paths may be missing from entries.
+func gitTreeEntriesBatch(ctx context.Context, repoDir, ref string, relPaths []string) (entries map[string]treeEntry, truncated bool, err error) {
 	if len(relPaths) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	args := make([]string, 0, 5+len(relPaths))
 	args = append(args, "--literal-pathspecs", "ls-tree", "-l", "-z", ref, "--")
 	args = append(args, relPaths...)
 
-	out, _, err := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), maxLSTreeBytes, args...)
+	out, truncated, err := gitcmd.RunCapped(ctx, repoDir, gitcmd.Env(), lsTreeByteLimit, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	entries := make(map[string]treeEntry, len(relPaths))
+	if truncated {
+		// Keep only complete NUL-terminated records.
+		if idx := bytes.LastIndexByte(out, 0); idx >= 0 {
+			out = out[:idx+1]
+		} else {
+			out = nil
+		}
+	}
+	entries = make(map[string]treeEntry, len(relPaths))
 	for _, entry := range bytes.Split(out, []byte{0}) {
 		if len(entry) == 0 {
 			continue
@@ -512,5 +688,5 @@ func gitTreeEntriesBatch(ctx context.Context, repoDir, ref string, relPaths []st
 			size: parsedSize,
 		}
 	}
-	return entries, nil
+	return entries, truncated, nil
 }

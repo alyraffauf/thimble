@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,10 +183,32 @@ func (m *storeModel) setPRPaused(ticketURI, repoDID, ticketRkey string, paused b
 	m.sessions[ticketURI] = cur
 }
 
-func (m *storeModel) completeEventWithSession(eventKey string, sess *PRSession, now time.Time) bool {
+// completeOutcome is the model's expected result of completing an event.
+type completeOutcome int
+
+const (
+	completeOK completeOutcome = iota
+	completeNotPending
+	completeTicketMismatch
+)
+
+func (o completeOutcome) wantErr() error {
+	switch o {
+	case completeNotPending:
+		return ErrEventNotPending
+	case completeTicketMismatch:
+		return ErrEventTicketMismatch
+	}
+	return nil
+}
+
+func (m *storeModel) completeEventWithSession(eventKey string, sess *PRSession, now time.Time) completeOutcome {
 	ev, ok := m.events[eventKey]
 	if !ok || ev.Status != EventStatusPending {
-		return false
+		return completeNotPending
+	}
+	if sess != nil && sess.TicketURI != ev.TicketURI {
+		return completeTicketMismatch
 	}
 	if sess != nil {
 		m.upsertPRSession(*sess, now)
@@ -193,20 +217,23 @@ func (m *storeModel) completeEventWithSession(eventKey string, sess *PRSession, 
 	ev.Error = ""
 	ev.UpdatedAt = now
 	m.events[eventKey] = ev
-	return true
+	return completeOK
 }
 
-func (m *storeModel) completeEventWithPause(eventKey, ticketURI, repoDID, ticketRkey string, paused bool, now time.Time) bool {
+func (m *storeModel) completeEventWithPause(eventKey, ticketURI, repoDID, ticketRkey string, paused bool, now time.Time) completeOutcome {
 	ev, ok := m.events[eventKey]
 	if !ok || ev.Status != EventStatusPending {
-		return false
+		return completeNotPending
+	}
+	if ev.TicketURI != ticketURI {
+		return completeTicketMismatch
 	}
 	m.setPRPaused(ticketURI, repoDID, ticketRkey, paused, now)
 	ev.Status = EventStatusCompleted
 	ev.Error = ""
 	ev.UpdatedAt = now
 	m.events[eventKey] = ev
-	return true
+	return completeOK
 }
 
 func (m *storeModel) setTicketBodyCommand(ticketURI, commandSig, cid string, now time.Time) {
@@ -422,11 +449,27 @@ func (sm *storeMachine) cleanup() {
 	}
 }
 
+// tick advances the clock by whole seconds or by sub-millisecond steps, so
+// retention pruning is exercised at nanosecond precision.
 func (sm *storeMachine) tick(t *rapid.T) {
-	if rapid.Bool().Draw(t, "advanceOnOp") {
+	switch rapid.IntRange(0, 2).Draw(t, "advanceOnOp") {
+	case 1:
 		delta := rapid.Int64Range(1, 300).Draw(t, "tickSeconds")
 		sm.clock = sm.clock.Add(time.Duration(delta) * time.Second)
+	case 2:
+		delta := rapid.Int64Range(1, int64(time.Millisecond)-1).Draw(t, "tickNanos")
+		sm.clock = sm.clock.Add(time.Duration(delta))
 	}
+}
+
+// ticketForEvent usually returns the ticket an existing event was claimed
+// for (so completions succeed), and otherwise any ticket (to exercise
+// mismatches).
+func (sm *storeMachine) ticketForEvent(t *rapid.T, eventKey string) string {
+	if ev, ok := sm.model.events[eventKey]; ok && rapid.IntRange(0, 3).Draw(t, "mismatchTicket") != 0 {
+		return ev.TicketURI
+	}
+	return rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
 }
 
 func (sm *storeMachine) drawPRSession(t *rapid.T, ticketURI string) PRSession {
@@ -502,7 +545,7 @@ func (sm *storeMachine) RequeuePendingEvents(t *rapid.T) {
 func (sm *storeMachine) CompleteEventWithSession(t *rapid.T) {
 	sm.tick(t)
 	eventKey := rapid.SampledFrom(sm.events).Draw(t, "eventKey")
-	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+	ticketURI := sm.ticketForEvent(t, eventKey)
 	var sess *PRSession
 	if rapid.Bool().Draw(t, "withSession") {
 		s := sm.drawPRSession(t, ticketURI)
@@ -510,43 +553,64 @@ func (sm *storeMachine) CompleteEventWithSession(t *rapid.T) {
 	}
 
 	err := sm.store.CompleteEventWithSession(context.Background(), eventKey, sess)
-	wantOK := sm.model.completeEventWithSession(eventKey, sess, sm.clock)
-	if wantOK {
-		if err != nil {
-			t.Fatalf("CompleteEventWithSession(%q): unexpected error: %v", eventKey, err)
-		}
-	} else {
-		if !errors.Is(err, ErrEventNotPending) {
-			t.Fatalf("CompleteEventWithSession(%q) err = %v, want ErrEventNotPending", eventKey, err)
-		}
-	}
+	want := sm.model.completeEventWithSession(eventKey, sess, sm.clock)
+	sm.assertCompleteResult(t, "CompleteEventWithSession", eventKey, err, want)
 
-	// Verify atomicity immediately: session must match model (rolled back on failure).
+	// Verify atomicity immediately: session and event must match model
+	// (rolled back on failure, including ticket mismatches).
 	sm.assertPRSessionMatches(t, ticketURI)
+	sm.assertEventMatches(t, eventKey)
 }
 
 func (sm *storeMachine) CompleteEventWithPause(t *rapid.T) {
 	sm.tick(t)
 	eventKey := rapid.SampledFrom(sm.events).Draw(t, "eventKey")
-	ticketURI := rapid.SampledFrom(sm.tickets).Draw(t, "ticketURI")
+	ticketURI := sm.ticketForEvent(t, eventKey)
 	repoDID := rapid.SampledFrom(sm.repos).Draw(t, "repoDID")
 	ticketRkey := rapid.SampledFrom([]string{"rk1", "rk2", "rk3"}).Draw(t, "ticketRkey")
 	paused := rapid.Bool().Draw(t, "paused")
 
 	err := sm.store.CompleteEventWithPause(context.Background(), eventKey, ticketURI, repoDID, ticketRkey, paused)
-	wantOK := sm.model.completeEventWithPause(eventKey, ticketURI, repoDID, ticketRkey, paused, sm.clock)
-	if wantOK {
-		if err != nil {
-			t.Fatalf("CompleteEventWithPause(%q): unexpected error: %v", eventKey, err)
-		}
-	} else {
-		if !errors.Is(err, ErrEventNotPending) {
-			t.Fatalf("CompleteEventWithPause(%q) err = %v, want ErrEventNotPending", eventKey, err)
-		}
-	}
+	want := sm.model.completeEventWithPause(eventKey, ticketURI, repoDID, ticketRkey, paused, sm.clock)
+	sm.assertCompleteResult(t, "CompleteEventWithPause", eventKey, err, want)
 
-	// Verify atomicity immediately: pause change must have rolled back if event was not pending.
+	// Verify atomicity immediately: pause change must have rolled back if the
+	// event was not pending or belongs to another ticket.
 	sm.assertPRSessionMatches(t, ticketURI)
+	sm.assertEventMatches(t, eventKey)
+}
+
+func (sm *storeMachine) assertCompleteResult(t *rapid.T, op, eventKey string, err error, want completeOutcome) {
+	wantErr := want.wantErr()
+	if wantErr == nil {
+		if err != nil {
+			t.Fatalf("%s(%q): unexpected error: %v", op, eventKey, err)
+		}
+		return
+	}
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("%s(%q) err = %v, want %v", op, eventKey, err, wantErr)
+	}
+}
+
+func (sm *storeMachine) assertEventMatches(t *rapid.T, eventKey string) {
+	var ticketURI, status, updatedAtRaw string
+	err := sm.store.db.QueryRowContext(context.Background(),
+		`SELECT ticket_uri, status, updated_at FROM processed_events WHERE event_key = ?`, eventKey,
+	).Scan(&ticketURI, &status, &updatedAtRaw)
+	want, ok := sm.model.events[eventKey]
+	if !ok {
+		if !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("event %q: err = %v, want no row", eventKey, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("event %q: %v", eventKey, err)
+	}
+	if ticketURI != want.TicketURI || status != want.Status || !parseTimestamp(updatedAtRaw).Equal(want.UpdatedAt) {
+		t.Fatalf("event %q = (%q, %q, %s), want (%q, %q, %v)", eventKey, ticketURI, status, updatedAtRaw, want.TicketURI, want.Status, want.UpdatedAt)
+	}
 }
 
 func (sm *storeMachine) UpsertPRSession(t *rapid.T) {
@@ -653,19 +717,27 @@ func (sm *storeMachine) AdvanceClock(t *rapid.T) {
 }
 
 func (sm *storeMachine) PruneRetention(t *rapid.T) {
-	// Pick cutoff from exact observed timestamps (tests strict `<` boundary) or offsets.
+	// Pick cutoff from exact observed timestamps (tests strict `<` boundary),
+	// one nanosecond either side, or coarser offsets.
 	candidates := []time.Time{
 		sm.clock.Add(-7200 * time.Second),
 		sm.clock.Add(-600 * time.Second),
 		sm.clock,
 		sm.clock.Add(1 * time.Second),
 	}
+	addAround := func(ts time.Time) {
+		candidates = append(candidates, ts, ts.Add(time.Nanosecond), ts.Add(-time.Nanosecond), ts.Add(time.Second))
+	}
 	for _, ev := range sm.model.events {
-		candidates = append(candidates, ev.UpdatedAt, ev.UpdatedAt.Add(time.Second))
+		addAround(ev.UpdatedAt)
 	}
 	for _, sess := range sm.model.sessions {
-		candidates = append(candidates, sess.UpdatedAt, sess.UpdatedAt.Add(time.Second))
+		addAround(sess.UpdatedAt)
 	}
+	// Map iteration order is random; sort and dedupe so Rapid draws replay
+	// to the same cutoff.
+	slices.SortFunc(candidates, time.Time.Compare)
+	candidates = slices.CompactFunc(candidates, time.Time.Equal)
 	cutoff := rapid.SampledFrom(candidates).Draw(t, "cutoff")
 
 	// Snapshot paused sessions before pruning to explicitly assert they survive.
@@ -979,6 +1051,20 @@ func FuzzStoreParsingAndRoundTrip(f *testing.F) {
 			reparsed := parseTimestamp(ts.UTC().Format(time.RFC3339Nano))
 			if !reparsed.Equal(ts) {
 				t.Fatalf("parseTimestamp round-trip mismatch: %v vs %v", reparsed, ts)
+			}
+			// The stored fixed-width form round-trips and orders lexically
+			// like the instants it encodes (for four-digit years).
+			if y := ts.UTC().Year(); y >= 0 && y <= 9999 {
+				stored := formatTimestamp(ts)
+				if back := parseTimestamp(stored); !back.Equal(ts) {
+					t.Fatalf("formatTimestamp round-trip mismatch: %q -> %v, want %v", stored, back, ts)
+				}
+				for _, delta := range []time.Duration{time.Nanosecond, time.Microsecond, time.Second} {
+					later := formatTimestamp(ts.Add(delta))
+					if ts.Add(delta).UTC().Year() <= 9999 && !(stored < later) {
+						t.Fatalf("fixed-width timestamps not lexically ordered: %q !< %q", stored, later)
+					}
+				}
 			}
 		}
 

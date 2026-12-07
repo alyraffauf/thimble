@@ -85,32 +85,102 @@ func NewKeyringStore(backend SecretBackend) *KeyringStore {
 func sessionKey(did string) string  { return "oauth:" + did }
 func passwordKey(did string) string { return "password:" + did }
 
+// oauthSecretVersion marks OAuth secrets that carry their loopback client
+// identity. Secrets without "v" are legacy raw oauth.ClientSessionData.
+const oauthSecretVersion = 2
+
+// oauthSecretEnvelope stores an OAuth session together with the client
+// identity that minted it, so a refresh can never pair a session with another
+// login's client_id even if the account index write failed.
+type oauthSecretEnvelope struct {
+	V           int                     `json:"v"`
+	Session     oauth.ClientSessionData `json:"session"`
+	ClientID    string                  `json:"clientId,omitempty"`
+	CallbackURL string                  `json:"callbackUrl,omitempty"`
+}
+
+func (e oauthSecretEnvelope) hasClientIdentity() bool {
+	return e.ClientID != "" || e.CallbackURL != ""
+}
+
+// getOAuthSecretLocked reads an OAuth secret in either the versioned envelope
+// or the legacy raw-session format.
+func (s *KeyringStore) getOAuthSecretLocked(did string) (oauthSecretEnvelope, error) {
+	key := sessionKey(did)
+	data, err := s.getSecretBytes(key)
+	if err != nil {
+		return oauthSecretEnvelope{}, err
+	}
+	var probe struct {
+		V int `json:"v"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return oauthSecretEnvelope{}, fmt.Errorf("decode secret %q: %w", key, err)
+	}
+	switch probe.V {
+	case 0:
+		var legacy oauth.ClientSessionData
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return oauthSecretEnvelope{}, fmt.Errorf("decode secret %q: %w", key, err)
+		}
+		return oauthSecretEnvelope{Session: legacy}, nil
+	case oauthSecretVersion:
+		var env oauthSecretEnvelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			return oauthSecretEnvelope{}, fmt.Errorf("decode secret %q: %w", key, err)
+		}
+		return env, nil
+	default:
+		return oauthSecretEnvelope{}, fmt.Errorf("decode secret %q: unsupported version %d", key, probe.V)
+	}
+}
+
+// saveOAuthSecretLocked writes session as a v2 envelope. When the new session
+// carries no client identity of its own, it keeps the identity already stored
+// with the secret, falling back to the index account's identity.
+func (s *KeyringStore) saveOAuthSecretLocked(session oauth.ClientSessionData, clientID, callbackURL string, fallback Account) error {
+	did := session.AccountDID.String()
+	if clientID == "" && callbackURL == "" {
+		if current, err := s.getOAuthSecretLocked(did); err == nil && current.hasClientIdentity() {
+			clientID, callbackURL = current.ClientID, current.CallbackURL
+		} else if err != nil && !errors.Is(err, secretstore.ErrNotFound) {
+			return err
+		} else {
+			clientID, callbackURL = fallback.ClientID, fallback.CallbackURL
+		}
+	}
+	return s.saveSecret(sessionKey(did), oauthSecretEnvelope{
+		V:           oauthSecretVersion,
+		Session:     session,
+		ClientID:    clientID,
+		CallbackURL: callbackURL,
+	})
+}
+
+// ResolveOAuthClient returns account with the OAuth client identity stored
+// alongside its session, which takes precedence over the index metadata.
+// Legacy secrets without an identity keep the index values.
+func (s *KeyringStore) ResolveOAuthClient(account Account) (Account, error) {
+	if account.Method != AuthMethodOAuth {
+		return account, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	env, err := s.getOAuthSecretLocked(account.DID)
+	if err != nil {
+		return Account{}, err
+	}
+	if env.hasClientIdentity() {
+		account.ClientID = env.ClientID
+		account.CallbackURL = env.CallbackURL
+	}
+	return account, nil
+}
+
 func (s *KeyringStore) getSecret(key string, target any) error {
-	data, err := s.backend.Get(s.service, key)
+	decoded, err := s.getSecretBytes(key)
 	if err != nil {
 		return err
-	}
-	decoded := []byte(data)
-	if strings.HasPrefix(data, compressedSecretPrefix) {
-		compressed, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(data, compressedSecretPrefix))
-		if err != nil {
-			return fmt.Errorf("decode compressed secret %q: %w", key, err)
-		}
-		reader, err := gzip.NewReader(bytes.NewReader(compressed))
-		if err != nil {
-			return fmt.Errorf("open compressed secret %q: %w", key, err)
-		}
-		decoded, err = io.ReadAll(io.LimitReader(reader, maxDecompressedSecretBytes+1))
-		closeErr := reader.Close()
-		if err != nil {
-			return fmt.Errorf("read compressed secret %q: %w", key, err)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("close compressed secret %q: %w", key, closeErr)
-		}
-		if len(decoded) > maxDecompressedSecretBytes {
-			return fmt.Errorf("decompressed secret %q exceeds %d bytes", key, maxDecompressedSecretBytes)
-		}
 	}
 	if err := json.Unmarshal(decoded, target); err != nil {
 		return fmt.Errorf("decode secret %q: %w", key, err)
@@ -118,10 +188,47 @@ func (s *KeyringStore) getSecret(key string, target any) error {
 	return nil
 }
 
+// getSecretBytes returns the stored JSON for key, transparently inflating
+// compressed values.
+func (s *KeyringStore) getSecretBytes(key string) ([]byte, error) {
+	data, err := s.backend.Get(s.service, key)
+	if err != nil {
+		return nil, err
+	}
+	decoded := []byte(data)
+	if strings.HasPrefix(data, compressedSecretPrefix) {
+		compressed, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(data, compressedSecretPrefix))
+		if err != nil {
+			return nil, fmt.Errorf("decode compressed secret %q: %w", key, err)
+		}
+		reader, err := gzip.NewReader(bytes.NewReader(compressed))
+		if err != nil {
+			return nil, fmt.Errorf("open compressed secret %q: %w", key, err)
+		}
+		decoded, err = io.ReadAll(io.LimitReader(reader, maxDecompressedSecretBytes+1))
+		closeErr := reader.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read compressed secret %q: %w", key, err)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("close compressed secret %q: %w", key, closeErr)
+		}
+		if len(decoded) > maxDecompressedSecretBytes {
+			return nil, fmt.Errorf("decompressed secret %q exceeds %d bytes", key, maxDecompressedSecretBytes)
+		}
+	}
+	return decoded, nil
+}
+
+// saveSecret refuses values whose JSON exceeds what getSecret will read back,
+// so a successful write can never leave an unreadable secret behind.
 func (s *KeyringStore) saveSecret(key string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("marshal value: %w", err)
+	}
+	if len(data) > maxDecompressedSecretBytes {
+		return fmt.Errorf("secret %q is %d bytes, limit %d: %w", key, len(data), maxDecompressedSecretBytes, errCredentialsTooLarge)
 	}
 	if len(data) > 1024 {
 		var compressed bytes.Buffer
@@ -239,8 +346,7 @@ func (s *KeyringStore) SelectAccount(selector string) (Account, error) {
 	}
 	switch account.Method {
 	case AuthMethodOAuth:
-		var session oauth.ClientSessionData
-		if err := s.getSecret(sessionKey(account.DID), &session); err != nil {
+		if _, err := s.getOAuthSecretLocked(account.DID); err != nil {
 			return Account{}, err
 		}
 	case AuthMethodPassword:
@@ -271,6 +377,9 @@ func (s *KeyringStore) SetAccountHandle(did, handle string) error {
 	return secretstore.ErrNotFound
 }
 
+// SetAccountOAuthClient updates the index metadata only. For accounts whose
+// secret is a v2 envelope, ResolveOAuthClient prefers the identity stored with
+// the session; the index values apply to legacy secrets.
 func (s *KeyringStore) SetAccountOAuthClient(did, callbackURL, clientID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -298,7 +407,14 @@ func (s *KeyringStore) SaveOAuthLogin(_ context.Context, session oauth.ClientSes
 		return err
 	}
 	did := session.AccountDID.String()
-	if err := s.saveSecret(sessionKey(did), session); err != nil {
+	// The client identity travels inside the secret, so a failed index write
+	// below cannot pair this session with a previous login's client_id.
+	if err := s.saveSecret(sessionKey(did), oauthSecretEnvelope{
+		V:           oauthSecretVersion,
+		Session:     session,
+		ClientID:    clientID,
+		CallbackURL: callbackURL,
+	}); err != nil {
 		return err
 	}
 	s.upsertAccountLocked(&index, Account{
@@ -350,11 +466,11 @@ func (s *KeyringStore) GetSession(_ context.Context, did syntax.DID, _ string) (
 	if err != nil || account.Method != AuthMethodOAuth {
 		return nil, secretstore.ErrNotFound
 	}
-	var session oauth.ClientSessionData
-	if err := s.getSecret(sessionKey(account.DID), &session); err != nil {
+	env, err := s.getOAuthSecretLocked(account.DID)
+	if err != nil {
 		return nil, err
 	}
-	return &session, nil
+	return &env.Session, nil
 }
 
 func (s *KeyringStore) SaveSession(_ context.Context, session oauth.ClientSessionData) error {
@@ -365,7 +481,8 @@ func (s *KeyringStore) SaveSession(_ context.Context, session oauth.ClientSessio
 		return err
 	}
 	did := session.AccountDID.String()
-	if err := s.saveSecret(sessionKey(did), session); err != nil {
+	existing, _ := findAccount(index, did)
+	if err := s.saveOAuthSecretLocked(session, "", "", existing); err != nil {
 		return err
 	}
 	s.upsertAccountLocked(&index, Account{DID: did, Method: AuthMethodOAuth})
@@ -377,28 +494,47 @@ func (s *KeyringStore) SaveSession(_ context.Context, session oauth.ClientSessio
 
 // RefreshSession updates an existing OAuth session only if the stored account
 // is still OAuth for the same DID and still matches expectedRefreshToken.
-func (s *KeyringStore) RefreshSession(expectedRefreshToken string, updated oauth.ClientSessionData) error {
+// applied is false with a nil error only when the account or its secret is
+// gone or the stored refresh token no longer matches; backend failures are
+// returned so callers keep their expected token.
+func (s *KeyringStore) RefreshSession(expectedRefreshToken string, updated oauth.ClientSessionData) (applied bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	index, err := s.loadIndexLocked()
 	if err != nil {
-		return err
+		return false, err
 	}
 	did := updated.AccountDID.String()
 	account, err := findAccount(index, did)
 	if err != nil || account.Method != AuthMethodOAuth {
-		return nil
+		return false, nil
 	}
-	if expectedRefreshToken != "" {
-		var current oauth.ClientSessionData
-		if err := s.getSecret(sessionKey(did), &current); err != nil {
-			return nil
+	clientID, callbackURL := account.ClientID, account.CallbackURL
+	current, err := s.getOAuthSecretLocked(did)
+	switch {
+	case errors.Is(err, secretstore.ErrNotFound):
+		if expectedRefreshToken != "" {
+			return false, nil
 		}
-		if current.RefreshToken != expectedRefreshToken {
-			return nil
+	case err != nil:
+		return false, err
+	default:
+		if expectedRefreshToken != "" && current.Session.RefreshToken != expectedRefreshToken {
+			return false, nil
+		}
+		if current.hasClientIdentity() {
+			clientID, callbackURL = current.ClientID, current.CallbackURL
 		}
 	}
-	return s.saveSecret(sessionKey(did), updated)
+	if err := s.saveSecret(sessionKey(did), oauthSecretEnvelope{
+		V:           oauthSecretVersion,
+		Session:     updated,
+		ClientID:    clientID,
+		CallbackURL: callbackURL,
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *KeyringStore) DeleteSession(_ context.Context, did syntax.DID, _ string) error {
@@ -412,11 +548,13 @@ func (s *KeyringStore) DeleteSession(_ context.Context, did syntax.DID, _ string
 	if err != nil || account.Method != AuthMethodOAuth {
 		return nil
 	}
-	if err := s.deleteSecret(sessionKey(account.DID)); err != nil {
+	// Unlist the account before deleting its secret: a failure in between
+	// leaves an unreachable secret, never a listed account without one.
+	s.removeAccountLocked(&index, account.DID, AuthMethodOAuth)
+	if err := s.saveIndexLocked(index); err != nil {
 		return err
 	}
-	s.removeAccountLocked(&index, account.DID, AuthMethodOAuth)
-	return s.saveIndexLocked(index)
+	return s.deleteSecret(sessionKey(account.DID))
 }
 
 func (s *KeyringStore) GetPasswordSession(_ context.Context, did syntax.DID) (*atclient.PasswordSessionData, error) {
@@ -457,29 +595,35 @@ func (s *KeyringStore) SavePasswordSession(_ context.Context, session atclient.P
 
 // RefreshPasswordSession updates a stored password session only if the stored
 // account is still password-authenticated for the same DID and matches
-// expectedRefreshToken.
-func (s *KeyringStore) RefreshPasswordSession(expectedRefreshToken string, updated atclient.PasswordSessionData) error {
+// expectedRefreshToken. It reports applied like RefreshSession.
+func (s *KeyringStore) RefreshPasswordSession(expectedRefreshToken string, updated atclient.PasswordSessionData) (applied bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	index, err := s.loadIndexLocked()
 	if err != nil {
-		return err
+		return false, err
 	}
 	did := updated.AccountDID.String()
 	account, err := findAccount(index, did)
 	if err != nil || account.Method != AuthMethodPassword {
-		return nil
+		return false, nil
 	}
 	if expectedRefreshToken != "" {
 		var current atclient.PasswordSessionData
 		if err := s.getSecret(passwordKey(did), &current); err != nil {
-			return nil
+			if errors.Is(err, secretstore.ErrNotFound) {
+				return false, nil
+			}
+			return false, err
 		}
 		if current.RefreshToken != expectedRefreshToken {
-			return nil
+			return false, nil
 		}
 	}
-	return s.saveSecret(passwordKey(did), updated)
+	if err := s.saveSecret(passwordKey(did), updated); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *KeyringStore) DeletePasswordSession(_ context.Context, did syntax.DID) error {
@@ -493,11 +637,11 @@ func (s *KeyringStore) DeletePasswordSession(_ context.Context, did syntax.DID) 
 	if err != nil || account.Method != AuthMethodPassword {
 		return nil
 	}
-	if err := s.deleteSecret(passwordKey(account.DID)); err != nil {
+	s.removeAccountLocked(&index, account.DID, AuthMethodPassword)
+	if err := s.saveIndexLocked(index); err != nil {
 		return err
 	}
-	s.removeAccountLocked(&index, account.DID, AuthMethodPassword)
-	return s.saveIndexLocked(index)
+	return s.deleteSecret(passwordKey(account.DID))
 }
 
 func (s *KeyringStore) GetAuthRequestInfo(_ context.Context, _ string) (*oauth.AuthRequestData, error) {

@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"math"
+	"math/big"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,11 +80,41 @@ func TestPropCollisionResistantSegment(t *testing.T) {
 	})
 }
 
+// oracleIsTrivialDiff sums line counts in arbitrary precision so huge values
+// cannot wrap around into a small total.
 func oracleIsTrivialDiff(hasPinned, statsUnknown, truncated bool, changedCount, added, deleted int) bool {
 	if !hasPinned || statsUnknown || truncated {
 		return false
 	}
-	return changedCount <= 1 && (added+deleted) <= 20
+	if added < 0 || deleted < 0 {
+		return false
+	}
+	sum := new(big.Int).Add(big.NewInt(int64(added)), big.NewInt(int64(deleted)))
+	return changedCount <= 1 && sum.Cmp(big.NewInt(20)) <= 0
+}
+
+func TestIsTrivialDiffOverflowAndNegativeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		added, deleted int
+		want           bool
+	}{
+		{math.MaxInt, math.MaxInt, false},
+		{math.MaxInt, 0, false},
+		{0, math.MaxInt, false},
+		{math.MaxInt, 1, false},
+		{-1, 0, false},
+		{0, -1, false},
+		{math.MinInt, 5, false},
+		{20, 0, true},
+		{10, 10, true},
+		{0, 20, true},
+		{10, 11, false},
+	} {
+		p := Prepared{HasPinnedDiff: true, ChangedFiles: []string{"a.go"}, AddedLines: tc.added, DeletedLines: tc.deleted}
+		if got := p.IsTrivialDiff(); got != tc.want {
+			t.Errorf("IsTrivialDiff(+%d -%d) = %v, want %v", tc.added, tc.deleted, got, tc.want)
+		}
+	}
 }
 
 func TestPropIsTrivialDiffOracle(t *testing.T) {
@@ -96,8 +128,15 @@ func TestPropIsTrivialDiffOracle(t *testing.T) {
 			rapid.IntRange(0, 20),
 		).Draw(rt, "changedCount")
 		ignoredCount := rapid.IntRange(0, 10).Draw(rt, "ignoredCount")
-		added := rapid.OneOf(rapid.IntRange(0, 22), rapid.IntRange(0, 500)).Draw(rt, "added")
-		deleted := rapid.OneOf(rapid.IntRange(0, 22), rapid.IntRange(0, 500)).Draw(rt, "deleted")
+		lineCount := rapid.OneOf(
+			rapid.IntRange(0, 22),
+			rapid.IntRange(0, 500),
+			rapid.IntRange(-3, 0),
+			rapid.IntRange(math.MaxInt-25, math.MaxInt),
+			rapid.Int(),
+		)
+		added := lineCount.Draw(rt, "added")
+		deleted := lineCount.Draw(rt, "deleted")
 
 		changed := make([]string, changedCount)
 		for i := range changed {

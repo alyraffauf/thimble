@@ -64,8 +64,9 @@ func oracleResolveNode(tree map[string]modelNode, relPath string) ([]byte, bool)
 		if len(node.content) > maxSymlinkTargetBytes {
 			return nil, false
 		}
-		target := strings.TrimSpace(string(node.content))
-		if target == "" || strings.HasPrefix(target, "/") {
+		// Git stores link targets byte-for-byte: whitespace is significant.
+		target := string(node.content)
+		if target == "" || strings.HasPrefix(target, "/") || strings.ContainsRune(target, 0) {
 			return nil, false
 		}
 		resolved := oracleCleanPath(path.Join(path.Dir(cur), target))
@@ -254,7 +255,7 @@ func (sm *loadFromGitSM) CommitInstructionDoc(t *rapid.T) {
 }
 
 func (sm *loadFromGitSM) CommitSymlinkEntry(t *rapid.T) {
-	targetKind := rapid.IntRange(0, 4).Draw(t, "symKind")
+	targetKind := rapid.IntRange(0, 5).Draw(t, "symKind")
 	switch targetKind {
 	case 0:
 		// Valid 2-hop in-repo symlink for CLAUDE.md -> hop1.md -> docs/real.md.
@@ -272,9 +273,19 @@ func (sm *loadFromGitSM) CommitSymlinkEntry(t *rapid.T) {
 		sm.writeAndCommit("pkg/loop_a.md", modelNode{isSymlink: true, content: []byte("loop_b.md")})
 		sm.writeAndCommit("pkg/loop_b.md", modelNode{isSymlink: true, content: []byte("loop_a.md")})
 		sm.writeAndCommit("pkg/AGENTS.md", modelNode{isSymlink: true, content: []byte("loop_a.md")})
-	default:
+	case 4:
 		// Dangling symlink for pkg/sub/CLAUDE.md.
 		sm.writeAndCommit("pkg/sub/CLAUDE.md", modelNode{isSymlink: true, content: []byte("does-not-exist.md")})
+	default:
+		// Whitespace-edged targets name different files than their trimmed
+		// form. Optionally create the exact whitespace-named file too.
+		target := rapid.SampledFrom([]string{" real.md", "real.md ", "real.md\n", "\treal.md", " docs/real.md"}).Draw(t, "wsTarget")
+		sm.writeAndCommit("real.md", modelNode{content: []byte(fmt.Sprintf("Trimmed doc %d", sm.commitSeq))})
+		if rapid.Bool().Draw(t, "createExactTarget") {
+			sm.writeAndCommit(target, modelNode{content: []byte(fmt.Sprintf("Exact whitespace doc %d", sm.commitSeq))})
+		}
+		link := rapid.SampledFrom([]string{"AGENTS.md", "CLAUDE.md"}).Draw(t, "wsLink")
+		sm.writeAndCommit(link, modelNode{isSymlink: true, content: []byte(target)})
 	}
 }
 
@@ -354,8 +365,17 @@ func (sm *loadFromGitSM) Check(t *rapid.T) {
 	}
 
 	// Verify path instruction matching on non-ignored changed files.
-	included, _ := FilterPaths(changed, got.Config.IgnorePaths)
-	matched := MatchPathInstructions(got.Config.PathInstructions, included)
+	if got.Truncated || len(got.Warnings) != 0 {
+		t.Fatalf("unexpected truncated discovery: %q", got.Warnings)
+	}
+	included, _, err := FilterPaths(changed, got.Config.IgnorePaths)
+	if err != nil {
+		t.Fatalf("FilterPaths: %v", err)
+	}
+	matched, err := MatchPathInstructions(got.Config.PathInstructions, included)
+	if err != nil {
+		t.Fatalf("MatchPathInstructions: %v", err)
+	}
 	for _, m := range matched {
 		if len(m.MatchedFiles) == 0 {
 			t.Fatalf("matched path instruction %q had empty MatchedFiles", m.Pattern)
@@ -363,20 +383,30 @@ func (sm *loadFromGitSM) Check(t *rapid.T) {
 	}
 }
 
+// withBoundedRapid lowers -rapid.checks / -rapid.steps for slow git-backed
+// state machines, but only for flags the caller did not pass explicitly so
+// command-line overrides (e.g. -rapid.checks=1000) still take effect.
 func withBoundedRapid(t *testing.T, maxChecks, maxSteps int) func() {
 	t.Helper()
-	cf := flag.Lookup("rapid.checks")
-	sf := flag.Lookup("rapid.steps")
-	if cf == nil || sf == nil {
-		return func() {}
+	explicit := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	var restores []func()
+	for _, override := range []struct {
+		name  string
+		value int
+	}{{"rapid.checks", maxChecks}, {"rapid.steps", maxSteps}} {
+		f := flag.Lookup(override.name)
+		if f == nil || explicit[override.name] {
+			continue
+		}
+		orig := f.Value.String()
+		_ = f.Value.Set(strconv.Itoa(override.value))
+		restores = append(restores, func() { _ = f.Value.Set(orig) })
 	}
-	origChecks := cf.Value.String()
-	origSteps := sf.Value.String()
-	_ = cf.Value.Set(strconv.Itoa(maxChecks))
-	_ = sf.Value.Set(strconv.Itoa(maxSteps))
 	return func() {
-		_ = cf.Value.Set(origChecks)
-		_ = sf.Value.Set(origSteps)
+		for _, restore := range restores {
+			restore()
+		}
 	}
 }
 
@@ -483,8 +513,113 @@ func TestLoadFromGitSecurityAndBatchEdgeCases(t *testing.T) {
 	if !slices.Equal(b.Instructions, wantDocs) {
 		t.Fatalf("Instructions mismatch:\n got=%+v\nwant=%+v", b.Instructions, wantDocs)
 	}
-	matched := MatchPathInstructions(b.Config.PathInstructions, changed)
+	matched, err := MatchPathInstructions(b.Config.PathInstructions, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(matched) != 1 || !slices.Equal(matched[0].MatchedFiles, []string{"d70/f.go"}) {
 		t.Fatalf("unexpected matched path instructions: %+v", matched)
+	}
+}
+
+func commitTree(t *testing.T, repo string, files map[string]string, symlinks map[string]string) string {
+	t.Helper()
+	for rel, body := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rel, target := range symlinks {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, full); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runTestGit(t, repo, "add", "--force", ".")
+	runTestGit(t, repo, "commit", "-q", "-m", "fixture")
+	return runTestGit(t, repo, "rev-parse", "HEAD")
+}
+
+// Symlink targets are stored byte-for-byte by Git, so a leading space or
+// trailing newline names a different file than the trimmed target.
+func TestLoadFromGitSymlinkTargetWhitespaceIsSignificant(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("leading space resolves to the exact file", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		head := commitTree(t, repo,
+			map[string]string{"real.md": "trimmed target", " real.md": "exact target"},
+			map[string]string{"AGENTS.md": " real.md"})
+		b := LoadFromGit(ctx, repo, head, nil)
+		want := []InstructionDoc{{Path: "AGENTS.md", Content: "exact target"}}
+		if !slices.Equal(b.Instructions, want) {
+			t.Fatalf("Instructions = %+v, want %+v", b.Instructions, want)
+		}
+	})
+
+	t.Run("leading space without exact file is dangling", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		head := commitTree(t, repo,
+			map[string]string{"real.md": "trimmed target"},
+			map[string]string{"AGENTS.md": " real.md"})
+		b := LoadFromGit(ctx, repo, head, nil)
+		if len(b.Instructions) != 0 {
+			t.Fatalf("dangling whitespace symlink loaded %+v", b.Instructions)
+		}
+	})
+
+	t.Run("trailing newline is not trimmed", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		head := commitTree(t, repo,
+			map[string]string{"real.md": "trimmed target"},
+			map[string]string{"CLAUDE.md": "real.md\n"})
+		b := LoadFromGit(ctx, repo, head, nil)
+		if len(b.Instructions) != 0 {
+			t.Fatalf("symlink to %q loaded trimmed target: %+v", "real.md\n", b.Instructions)
+		}
+	})
+}
+
+func TestLoadFromGitSurfacesLSTreeTruncation(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	files := map[string]string{"AGENTS.md": "root doc"}
+	var changed []string
+	for i := range 8 {
+		dir := fmt.Sprintf("dir%02d", i)
+		files[dir+"/AGENTS.md"] = "doc in " + dir
+		files[dir+"/f.go"] = "package p\n"
+		changed = append(changed, dir+"/f.go")
+	}
+	head := commitTree(t, repo, files, nil)
+
+	full := LoadFromGit(ctx, repo, head, changed)
+	if full.Truncated || len(full.Instructions) != 9 {
+		t.Fatalf("baseline: truncated=%v docs=%d, want untruncated with 9 docs", full.Truncated, len(full.Instructions))
+	}
+
+	orig := lsTreeByteLimit
+	// Room for the config lookup (empty output) and about three entries per batch.
+	lsTreeByteLimit = 300
+	t.Cleanup(func() { lsTreeByteLimit = orig })
+
+	b := LoadFromGit(ctx, repo, head, changed)
+	if !b.Truncated || len(b.Warnings) == 0 {
+		t.Fatalf("expected truncated discovery, got truncated=%v warnings=%q", b.Truncated, b.Warnings)
+	}
+	if len(b.Instructions) >= len(full.Instructions) {
+		t.Fatalf("expected fewer docs under truncation, got %d", len(b.Instructions))
+	}
+	for _, doc := range b.Instructions {
+		if !slices.Contains(full.Instructions, doc) {
+			t.Fatalf("truncated discovery produced doc not in full set: %+v", doc)
+		}
 	}
 }

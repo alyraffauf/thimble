@@ -485,6 +485,12 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 			"err", prepared.RepoConfigError,
 		)
 	}
+	if len(prepared.RepoPolicyWarnings) > 0 {
+		d.logger.Warn("repository review policy applied partially; some instructions or ignore rules may be missing",
+			"ticket_uri", job.TicketURI,
+			"warnings", prepared.RepoPolicyWarnings,
+		)
+	}
 
 	isWalkthrough := job.Trigger == scope.TriggerMention && job.MentionCommand == scope.CommandWalkthrough
 	runnerKey := d.reviewRunnerKey()

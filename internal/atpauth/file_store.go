@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/alyraffauf/thimble/internal/atomicfile"
 	"github.com/alyraffauf/thimble/internal/secretstore"
@@ -17,7 +19,10 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
-var errCredentialsCorrupt = errors.New("corrupt credentials")
+var (
+	errCredentialsCorrupt  = errors.New("corrupt credentials")
+	errCredentialsTooLarge = errors.New("credentials exceed the storage size limit")
+)
 
 const (
 	authSubdir               = "auth"
@@ -25,6 +30,9 @@ const (
 	credentialsFileMode      = 0o600
 	credentialsFileName      = "credentials.json"
 	maxCredentialsFileBytes  = 512 * 1024
+	// quarantineSuffix marks a corrupt credentials file moved aside so a
+	// keyring login is not blocked by it; LogoutAll deletes these copies.
+	quarantineSuffix = ".corrupt-"
 )
 
 // insecureFileStore persists a single OAuth or app-password session to a
@@ -98,6 +106,9 @@ func (s *insecureFileStore) saveLocked(record credentialRecord) error {
 	if err != nil {
 		return fmt.Errorf("marshal credentials: %w", err)
 	}
+	if len(data) > maxCredentialsFileBytes {
+		return fmt.Errorf("credentials are %d bytes, limit %d: %w", len(data), maxCredentialsFileBytes, errCredentialsTooLarge)
+	}
 	if err := atomicfile.Write(s.path, data, credentialsFileMode); err != nil {
 		return fmt.Errorf("write credentials file: %w", err)
 	}
@@ -151,22 +162,56 @@ func (s *insecureFileStore) SavePasswordLogin(handle string, session atclient.Pa
 }
 
 // RefreshPasswordSession updates the stored password session only if the file
-// still holds the same account's password session with the expected refresh token.
-func (s *insecureFileStore) RefreshPasswordSession(expectedRefreshToken string, updated atclient.PasswordSessionData) error {
+// still holds the same account's password session with the expected refresh
+// token. applied is false with a nil error only when the file or that session
+// is gone or the refresh token no longer matches.
+func (s *insecureFileStore) RefreshPasswordSession(expectedRefreshToken string, updated atclient.PasswordSessionData) (applied bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, err := s.loadLocked()
+	if errors.Is(err, secretstore.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if record.OAuth != nil || record.Session == nil || record.Session.AccountDID != updated.AccountDID {
-		return nil
+		return false, nil
 	}
 	if expectedRefreshToken != "" && record.Session.RefreshToken != expectedRefreshToken {
-		return nil
+		return false, nil
 	}
 	record.Session = &updated
-	return s.saveLocked(*record)
+	if err := s.saveLocked(*record); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RefreshSession is the OAuth counterpart of RefreshPasswordSession: it
+// replaces the stored OAuth session only while the file still holds the same
+// account with expectedRefreshToken.
+func (s *insecureFileStore) RefreshSession(expectedRefreshToken string, updated oauth.ClientSessionData) (applied bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.loadLocked()
+	if errors.Is(err, secretstore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if record.OAuth == nil || record.OAuth.AccountDID != updated.AccountDID {
+		return false, nil
+	}
+	if expectedRefreshToken != "" && record.OAuth.RefreshToken != expectedRefreshToken {
+		return false, nil
+	}
+	record.OAuth = &updated
+	if err := s.saveLocked(*record); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *insecureFileStore) SaveOAuthLogin(session oauth.ClientSessionData, handle, callbackURL, clientID string, active bool) error {
@@ -195,11 +240,17 @@ func (s *insecureFileStore) deleteLocked() error {
 	return nil
 }
 
+// setActive persists whether the file account is the active selection.
+// Deactivating a corrupt file moves it aside (see quarantineLocked) so it
+// cannot block keyring logins; other read failures are left untouched.
 func (s *insecureFileStore) setActive(active bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, err := s.loadLocked()
 	if err != nil && !active {
+		if errors.Is(err, errCredentialsCorrupt) {
+			return s.quarantineLocked()
+		}
 		return nil
 	}
 	if err != nil {
@@ -207,6 +258,69 @@ func (s *insecureFileStore) setActive(active bool) error {
 	}
 	record.Active = active
 	return s.saveLocked(*record)
+}
+
+// quarantineLocked renames the credentials file to
+// credentials.json.corrupt-<UTC timestamp>, keeping the bytes for inspection.
+func (s *insecureFileStore) quarantineLocked() error {
+	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+	target := s.path + quarantineSuffix + stamp
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		target = fmt.Sprintf("%s%s%s-%d", s.path, quarantineSuffix, stamp, i)
+	}
+	if err := os.Rename(s.path, target); err != nil {
+		return fmt.Errorf("quarantine corrupt credentials file: %w", err)
+	}
+	return nil
+}
+
+func (s *insecureFileStore) quarantinedFiles() ([]string, error) {
+	dir := filepath.Dir(s.path)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list quarantined credentials: %w", err)
+	}
+	prefix := filepath.Base(s.path) + quarantineSuffix
+	var paths []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) {
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return paths, nil
+}
+
+// removeCorrupt deletes the credentials file if it is corrupt, plus any
+// quarantined copies. It reports whether anything was removed.
+func (s *insecureFileStore) removeCorrupt() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := false
+	if _, err := s.loadLocked(); errors.Is(err, errCredentialsCorrupt) {
+		if err := s.deleteLocked(); err != nil {
+			return false, err
+		}
+		removed = true
+	}
+	quarantined, err := s.quarantinedFiles()
+	if err != nil {
+		return removed, err
+	}
+	var errs []error
+	for _, path := range quarantined {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("delete quarantined credentials: %w", err))
+			continue
+		}
+		removed = true
+	}
+	return removed, errors.Join(errs...)
 }
 
 func (s *insecureFileStore) GetSession(_ context.Context, did syntax.DID, _ string) (*oauth.ClientSessionData, error) {
@@ -242,6 +356,10 @@ func (s *insecureFileStore) DeleteSession(_ context.Context, did syntax.DID, _ s
 	record, err := s.loadLocked()
 	if errors.Is(err, secretstore.ErrNotFound) {
 		return nil
+	}
+	if errors.Is(err, errCredentialsCorrupt) {
+		// A corrupt file cannot name its account; logging out removes it.
+		return s.deleteLocked()
 	}
 	if err != nil {
 		return err

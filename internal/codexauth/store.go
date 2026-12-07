@@ -43,6 +43,14 @@ var (
 	// ErrAccountChanged is returned by ForceRefresh when stored credentials belong
 	// to a different ChatGPT account than the rejected request.
 	ErrAccountChanged = errors.New("codex credentials changed to a different account")
+
+	// errCredentialsTooLarge is returned before writing credentials whose
+	// serialized form exceeds what the matching reader accepts.
+	errCredentialsTooLarge = errors.New("codex credentials exceed storage size limit")
+
+	// errCredentialSourceChanged is returned when the active credential source
+	// keeps moving outside the locks held for a refresh.
+	errCredentialSourceChanged = errors.New("codex credential source changed concurrently")
 )
 
 // SecretBackend aliases the shared secret store interface so callers and tests
@@ -245,12 +253,17 @@ func (m *TokenManager) AccessToken(ctx context.Context) (string, string, error) 
 	}
 
 	var refreshed Credentials
-	err = m.withLoadedResourceLock(ctx, loaded.lockKey, func(res loadedResource) error {
+	err = m.withLoadedResourceLock(ctx, func(res loadedResource) error {
 		if flushed, ok, ferr := m.flushPendingLocked(res); ferr != nil {
 			return ferr
-		} else if ok && !flushed.IsExpired(m.now(), refreshSkew) {
-			refreshed = flushed
-			return nil
+		} else if ok {
+			if !flushed.IsExpired(m.now(), refreshSkew) {
+				refreshed = flushed
+				return nil
+			}
+			// The flushed credentials carry the only unspent refresh token;
+			// the one in res was consumed by the rotation that produced them.
+			res.creds = flushed
 		}
 		if !res.creds.IsExpired(m.now(), refreshSkew) {
 			refreshed = res.creds
@@ -273,14 +286,20 @@ func (m *TokenManager) AccessToken(ctx context.Context) (string, string, error) 
 // after checking whether another request or process already rotated it for the
 // same account. If storage now points to a different account than
 // rejectedAccountID, ForceRefresh returns ErrAccountChanged.
+//
+// The account a refresh token belongs to is only known from the token
+// endpoint's response, after the old refresh token has been consumed. When
+// that response names a different account, ForceRefresh still persists the
+// refreshed credentials before returning ErrAccountChanged: discarding them
+// would leave storage holding only the spent refresh token and force a new
+// login. Callers must not reuse the returned token for the rejected account.
 func (m *TokenManager) ForceRefresh(ctx context.Context, rejectedAccessToken, rejectedAccountID string) (string, string, error) {
-	loaded, err := m.loadFromStorage()
-	if err != nil {
+	if _, err := m.loadFromStorage(); err != nil {
 		return "", "", err
 	}
 
 	var result Credentials
-	err = m.withLoadedResourceLock(ctx, loaded.lockKey, func(res loadedResource) error {
+	err := m.withLoadedResourceLock(ctx, func(res loadedResource) error {
 		if flushed, ok, ferr := m.flushPendingLocked(res); ferr != nil {
 			return ferr
 		} else if ok {
@@ -311,20 +330,35 @@ func (m *TokenManager) ForceRefresh(ctx context.Context, rejectedAccessToken, re
 	return result.AccessToken, result.AccountID, nil
 }
 
-// withLoadedResourceLock locks the active credential resource by its canonical
-// identity, reloads under the lock, and re-locks once if the active resource
-// changed while waiting.
-func (m *TokenManager) withLoadedResourceLock(ctx context.Context, initialKey string, fn func(loadedResource) error) error {
-	lockKey := initialKey
-	for attempt := 0; attempt < 2; attempt++ {
-		if lockKey == "" {
-			loaded, err := m.loadFromStorage()
-			if err != nil {
-				return err
-			}
-			return fn(loaded)
-		}
-		unlock, err := acquireResourceLocks(ctx, lockKey)
+// writableLockKeys returns the lock keys of every credential source this
+// manager could write: the env-file override when set, otherwise the keyring
+// and the insecure file (the same set Save and Logout lock). The read-only
+// Codex CLI fallback needs no lock.
+func (m *TokenManager) writableLockKeys() []string {
+	if envPath := strings.TrimSpace(os.Getenv(EnvAuthFileVar)); envPath != "" {
+		return []string{fileLockKey(envPath)}
+	}
+	keys := make([]string, 0, 2)
+	if m.keyring != nil {
+		keys = append(keys, m.keyringLockKey())
+	}
+	if path := m.FilePath(); path != "" {
+		keys = append(keys, fileLockKey(path))
+	}
+	return keys
+}
+
+// withLoadedResourceLock locks every writable credential source (in sorted
+// order, so it cannot deadlock with Save or Logout), reloads the active
+// resource under those locks, and runs fn. Holding all candidates means the
+// active source cannot switch (keyring <-> file, CLI -> file) while fn
+// refreshes it. If the reloaded resource is outside the held set (for
+// example the env override or a symlink changed in between), it retries and
+// finally returns errCredentialSourceChanged.
+func (m *TokenManager) withLoadedResourceLock(ctx context.Context, fn func(loadedResource) error) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		keys := m.writableLockKeys()
+		unlock, err := acquireResourceLocks(ctx, keys...)
 		if err != nil {
 			return err
 		}
@@ -333,16 +367,15 @@ func (m *TokenManager) withLoadedResourceLock(ctx context.Context, initialKey st
 			unlock()
 			return lerr
 		}
-		if loaded.lockKey != lockKey && attempt == 0 {
+		if loaded.lockKey != "" && !slices.Contains(keys, loaded.lockKey) {
 			unlock()
-			lockKey = loaded.lockKey
 			continue
 		}
 		err = fn(loaded)
 		unlock()
 		return err
 	}
-	return errors.New("codex credential source changed concurrently")
+	return errCredentialSourceChanged
 }
 
 // Save stores Codex OAuth credentials in either the OS keyring or thimble's
@@ -389,9 +422,9 @@ func (m *TokenManager) Save(ctx context.Context, creds Credentials, insecure boo
 	if m.keyring == nil {
 		return errors.New("OS keyring is disabled; pass --insecure to store Codex OAuth tokens on disk")
 	}
-	raw, err := json.Marshal(creds)
+	raw, err := marshalKeyringCredentials(creds)
 	if err != nil {
-		return fmt.Errorf("marshal codex credentials: %w", err)
+		return err
 	}
 	if err := m.keyring.Set(keyringService, keyringAccount, string(raw)); err != nil {
 		return fmt.Errorf("save codex credentials to OS keyring (rerun with --insecure for file storage): %w", err)
@@ -598,9 +631,9 @@ func (m *TokenManager) persistResource(res loadedResource, creds Credentials) er
 		if m.keyring == nil {
 			return errors.New("persist refreshed codex credentials: OS keyring unavailable")
 		}
-		raw, err := json.Marshal(creds)
+		raw, err := marshalKeyringCredentials(creds)
 		if err != nil {
-			return fmt.Errorf("marshal refreshed codex credentials: %w", err)
+			return fmt.Errorf("persist refreshed codex credentials: %w", err)
 		}
 		if err := m.keyring.Set(keyringService, keyringAccount, string(raw)); err != nil {
 			return fmt.Errorf("persist refreshed codex credentials to OS keyring: %w", err)
@@ -822,12 +855,38 @@ func enrichCredentials(c Credentials) Credentials {
 	return c
 }
 
-func writeCredentialsFile(path string, creds Credentials) error {
+// marshalKeyringCredentials serializes creds for the keyring, enforcing the
+// same size cap as the file reader so every stored form stays loadable.
+func marshalKeyringCredentials(creds Credentials) ([]byte, error) {
+	raw, err := json.Marshal(creds)
+	if err != nil {
+		return nil, fmt.Errorf("marshal codex credentials: %w", err)
+	}
+	if len(raw) > maxAuthFileBytes {
+		return nil, fmt.Errorf("%w: %d bytes exceeds %d", errCredentialsTooLarge, len(raw), maxAuthFileBytes)
+	}
+	return raw, nil
+}
+
+// marshalCredentialsFile serializes creds for an auth file, refusing output
+// larger than readAuthFile accepts.
+func marshalCredentialsFile(creds Credentials) ([]byte, error) {
 	raw, err := json.MarshalIndent(creds, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal codex credentials: %w", err)
+		return nil, fmt.Errorf("marshal codex credentials: %w", err)
 	}
 	raw = append(raw, '\n')
+	if len(raw) > maxAuthFileBytes {
+		return nil, fmt.Errorf("%w: %d bytes exceeds %d", errCredentialsTooLarge, len(raw), maxAuthFileBytes)
+	}
+	return raw, nil
+}
+
+func writeCredentialsFile(path string, creds Credentials) error {
+	raw, err := marshalCredentialsFile(creds)
+	if err != nil {
+		return err
+	}
 	if err := atomicfile.MkdirAllSync(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create codex auth dir: %w", err)
 	}

@@ -133,10 +133,18 @@ func (b *faultBackend) rawValue(service, user string) (string, bool) {
 // 1. KeyringStore State Machine
 // ---------------------------------------------------------------------------
 
+// clientIdentity is the OAuth loopback client identity stored inside an
+// OAuth secret envelope.
+type clientIdentity struct {
+	clientID    string
+	callbackURL string
+}
+
 type keyringModel struct {
 	accounts        []Account
 	activeDID       string
 	oauthSecrets    map[string]oauth.ClientSessionData
+	oauthIdentity   map[string]clientIdentity
 	passwordSecrets map[string]atclient.PasswordSessionData
 
 	failGet faultTarget
@@ -148,8 +156,38 @@ func newKeyringModel() *keyringModel {
 	return &keyringModel{
 		accounts:        []Account{},
 		oauthSecrets:    make(map[string]oauth.ClientSessionData),
+		oauthIdentity:   make(map[string]clientIdentity),
 		passwordSecrets: make(map[string]atclient.PasswordSessionData),
 	}
+}
+
+func (m *keyringModel) indexIdentity(did string) clientIdentity {
+	for _, a := range m.accounts {
+		if a.DID == did {
+			return clientIdentity{clientID: a.ClientID, callbackURL: a.CallbackURL}
+		}
+	}
+	return clientIdentity{}
+}
+
+// preservedIdentity is the identity a session-only write keeps: the one in
+// the current secret, else the index account's.
+func (m *keyringModel) preservedIdentity(did string) clientIdentity {
+	if _, ok := m.oauthSecrets[did]; ok {
+		if id := m.oauthIdentity[did]; id != (clientIdentity{}) {
+			return id
+		}
+	}
+	return m.indexIdentity(did)
+}
+
+// effectiveIdentity is what ResolveOAuthClient must return for a listed
+// OAuth account: the secret's identity wins over index metadata.
+func (m *keyringModel) effectiveIdentity(acc Account) clientIdentity {
+	if id := m.oauthIdentity[acc.DID]; id != (clientIdentity{}) {
+		return id
+	}
+	return clientIdentity{clientID: acc.ClientID, callbackURL: acc.CallbackURL}
 }
 
 func (m *keyringModel) findIdx(selector string) int {
@@ -294,7 +332,10 @@ func (km *keyringMachine) SaveOAuthLogin(t *rapid.T) {
 		}
 		return
 	}
+	// The secret carries the new client identity even if the index write
+	// below fails, so a later refresh never reuses the old login's client_id.
 	km.model.oauthSecrets[did.String()] = sess
+	km.model.oauthIdentity[did.String()] = clientIdentity{clientID: cid, callbackURL: cb}
 	if km.model.failSet.matches(accountIndexKey) {
 		if !errors.Is(err, errInjectedBackend) {
 			t.Fatalf("SaveOAuthLogin: expected injected set index error, got %v", err)
@@ -376,12 +417,19 @@ func (km *keyringMachine) SaveSession(t *rapid.T) {
 		}
 		return
 	}
+	if km.model.failGet.matches(sessionKey(did.String())) {
+		if !errors.Is(err, errInjectedBackend) {
+			t.Fatalf("SaveSession: expected injected get secret error, got %v", err)
+		}
+		return
+	}
 	if km.model.failSet.matches(sessionKey(did.String())) {
 		if !errors.Is(err, errInjectedBackend) {
 			t.Fatalf("SaveSession: expected injected set secret error, got %v", err)
 		}
 		return
 	}
+	km.model.oauthIdentity[did.String()] = km.model.preservedIdentity(did.String())
 	km.model.oauthSecrets[did.String()] = sess
 	if km.model.failSet.matches(accountIndexKey) {
 		if !errors.Is(err, errInjectedBackend) {
@@ -442,118 +490,116 @@ func (km *keyringMachine) SavePasswordSession(t *rapid.T) {
 func (km *keyringMachine) RefreshSession(t *rapid.T) {
 	did := rapid.SampledFrom(km.dids).Draw(t, "did")
 	updated := km.drawOAuthSession(t, did)
+	expected := km.drawExpectedRefresh(t, func() (string, bool) {
+		cur, ok := km.model.oauthSecrets[did.String()]
+		return cur.RefreshToken, ok
+	})
 
-	var expected string
-	switch rapid.IntRange(0, 2).Draw(t, "expectedKind") {
-	case 0:
-		expected = ""
-	case 1:
-		if cur, ok := km.model.oauthSecrets[did.String()]; ok {
-			expected = cur.RefreshToken
-		} else {
-			expected = "missing-tok"
+	applied, err := km.store.RefreshSession(expected, updated)
+	notApplied := func(reason string) {
+		if applied || err != nil {
+			t.Fatalf("RefreshSession %s: got (%v, %v), want (false, nil)", reason, applied, err)
 		}
-	case 2:
-		expected = "stale-refresh-tok"
 	}
-
-	err := km.store.RefreshSession(expected, updated)
-	if km.model.failGet.matches(accountIndexKey) {
-		if !errors.Is(err, errInjectedBackend) {
-			t.Fatalf("RefreshSession: expected injected index get error, got %v", err)
+	injected := func(reason string) {
+		if applied || !errors.Is(err, errInjectedBackend) {
+			t.Fatalf("RefreshSession %s: got (%v, %v), want injected error", reason, applied, err)
 		}
+	}
+	if km.model.failGet.matches(accountIndexKey) {
+		injected("index get fault")
 		return
 	}
 	idx := km.model.findIdx(did.String())
 	if idx < 0 || km.model.accounts[idx].Method != AuthMethodOAuth {
-		if err != nil {
-			t.Fatalf("RefreshSession non-oauth/missing: expected nil, got %v", err)
-		}
+		notApplied("non-oauth/missing")
 		return
 	}
-	if expected != "" {
-		if km.model.failGet.matches(sessionKey(did.String())) {
-			if err != nil {
-				t.Fatalf("RefreshSession secret get fault: expected nil no-op, got %v", err)
-			}
-			return
-		}
-		cur, ok := km.model.oauthSecrets[did.String()]
-		if !ok || cur.RefreshToken != expected {
-			if err != nil {
-				t.Fatalf("RefreshSession CAS mismatch: expected nil, got %v", err)
-			}
-			return
-		}
+	// The secret is always read so its client identity is carried forward.
+	if km.model.failGet.matches(sessionKey(did.String())) {
+		injected("secret get fault")
+		return
+	}
+	cur, ok := km.model.oauthSecrets[did.String()]
+	if expected != "" && (!ok || cur.RefreshToken != expected) {
+		notApplied("CAS mismatch")
+		return
 	}
 	if km.model.failSet.matches(sessionKey(did.String())) {
-		if !errors.Is(err, errInjectedBackend) {
-			t.Fatalf("RefreshSession: expected injected set error, got %v", err)
-		}
+		injected("set fault")
 		return
 	}
+	km.model.oauthIdentity[did.String()] = km.model.preservedIdentity(did.String())
 	km.model.oauthSecrets[did.String()] = updated
-	if err != nil {
-		t.Fatalf("RefreshSession: unexpected error %v", err)
+	if !applied || err != nil {
+		t.Fatalf("RefreshSession: got (%v, %v), want (true, nil)", applied, err)
+	}
+}
+
+// drawExpectedRefresh picks "", the current stored refresh token (or a
+// placeholder when none is stored), or a stale token.
+func (km *keyringMachine) drawExpectedRefresh(t *rapid.T, current func() (string, bool)) string {
+	switch rapid.IntRange(0, 2).Draw(t, "expectedKind") {
+	case 0:
+		return ""
+	case 1:
+		if tok, ok := current(); ok {
+			return tok
+		}
+		return "missing-tok"
+	default:
+		return "stale-refresh-tok"
 	}
 }
 
 func (km *keyringMachine) RefreshPasswordSession(t *rapid.T) {
 	did := rapid.SampledFrom(km.dids).Draw(t, "did")
 	updated := km.drawPasswordSession(t, did)
+	expected := km.drawExpectedRefresh(t, func() (string, bool) {
+		cur, ok := km.model.passwordSecrets[did.String()]
+		return cur.RefreshToken, ok
+	})
 
-	var expected string
-	switch rapid.IntRange(0, 2).Draw(t, "expectedKind") {
-	case 0:
-		expected = ""
-	case 1:
-		if cur, ok := km.model.passwordSecrets[did.String()]; ok {
-			expected = cur.RefreshToken
-		} else {
-			expected = "missing-tok"
+	applied, err := km.store.RefreshPasswordSession(expected, updated)
+	notApplied := func(reason string) {
+		if applied || err != nil {
+			t.Fatalf("RefreshPasswordSession %s: got (%v, %v), want (false, nil)", reason, applied, err)
 		}
-	case 2:
-		expected = "stale-refresh-tok"
 	}
-
-	err := km.store.RefreshPasswordSession(expected, updated)
-	if km.model.failGet.matches(accountIndexKey) {
-		if !errors.Is(err, errInjectedBackend) {
-			t.Fatalf("RefreshPasswordSession: expected injected index get error, got %v", err)
+	injected := func(reason string) {
+		if applied || !errors.Is(err, errInjectedBackend) {
+			t.Fatalf("RefreshPasswordSession %s: got (%v, %v), want injected error", reason, applied, err)
 		}
+	}
+	if km.model.failGet.matches(accountIndexKey) {
+		injected("index get fault")
 		return
 	}
 	idx := km.model.findIdx(did.String())
 	if idx < 0 || km.model.accounts[idx].Method != AuthMethodPassword {
-		if err != nil {
-			t.Fatalf("RefreshPasswordSession non-password/missing: expected nil, got %v", err)
-		}
+		notApplied("non-password/missing")
 		return
 	}
 	if expected != "" {
+		// A backend read failure is an error, not a silent no-op: the caller
+		// must keep its expected token because the store was not updated.
 		if km.model.failGet.matches(passwordKey(did.String())) {
-			if err != nil {
-				t.Fatalf("RefreshPasswordSession secret get fault: expected nil no-op, got %v", err)
-			}
+			injected("secret get fault")
 			return
 		}
 		cur, ok := km.model.passwordSecrets[did.String()]
 		if !ok || cur.RefreshToken != expected {
-			if err != nil {
-				t.Fatalf("RefreshPasswordSession CAS mismatch: expected nil, got %v", err)
-			}
+			notApplied("CAS mismatch")
 			return
 		}
 	}
 	if km.model.failSet.matches(passwordKey(did.String())) {
-		if !errors.Is(err, errInjectedBackend) {
-			t.Fatalf("RefreshPasswordSession: expected injected set error, got %v", err)
-		}
+		injected("set fault")
 		return
 	}
 	km.model.passwordSecrets[did.String()] = updated
-	if err != nil {
-		t.Fatalf("RefreshPasswordSession: unexpected error %v", err)
+	if !applied || err != nil {
+		t.Fatalf("RefreshPasswordSession: got (%v, %v), want (true, nil)", applied, err)
 	}
 }
 
@@ -715,13 +761,8 @@ func (km *keyringMachine) DeleteSession(t *rapid.T) {
 		}
 		return
 	}
-	if km.model.failDel.matches(sessionKey(did.String())) {
-		if !errors.Is(err, errInjectedBackend) {
-			t.Fatalf("DeleteSession: expected injected delete error, got %v", err)
-		}
-		return
-	}
-	delete(km.model.oauthSecrets, did.String())
+	// The index entry goes first so a failure never leaves a listed account
+	// without its secret.
 	if km.model.failSet.matches(accountIndexKey) {
 		if !errors.Is(err, errInjectedBackend) {
 			t.Fatalf("DeleteSession: expected injected save index error, got %v", err)
@@ -729,6 +770,14 @@ func (km *keyringMachine) DeleteSession(t *rapid.T) {
 		return
 	}
 	km.model.removeFromIndex(did.String(), AuthMethodOAuth)
+	if km.model.failDel.matches(sessionKey(did.String())) {
+		if !errors.Is(err, errInjectedBackend) {
+			t.Fatalf("DeleteSession: expected injected delete error, got %v", err)
+		}
+		return
+	}
+	delete(km.model.oauthSecrets, did.String())
+	delete(km.model.oauthIdentity, did.String())
 	if err != nil {
 		t.Fatalf("DeleteSession: unexpected error %v", err)
 	}
@@ -751,13 +800,8 @@ func (km *keyringMachine) DeletePasswordSession(t *rapid.T) {
 		}
 		return
 	}
-	if km.model.failDel.matches(passwordKey(did.String())) {
-		if !errors.Is(err, errInjectedBackend) {
-			t.Fatalf("DeletePasswordSession: expected injected delete error, got %v", err)
-		}
-		return
-	}
-	delete(km.model.passwordSecrets, did.String())
+	// The index entry goes first so a failure never leaves a listed account
+	// without its secret.
 	if km.model.failSet.matches(accountIndexKey) {
 		if !errors.Is(err, errInjectedBackend) {
 			t.Fatalf("DeletePasswordSession: expected injected save index error, got %v", err)
@@ -765,6 +809,13 @@ func (km *keyringMachine) DeletePasswordSession(t *rapid.T) {
 		return
 	}
 	km.model.removeFromIndex(did.String(), AuthMethodPassword)
+	if km.model.failDel.matches(passwordKey(did.String())) {
+		if !errors.Is(err, errInjectedBackend) {
+			t.Fatalf("DeletePasswordSession: expected injected delete error, got %v", err)
+		}
+		return
+	}
+	delete(km.model.passwordSecrets, did.String())
 	if err != nil {
 		t.Fatalf("DeletePasswordSession: unexpected error %v", err)
 	}
@@ -814,13 +865,20 @@ func (km *keyringMachine) Check(t *rapid.T) {
 				t.Fatalf("GetSession(%s) err = %v, want ErrNotFound", did, oerr)
 			}
 		} else {
+			acc := km.model.accounts[idx]
 			wantOAuth, hasSecret := km.model.oauthSecrets[did.String()]
 			if !hasSecret {
-				if !errors.Is(oerr, secretstore.ErrNotFound) {
-					t.Fatalf("GetSession(%s) orphaned err = %v, want ErrNotFound", did, oerr)
-				}
-			} else if oerr != nil || gotOAuth.AccessToken != wantOAuth.AccessToken || gotOAuth.RefreshToken != wantOAuth.RefreshToken || gotOAuth.AccountDID != wantOAuth.AccountDID {
+				t.Fatalf("listed OAuth account %s has no secret", did)
+			}
+			if oerr != nil || gotOAuth.AccessToken != wantOAuth.AccessToken || gotOAuth.RefreshToken != wantOAuth.RefreshToken || gotOAuth.AccountDID != wantOAuth.AccountDID {
 				t.Fatalf("GetSession(%s) = (%+v, %v), want %+v", did, gotOAuth, oerr, wantOAuth)
+			}
+			// Refresh must use the identity that minted the stored session,
+			// even when an index write failed after the secret was saved.
+			resolved, rerr := km.store.ResolveOAuthClient(acc)
+			want := km.model.effectiveIdentity(acc)
+			if rerr != nil || resolved.ClientID != want.clientID || resolved.CallbackURL != want.callbackURL {
+				t.Fatalf("ResolveOAuthClient(%s) = (%+v, %v), want identity %+v", did, resolved, rerr, want)
 			}
 		}
 
@@ -833,10 +891,9 @@ func (km *keyringMachine) Check(t *rapid.T) {
 		} else {
 			wantPW, hasSecret := km.model.passwordSecrets[did.String()]
 			if !hasSecret {
-				if !errors.Is(perr, secretstore.ErrNotFound) {
-					t.Fatalf("GetPasswordSession(%s) orphaned err = %v, want ErrNotFound", did, perr)
-				}
-			} else if perr != nil || *gotPW != wantPW {
+				t.Fatalf("listed password account %s has no secret", did)
+			}
+			if perr != nil || *gotPW != wantPW {
 				t.Fatalf("GetPasswordSession(%s) = (%+v, %v), want %+v", did, gotPW, perr, wantPW)
 			}
 		}
@@ -893,12 +950,13 @@ func (m *fileStoreModel) account() Account {
 }
 
 type fileStoreMachine struct {
-	stateDir string
-	store    *insecureFileStore
-	model    fileStoreModel
-	dids     []syntax.DID
-	handles  []string
-	seq      int
+	stateDir    string
+	store       *insecureFileStore
+	model       fileStoreModel
+	quarantined int // corrupt files moved aside and not yet removed
+	dids        []syntax.DID
+	handles     []string
+	seq         int
 }
 
 func (fm *fileStoreMachine) init(t *rapid.T, testingT *testing.T) {
@@ -1007,27 +1065,66 @@ func (fm *fileStoreMachine) RefreshPasswordSession(t *rapid.T) {
 		expected = "wrong-refresh-token"
 	}
 
-	err := fm.store.RefreshPasswordSession(expected, updated)
+	applied, err := fm.store.RefreshPasswordSession(expected, updated)
 	switch fm.model.state {
-	case fsAbsent:
-		if !errors.Is(err, secretstore.ErrNotFound) {
-			t.Fatalf("RefreshPasswordSession on absent: err = %v, want ErrNotFound", err)
+	case fsAbsent, fsOAuth:
+		if applied || err != nil {
+			t.Fatalf("RefreshPasswordSession with no password session: got (%v, %v), want (false, nil)", applied, err)
 		}
 	case fsCorrupt:
-		if !errors.Is(err, errCredentialsCorrupt) {
-			t.Fatalf("RefreshPasswordSession on corrupt: err = %v, want errCredentialsCorrupt", err)
-		}
-	case fsOAuth:
-		if err != nil {
-			t.Fatalf("RefreshPasswordSession on oauth: err = %v, want nil", err)
+		if applied || !errors.Is(err, errCredentialsCorrupt) {
+			t.Fatalf("RefreshPasswordSession on corrupt: got (%v, %v), want errCredentialsCorrupt", applied, err)
 		}
 	case fsPassword:
-		if err != nil {
-			t.Fatalf("RefreshPasswordSession: %v", err)
+		want := fm.model.password.AccountDID == updated.AccountDID &&
+			(expected == "" || fm.model.password.RefreshToken == expected)
+		if applied != want || err != nil {
+			t.Fatalf("RefreshPasswordSession: got (%v, %v), want (%v, nil)", applied, err, want)
 		}
-		if fm.model.password.AccountDID == updated.AccountDID &&
-			(expected == "" || fm.model.password.RefreshToken == expected) {
+		if want {
 			fm.model.password = updated
+		}
+	}
+}
+
+func (fm *fileStoreMachine) RefreshSession(t *rapid.T) {
+	did := rapid.SampledFrom(fm.dids).Draw(t, "did")
+	updated := oauth.ClientSessionData{
+		AccountDID:   did,
+		SessionID:    "sess",
+		HostURL:      "https://pds.example.com",
+		Scopes:       DefaultScopes(),
+		AccessToken:  fm.nextTok("oacc-cas"),
+		RefreshToken: fm.nextTok("oref-cas"),
+	}
+	var expected string
+	switch rapid.IntRange(0, 2).Draw(t, "expectedMode") {
+	case 0:
+		expected = ""
+	case 1:
+		expected = fm.model.oauth.RefreshToken
+	case 2:
+		expected = "wrong-refresh-token"
+	}
+
+	applied, err := fm.store.RefreshSession(expected, updated)
+	switch fm.model.state {
+	case fsAbsent, fsPassword:
+		if applied || err != nil {
+			t.Fatalf("RefreshSession with no OAuth session: got (%v, %v), want (false, nil)", applied, err)
+		}
+	case fsCorrupt:
+		if applied || !errors.Is(err, errCredentialsCorrupt) {
+			t.Fatalf("RefreshSession on corrupt: got (%v, %v), want errCredentialsCorrupt", applied, err)
+		}
+	case fsOAuth:
+		want := fm.model.oauth.AccountDID == updated.AccountDID &&
+			(expected == "" || fm.model.oauth.RefreshToken == expected)
+		if applied != want || err != nil {
+			t.Fatalf("RefreshSession: got (%v, %v), want (%v, nil)", applied, err, want)
+		}
+		if want {
+			fm.model.oauth = updated
 		}
 	}
 }
@@ -1085,6 +1182,11 @@ func (fm *fileStoreMachine) SetActive(t *rapid.T) {
 			}
 		} else if err != nil {
 			t.Fatalf("setActive(false) on corrupt: err = %v, want nil", err)
+		} else {
+			// Deactivating moves the corrupt file aside so it cannot block
+			// keyring logins.
+			fm.model = fileStoreModel{state: fsAbsent}
+			fm.quarantined++
 		}
 	default:
 		if err != nil {
@@ -1110,9 +1212,10 @@ func (fm *fileStoreMachine) DeleteSession(t *rapid.T) {
 			t.Fatalf("DeleteSession on absent: err = %v, want nil", err)
 		}
 	case fsCorrupt:
-		if !errors.Is(err, errCredentialsCorrupt) {
-			t.Fatalf("DeleteSession on corrupt: err = %v, want errCredentialsCorrupt", err)
+		if err != nil {
+			t.Fatalf("DeleteSession on corrupt: err = %v, want nil (file removed)", err)
 		}
+		fm.model = fileStoreModel{state: fsAbsent}
 	case fsPassword:
 		if err != nil {
 			t.Fatalf("DeleteSession on password: err = %v, want nil", err)
@@ -1142,6 +1245,21 @@ func (fm *fileStoreMachine) InjectCorruptFile(t *rapid.T) {
 	fm.model = fileStoreModel{state: fsCorrupt}
 }
 
+func (fm *fileStoreMachine) RemoveCorrupt(t *rapid.T) {
+	removed, err := fm.store.removeCorrupt()
+	if err != nil {
+		t.Fatalf("removeCorrupt: %v", err)
+	}
+	want := fm.model.state == fsCorrupt || fm.quarantined > 0
+	if removed != want {
+		t.Fatalf("removeCorrupt removed = %v, want %v", removed, want)
+	}
+	if fm.model.state == fsCorrupt {
+		fm.model = fileStoreModel{state: fsAbsent}
+	}
+	fm.quarantined = 0
+}
+
 func (fm *fileStoreMachine) Reopen(t *rapid.T) {
 	s, err := newInsecureFileStore(fm.stateDir)
 	if err != nil {
@@ -1151,6 +1269,10 @@ func (fm *fileStoreMachine) Reopen(t *rapid.T) {
 }
 
 func (fm *fileStoreMachine) Check(t *rapid.T) {
+	quarantined, qerr := fm.store.quarantinedFiles()
+	if qerr != nil || len(quarantined) != fm.quarantined {
+		t.Fatalf("quarantinedFiles = (%v, %v), want %d files", quarantined, qerr, fm.quarantined)
+	}
 	acc, found, active, err := fm.store.FindAccount()
 	switch fm.model.state {
 	case fsAbsent:

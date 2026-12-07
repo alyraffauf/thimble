@@ -68,6 +68,10 @@ type Prepared struct {
 	RepoInstructions     []repoconfig.InstructionDoc
 	PathInstructions     []repoconfig.MatchedPathInstruction
 	RepoConfigError      string
+	// RepoPolicyWarnings lists reasons repository policy was applied only
+	// partially (instruction discovery truncated or glob matching budget
+	// exhausted), so some instructions or ignore rules may be missing.
+	RepoPolicyWarnings []string
 }
 
 // IsTrivialDiff reports whether the non-ignored PR diff is small enough
@@ -77,7 +81,12 @@ func (p Prepared) IsTrivialDiff() bool {
 	if !p.HasPinnedDiff || p.StatsUnknown || p.DiffTruncated {
 		return false
 	}
-	return len(p.ChangedFiles) <= 1 && p.AddedLines+p.DeletedLines <= trivialMaxDiffLines
+	if len(p.ChangedFiles) > 1 {
+		return false
+	}
+	// Compare without adding so huge counts cannot overflow into a small sum.
+	a, d := p.AddedLines, p.DeletedLines
+	return a >= 0 && d >= 0 && a <= trivialMaxDiffLines && d <= trivialMaxDiffLines-a
 }
 
 // Manager maintains bare git mirrors and per-PR worktrees under a single root.
@@ -337,12 +346,19 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 	if policyRef != "" {
 		bundle = repoconfig.LoadFromGit(ctx, checkout, policyRef, rawChanged)
 	}
+	policyWarnings := slices.Clone(bundle.Warnings)
 
 	mainDiff, err := computeFilteredDiff(ctx, checkout, diffBase+".."+resolvedHead, rawChanged, bundle.Config.IgnorePaths, m.maxDiffBytes)
 	if err != nil {
 		return Prepared{}, fmt.Errorf("compute PR diff %s..%s: %w", diffBase, resolvedHead, err)
 	}
-	matchedRules := repoconfig.MatchPathInstructions(bundle.Config.PathInstructions, mainDiff.included)
+	if mainDiff.filterErr != nil {
+		policyWarnings = append(policyWarnings, mainDiff.filterErr.Error())
+	}
+	matchedRules, matchErr := repoconfig.MatchPathInstructions(bundle.Config.PathInstructions, mainDiff.included)
+	if matchErr != nil {
+		policyWarnings = append(policyWarnings, matchErr.Error())
+	}
 
 	var (
 		interDiff            filteredDiff
@@ -357,6 +373,9 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 				interdiffUnavailable = true
 			} else {
 				interDiff = computed
+				if computed.filterErr != nil {
+					policyWarnings = append(policyWarnings, "interdiff "+computed.filterErr.Error())
+				}
 			}
 		} else {
 			interdiffUnavailable = true
@@ -385,6 +404,7 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 		RepoInstructions:     bundle.Instructions,
 		PathInstructions:     matchedRules,
 		RepoConfigError:      bundle.ConfigError,
+		RepoPolicyWarnings:   policyWarnings,
 	}, nil
 }
 
@@ -397,6 +417,9 @@ type filteredDiff struct {
 	addedLines   int
 	deletedLines int
 	statsUnknown bool
+	// filterErr is non-nil when ignore_paths matching stopped early; the
+	// unclassified files are kept in included.
+	filterErr error
 }
 
 func listDiffFiles(ctx context.Context, repoDir, revRange string) ([]string, error) {
@@ -421,10 +444,11 @@ func listDiffFiles(ctx context.Context, repoDir, revRange string) ([]string, err
 }
 
 func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles, ignorePatterns []string, maxBytes int) (filteredDiff, error) {
-	included, ignored := repoconfig.FilterPaths(rawFiles, ignorePatterns)
+	included, ignored, filterErr := repoconfig.FilterPaths(rawFiles, ignorePatterns)
 	res := filteredDiff{
-		included: included,
-		ignored:  ignored,
+		included:  included,
+		ignored:   ignored,
+		filterErr: filterErr,
 	}
 	if len(included) == 0 && len(ignored) > 0 {
 		return res, nil
@@ -441,10 +465,11 @@ func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles
 	if err != nil {
 		return filteredDiff{}, fmt.Errorf("git diff --numstat: %w", err)
 	}
-	added, deleted, unknown := parseNumstatZ(numstatOut, ignoredSet)
+	numstatComplete := !numstatTrunc
+	added, deleted, unknown := parseNumstatZ(numstatOut, numstatComplete, ignoredSet)
 	res.addedLines = added
 	res.deletedLines = deleted
-	res.statsUnknown = unknown || numstatTrunc
+	res.statsUnknown = unknown
 
 	// Build a deterministic stat summary directly from --numstat when ignoring
 	// files (or run capped --stat when unfiltered), avoiding extra git diffs
@@ -460,7 +485,7 @@ func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles
 		}
 		res.stat = statStr
 	} else {
-		res.stat = formatStatFromNumstatZ(numstatOut, ignoredSet, maxDiffStatBytes)
+		res.stat = formatStatFromNumstatZ(numstatOut, numstatComplete, ignoredSet, maxDiffStatBytes)
 	}
 
 	// Generate unified patch with bounded output, chunking pathspecs when
@@ -509,117 +534,141 @@ func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles
 	return res, nil
 }
 
-func parseNumstatZ(raw []byte, ignored map[string]struct{}) (added, deleted int, hasBinaryOrUnknown bool) {
+// numstatEntry is one record decoded from `git diff --numstat -z`.
+type numstatEntry struct {
+	// path is set for ordinary records; oldPath/newPath for rename or copy
+	// records ("<added>\t<deleted>\t\0<old>\0<new>\0").
+	path     string
+	oldPath  string
+	newPath  string
+	isRename bool
+	added    int
+	deleted  int
+	// countsKnown is false for binary files ("-") and unparsable or negative
+	// counts.
+	countsKnown bool
+}
+
+func (e numstatEntry) ignoredBy(ignored map[string]struct{}) bool {
+	if e.isRename {
+		_, skipOld := ignored[e.oldPath]
+		_, skipNew := ignored[e.newPath]
+		return skipOld && skipNew
+	}
+	_, skip := ignored[e.path]
+	return skip
+}
+
+func (e numstatEntry) displayPath() string {
+	if e.isRename {
+		return e.oldPath + " => " + e.newPath
+	}
+	return e.path
+}
+
+// decodeNumstatZ decodes `git diff --numstat -z` output, in which git ends
+// every record with NUL. Bytes after the last NUL are a partial record and are
+// discarded: complete=false means raw was cut at a byte cap, and a complete
+// input that does not end in NUL is malformed. intact is true only when raw
+// was complete, NUL-terminated, and every record was well formed; a rename
+// record missing its paths stops decoding.
+func decodeNumstatZ(raw []byte, complete bool) (entries []numstatEntry, intact bool) {
+	intact = complete
+	if len(raw) > 0 && raw[len(raw)-1] != 0 {
+		intact = false
+		raw = raw[:bytes.LastIndexByte(raw, 0)+1]
+	}
 	tokens := bytes.Split(raw, []byte{0})
 	for i := 0; i < len(tokens); i++ {
-		entry := tokens[i]
-		if len(entry) == 0 {
+		token := tokens[i]
+		if len(token) == 0 {
 			continue
 		}
-		parts := bytes.SplitN(entry, []byte{'\t'}, 3)
+		parts := bytes.SplitN(token, []byte{'\t'}, 3)
 		if len(parts) < 3 {
 			continue
 		}
+		var entry numstatEntry
 		if len(parts[2]) == 0 {
-			// Git -z rename/copy format: "<added>\t<deleted>\t\0<oldpath>\0<newpath>\0".
 			if i+2 >= len(tokens) || len(tokens[i+1]) == 0 || len(tokens[i+2]) == 0 {
-				hasBinaryOrUnknown = true
-				break
+				return entries, false
 			}
-			oldPath := string(tokens[i+1])
-			newPath := string(tokens[i+2])
+			entry.isRename = true
+			entry.oldPath = string(tokens[i+1])
+			entry.newPath = string(tokens[i+2])
 			i += 2
-			_, skipOld := ignored[oldPath]
-			_, skipNew := ignored[newPath]
-			if skipOld && skipNew {
-				continue
-			}
 		} else {
-			filePath := string(parts[2])
-			if _, skip := ignored[filePath]; skip {
-				continue
-			}
+			entry.path = string(parts[2])
 		}
-		aStr := strings.TrimSpace(string(parts[0]))
-		dStr := strings.TrimSpace(string(parts[1]))
-		if aStr == "-" || dStr == "-" {
+		a, errA := strconv.Atoi(strings.TrimSpace(string(parts[0])))
+		d, errD := strconv.Atoi(strings.TrimSpace(string(parts[1])))
+		if errA == nil && errD == nil && a >= 0 && d >= 0 {
+			entry.added, entry.deleted, entry.countsKnown = a, d, true
+		}
+		entries = append(entries, entry)
+	}
+	return entries, intact
+}
+
+// addLineCount adds n to total, reporting false (and leaving total unchanged)
+// on overflow.
+func addLineCount(total *int, n int) bool {
+	if n < 0 || *total > math.MaxInt-n {
+		return false
+	}
+	*total += n
+	return true
+}
+
+func parseNumstatZ(raw []byte, complete bool, ignored map[string]struct{}) (added, deleted int, hasBinaryOrUnknown bool) {
+	entries, intact := decodeNumstatZ(raw, complete)
+	hasBinaryOrUnknown = !intact
+	for _, e := range entries {
+		if e.ignoredBy(ignored) {
+			continue
+		}
+		if !e.countsKnown {
 			hasBinaryOrUnknown = true
 			continue
 		}
-		a, errA := strconv.Atoi(aStr)
-		d, errD := strconv.Atoi(dStr)
-		if errA != nil || errD != nil || a < 0 || d < 0 {
+		if added > math.MaxInt-e.added || deleted > math.MaxInt-e.deleted {
 			hasBinaryOrUnknown = true
 			continue
 		}
-		if added > math.MaxInt-a || deleted > math.MaxInt-d {
-			hasBinaryOrUnknown = true
-			continue
-		}
-		added += a
-		deleted += d
+		added += e.added
+		deleted += e.deleted
 	}
 	return added, deleted, hasBinaryOrUnknown
 }
 
-func formatStatFromNumstatZ(raw []byte, ignored map[string]struct{}, maxBytes int) string {
+const statTruncationNotice = "\n... (stat truncated)"
+
+// formatStatFromNumstatZ renders a `git diff --stat`-like summary from numstat
+// output, skipping ignored paths. When raw is incomplete (or malformed) the
+// totals line is omitted and a truncation notice is appended, since totals
+// over a prefix would be misleading.
+func formatStatFromNumstatZ(raw []byte, complete bool, ignored map[string]struct{}, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
 	}
-	const truncationNotice = "\n... (stat truncated)"
+	entries, intact := decodeNumstatZ(raw, complete)
 	var b strings.Builder
 	fileCount := 0
 	totalAdded, totalDeleted := 0, 0
-	truncated := false
-	tokens := bytes.Split(raw, []byte{0})
-	for i := 0; i < len(tokens); i++ {
-		entry := tokens[i]
-		if len(entry) == 0 {
+	totalsOverflowed := false
+	truncated := !intact
+	for _, e := range entries {
+		if e.ignoredBy(ignored) {
 			continue
-		}
-		parts := bytes.SplitN(entry, []byte{'\t'}, 3)
-		if len(parts) < 3 {
-			continue
-		}
-		var filePath string
-		if len(parts[2]) == 0 {
-			if i+2 >= len(tokens) || len(tokens[i+1]) == 0 || len(tokens[i+2]) == 0 {
-				break
-			}
-			oldPath := string(tokens[i+1])
-			newPath := string(tokens[i+2])
-			i += 2
-			_, skipOld := ignored[oldPath]
-			_, skipNew := ignored[newPath]
-			if skipOld && skipNew {
-				continue
-			}
-			filePath = oldPath + " => " + newPath
-		} else {
-			filePath = string(parts[2])
-			if _, skip := ignored[filePath]; skip {
-				continue
-			}
 		}
 		fileCount++
-		aStr := strings.TrimSpace(string(parts[0]))
-		dStr := strings.TrimSpace(string(parts[1]))
-		if aStr == "-" || dStr == "-" {
-			fmt.Fprintf(&b, " %s | Bin\n", filePath)
-		} else {
-			a, errA := strconv.Atoi(aStr)
-			d, errD := strconv.Atoi(dStr)
-			if errA != nil || errD != nil || a < 0 || d < 0 {
-				fmt.Fprintf(&b, " %s | Bin\n", filePath)
-			} else {
-				if totalAdded <= math.MaxInt-a {
-					totalAdded += a
-				}
-				if totalDeleted <= math.MaxInt-d {
-					totalDeleted += d
-				}
-				fmt.Fprintf(&b, " %s | +%d -%d\n", filePath, a, d)
+		if e.countsKnown {
+			if !addLineCount(&totalAdded, e.added) || !addLineCount(&totalDeleted, e.deleted) {
+				totalsOverflowed = true
 			}
+			fmt.Fprintf(&b, " %s | +%d -%d\n", e.displayPath(), e.added, e.deleted)
+		} else {
+			fmt.Fprintf(&b, " %s | Bin\n", e.displayPath())
 		}
 		if b.Len() > maxBytes {
 			truncated = true
@@ -627,11 +676,15 @@ func formatStatFromNumstatZ(raw []byte, ignored map[string]struct{}, maxBytes in
 		}
 	}
 	if !truncated && fileCount > 0 {
-		fmt.Fprintf(&b, " %d files changed, %d insertions(+), %d deletions(-)", fileCount, totalAdded, totalDeleted)
+		if totalsOverflowed {
+			fmt.Fprintf(&b, " %d files changed (line totals overflowed)", fileCount)
+		} else {
+			fmt.Fprintf(&b, " %d files changed, %d insertions(+), %d deletions(-)", fileCount, totalAdded, totalDeleted)
+		}
 	}
 	out := strings.TrimSpace(b.String())
 	if truncated || len(out) > maxBytes {
-		return gitcmd.AppendTruncationNotice(out, maxBytes, truncationNotice)
+		return gitcmd.AppendTruncationNotice(out, maxBytes, statTruncationNotice)
 	}
 	return out
 }
@@ -905,10 +958,16 @@ func (m *Manager) evictIdleMirror(
 	}
 	defer unlockMirror()
 
-	// Never remove a mirror that still has any checked-out PR worktree.
+	// Never remove a mirror that still has any checked-out PR worktree. Only
+	// a missing or empty checkouts directory proves that; any other read
+	// error (EACCES, EIO) leaves the mirror in place and is reported.
 	repoCheckoutsDir := filepath.Join(checkoutsRoot, repoSeg)
-	if entries, err := os.ReadDir(repoCheckoutsDir); err == nil && len(entries) > 0 {
+	entries, err := os.ReadDir(repoCheckoutsDir)
+	switch {
+	case err == nil && len(entries) > 0:
 		return nil
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("inspect checkouts for mirror %s: %w", repoSeg, err)
 	}
 	mirrorPath := filepath.Join(mirrorsRoot, repoSeg+".git")
 	info, err := os.Stat(mirrorPath)

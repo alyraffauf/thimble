@@ -323,20 +323,12 @@ func (m *SessionManager) AccessToken(ctx context.Context) (string, error) {
 		return token, nil
 	}
 
-	account, source, err := m.activeAccount()
-	if err != nil {
-		return "", err
-	}
-	unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
+	account, source, unlock, err := m.lockActiveAccount(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
 
-	account, source, err = m.activeAccount()
-	if err != nil {
-		return "", err
-	}
 	if account.Method == AuthMethodOAuth {
 		session, err := m.resumeOAuthSessionLocked(ctx, account, source, true)
 		if err != nil {
@@ -443,27 +435,43 @@ func (m *SessionManager) guardedPasswordPersist(source sessionSource, initialRef
 		defer mu.Unlock()
 
 		if !callerHoldsLock {
-			unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
+			unlock, err := acquireResourceLocks(ctx, m.allStoreLockKeys()...)
 			if err != nil {
 				return
 			}
 			defer unlock()
 		}
 
-		var err error
+		var applied bool
 		if source == sessionSourceInsecureFile {
-			err = m.insecureStore.RefreshPasswordSession(expectedRefresh, updated)
+			applied, _ = m.insecureStore.RefreshPasswordSession(expectedRefresh, updated)
 		} else {
-			err = m.store.RefreshPasswordSession(expectedRefresh, updated)
+			applied, _ = m.store.RefreshPasswordSession(expectedRefresh, updated)
 		}
-		if err == nil {
+		// Advance only after the new token is actually stored: after a failed
+		// write the store still holds expectedRefresh, and the next rotation
+		// must be able to replace it.
+		if applied {
 			expectedRefresh = updated.RefreshToken
 		}
 	}
 }
 
 func (m *SessionManager) storedSessionStatus(ctx context.Context) (Status, error) {
-	account, source, err := m.activeAccount()
+	var (
+		out struct {
+			DID    string `json:"did"`
+			Handle string `json:"handle"`
+		}
+		did       syntax.DID
+		pdsHost   string
+		clientErr error
+		getErr    error
+	)
+
+	// Resolve the active account under every store lock, run the session
+	// probe, and release the locks before any optional ResolveHandle lookup.
+	account, source, unlock, err := m.lockActiveAccount(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNotAuthenticated) {
 			m.mu.Lock()
@@ -476,36 +484,6 @@ func (m *SessionManager) storedSessionStatus(ctx context.Context) (Status, error
 		didStr := m.did.String()
 		m.mu.Unlock()
 		return Status{Configured: configured, DID: didStr}, err
-	}
-
-	var (
-		out struct {
-			DID    string `json:"did"`
-			Handle string `json:"handle"`
-		}
-		did       syntax.DID
-		pdsHost   string
-		clientErr error
-		getErr    error
-	)
-
-	unlock, err := acquireResourceLocks(ctx, m.lockKeysForSource(source)...)
-	if err != nil {
-		return Status{}, err
-	}
-
-	// Re-resolve active account once under lock, run the session probe, and
-	// release the lock before any optional ResolveHandle directory lookup.
-	account, source, err = m.activeAccount()
-	if err != nil {
-		unlock()
-		if errors.Is(err, ErrNotAuthenticated) {
-			m.mu.Lock()
-			didStr := m.did.String()
-			m.mu.Unlock()
-			return Status{DID: didStr}, nil
-		}
-		return Status{}, err
 	}
 
 	var client *atclient.APIClient
@@ -639,6 +617,16 @@ func (m *SessionManager) resumeOAuthSessionLocked(
 	if rawStore == nil {
 		return nil, ErrNotAuthenticated
 	}
+	if source != sessionSourceInsecureFile {
+		// The identity stored with the session wins over index metadata.
+		account, err = m.store.ResolveOAuthClient(account)
+		if err != nil {
+			if errors.Is(err, secretstore.ErrNotFound) {
+				return nil, ErrNotAuthenticated
+			}
+			return nil, err
+		}
+	}
 
 	existing, err := rawStore.GetSession(ctx, did, "")
 	if err != nil {
@@ -714,20 +702,26 @@ func (g *guardedOAuthStore) SaveSession(ctx context.Context, sess oauth.ClientSe
 	defer g.mu.Unlock()
 
 	if !g.callerHoldsLock {
-		unlock, err := acquireResourceLocks(ctx, g.mgr.lockKeysForSource(g.source)...)
+		unlock, err := acquireResourceLocks(ctx, g.mgr.allStoreLockKeys()...)
 		if err != nil {
 			return err
 		}
 		defer unlock()
 	}
 
-	var err error
-	if g.source == sessionSourceKeyring && g.mgr.store != nil {
-		err = g.mgr.store.RefreshSession(g.expectedRefresh, sess)
-	} else {
-		err = g.inner.SaveSession(ctx, sess)
+	var (
+		applied bool
+		err     error
+	)
+	switch {
+	case g.source == sessionSourceInsecureFile && g.mgr.insecureStore != nil:
+		applied, err = g.mgr.insecureStore.RefreshSession(g.expectedRefresh, sess)
+	case g.mgr.store != nil:
+		applied, err = g.mgr.store.RefreshSession(g.expectedRefresh, sess)
+	default:
+		return errors.New("no credential store for OAuth refresh")
 	}
-	if err == nil {
+	if applied {
 		g.expectedRefresh = sess.RefreshToken
 	}
 	return err

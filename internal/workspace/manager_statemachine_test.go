@@ -259,6 +259,9 @@ func (sm *workspaceSM) PrepareFromOrigin(t *rapid.T) {
 		if prep.RepoConfigError != "" {
 			t.Fatalf("unexpected RepoConfigError: %s", prep.RepoConfigError)
 		}
+		if len(prep.RepoPolicyWarnings) != 0 {
+			t.Fatalf("unexpected RepoPolicyWarnings: %q", prep.RepoPolicyWarnings)
+		}
 		if len(prep.RepoInstructions) != 1 || prep.RepoInstructions[0].Content != fx.authenticNote {
 			t.Fatalf("expected authentic target AGENTS.md (immune to git replace), got %+v", prep.RepoInstructions)
 		}
@@ -405,10 +408,19 @@ func (sm *workspaceSM) PrepareMissingTargetBranchFails(t *rapid.T) {
 	if err == nil {
 		t.Fatalf("Prepare with nonexistent TargetBranch unexpectedly succeeded")
 	}
-	// Mirror may have been cloned/fetched before target branch resolution failed.
-	if _, serr := os.Stat(sm.mgr.mirrorDir(fx.repoDID)); serr == nil {
-		if _, ok := sm.mirrors[fx.repoDID]; !ok {
-			sm.mirrors[fx.repoDID] = &modelMirror{aged: false, ageHrs: 0}
+	// The mirror may have been cloned or fetched before target-branch
+	// resolution failed. Whether git's writes refreshed the mirror directory
+	// mtime depends on which files it replaced, so the model reads the age
+	// TTL eviction will see instead of predicting it.
+	if info, serr := os.Stat(sm.mgr.mirrorDir(fx.repoDID)); serr == nil {
+		mirror, ok := sm.mirrors[fx.repoDID]
+		if !ok {
+			mirror = &modelMirror{}
+			sm.mirrors[fx.repoDID] = mirror
+		}
+		if time.Since(info.ModTime()) < time.Hour {
+			mirror.aged = false
+			mirror.ageHrs = 0
 		}
 	}
 }
@@ -423,10 +435,10 @@ func (sm *workspaceSM) RemoveWorktree(t *rapid.T) {
 	delete(sm.worktrees, wtKey{repoDID: fx.repoDID, ticketRkey: ticket})
 }
 
-func (sm *workspaceSM) ToggleActiveDir(t *rapid.T) {
-	if len(sm.worktrees) == 0 {
-		return
-	}
+// sortedWorktreeKeys returns model worktree keys in a stable order. Rapid
+// replays draws positionally, so drawing while ranging over a map would bind
+// each draw to a different worktree on replay and make failures unshrinkable.
+func (sm *workspaceSM) sortedWorktreeKeys() []wtKey {
 	keys := make([]wtKey, 0, len(sm.worktrees))
 	for k := range sm.worktrees {
 		keys = append(keys, k)
@@ -437,13 +449,22 @@ func (sm *workspaceSM) ToggleActiveDir(t *rapid.T) {
 		}
 		return strings.Compare(a.ticketRkey, b.ticketRkey)
 	})
+	return keys
+}
+
+func (sm *workspaceSM) ToggleActiveDir(t *rapid.T) {
+	if len(sm.worktrees) == 0 {
+		return
+	}
+	keys := sm.sortedWorktreeKeys()
 	k := keys[rapid.IntRange(0, len(keys)-1).Draw(t, "toggleIdx")]
 	sm.worktrees[k].active = !sm.worktrees[k].active
 }
 
 func (sm *workspaceSM) AgeWorktreesAndMirrors(t *rapid.T) {
 	oldTime := time.Now().Add(-2 * time.Hour)
-	for _, wt := range sm.worktrees {
+	for _, k := range sm.sortedWorktreeKeys() {
+		wt := sm.worktrees[k]
 		if rapid.Bool().Draw(t, "ageWT") {
 			if err := os.Chtimes(wt.dir, oldTime, oldTime); err != nil {
 				t.Fatalf("chtimes worktree %s: %v", wt.dir, err)
@@ -637,20 +658,30 @@ func (sm *workspaceSM) Check(t *rapid.T) {
 	}
 }
 
+// withBoundedRapid lowers -rapid.checks / -rapid.steps for slow git-backed
+// state machines, but only for flags the caller did not pass explicitly so
+// command-line overrides (e.g. -rapid.checks=1000) still take effect.
 func withBoundedRapid(t *testing.T, maxChecks, maxSteps int) func() {
 	t.Helper()
-	cf := flag.Lookup("rapid.checks")
-	sf := flag.Lookup("rapid.steps")
-	if cf == nil || sf == nil {
-		return func() {}
+	explicit := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	var restores []func()
+	for _, override := range []struct {
+		name  string
+		value int
+	}{{"rapid.checks", maxChecks}, {"rapid.steps", maxSteps}} {
+		f := flag.Lookup(override.name)
+		if f == nil || explicit[override.name] {
+			continue
+		}
+		orig := f.Value.String()
+		_ = f.Value.Set(strconv.Itoa(override.value))
+		restores = append(restores, func() { _ = f.Value.Set(orig) })
 	}
-	origChecks := cf.Value.String()
-	origSteps := sf.Value.String()
-	_ = cf.Value.Set(strconv.Itoa(maxChecks))
-	_ = sf.Value.Set(strconv.Itoa(maxSteps))
 	return func() {
-		_ = cf.Value.Set(origChecks)
-		_ = sf.Value.Set(origSteps)
+		for _, restore := range restores {
+			restore()
+		}
 	}
 }
 
@@ -718,5 +749,52 @@ func TestEvictStaleWorktreesPreservesMirrorMtimeForTTL(t *testing.T) {
 	}
 	if stats.MirrorsEvicted != 1 {
 		t.Fatalf("expected aged idle mirror to be evicted by MirrorTTL after stale worktree removal, got MirrorsEvicted=%d", stats.MirrorsEvicted)
+	}
+}
+
+// A checkouts directory that cannot be read proves nothing about whether
+// worktrees still reference the mirror, so mirror eviction must refuse and
+// report the error instead of deleting the shared mirror.
+func TestPruneWorkspacesKeepsMirrorWhenCheckoutsUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	ctx := context.Background()
+	fx := buildRepoFixture(t, 0)
+	mgr := NewManager(t.TempDir())
+	if _, err := mgr.Prepare(ctx, Request{
+		RepoDID:        fx.repoDID,
+		TicketRkey:     "ticket-alpha",
+		TargetCloneURL: fx.originDir,
+		BaseOID:        fx.mainOID,
+		HeadOID:        fx.originPR1OID,
+	}); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	mirror := mgr.mirrorDir(fx.repoDID)
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(mirror, old, old); err != nil {
+		t.Fatal(err)
+	}
+	repoCheckouts := filepath.Dir(mgr.CheckoutDir(fx.repoDID, "ticket-alpha"))
+	if err := os.Chmod(repoCheckouts, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(repoCheckouts, 0o755) })
+
+	for _, opts := range []PruneOptions{
+		{MirrorTTL: time.Hour},
+		{MaxWorkspaceBytes: 1},
+	} {
+		stats, err := mgr.PruneWorkspaces(ctx, opts)
+		if err == nil {
+			t.Fatalf("PruneWorkspaces(%+v) succeeded with unreadable checkouts dir", opts)
+		}
+		if stats.MirrorsEvicted != 0 {
+			t.Fatalf("PruneWorkspaces(%+v) evicted %d mirrors", opts, stats.MirrorsEvicted)
+		}
+		if _, err := os.Stat(mirror); err != nil {
+			t.Fatalf("mirror removed despite unreadable checkouts (%+v): %v", opts, err)
+		}
 	}
 }

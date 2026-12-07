@@ -127,15 +127,44 @@ const (
 	oauthModeHTTPError
 )
 
+// mockCodexOAuthServer is a fake token endpoint that, like the real one,
+// accepts each refresh token once: a token must be registered (issued at
+// login or by a previous rotation) and is consumed by a successful refresh.
+// Presenting a consumed token returns invalid_grant and counts a reuse.
 type mockCodexOAuthServer struct {
 	srv          *httptest.Server
 	mu           sync.Mutex
 	mode         oauthServerMode
 	nextSeq      int
 	calls        atomic.Int64
+	reuses       atomic.Int64
 	lastRefresh  string
 	expiresInSec int
 	switchAcctID string
+	valid        map[string]bool
+	spent        map[string]bool
+}
+
+// register marks refreshToken as issued and unspent.
+func (m *mockCodexOAuthServer) register(refreshToken string) {
+	if refreshToken == "" {
+		return
+	}
+	m.mu.Lock()
+	m.valid[refreshToken] = true
+	m.mu.Unlock()
+}
+
+func (m *mockCodexOAuthServer) reset() {
+	m.calls.Store(0)
+	m.reuses.Store(0)
+	m.mu.Lock()
+	m.nextSeq = 0
+	m.mode = oauthModeRotate
+	m.expiresInSec = 3600
+	m.valid = make(map[string]bool)
+	m.spent = make(map[string]bool)
+	m.mu.Unlock()
 }
 
 func newMockCodexOAuthServer() *mockCodexOAuthServer {
@@ -143,6 +172,8 @@ func newMockCodexOAuthServer() *mockCodexOAuthServer {
 		mode:         oauthModeRotate,
 		expiresInSec: 3600,
 		switchAcctID: "acct-switched",
+		valid:        make(map[string]bool),
+		spent:        make(map[string]bool),
 	}
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.calls.Add(1)
@@ -156,16 +187,24 @@ func newMockCodexOAuthServer() *mockCodexOAuthServer {
 		seq := m.nextSeq
 		expSec := m.expiresInSec
 		switchAcct := m.switchAcctID
+		newRefresh := fmt.Sprintf("rt-rot-%d", seq)
+		accepted := mode != oauthModeHTTPError && m.valid[reqRefresh]
+		if accepted {
+			delete(m.valid, reqRefresh)
+			m.spent[reqRefresh] = true
+			m.valid[newRefresh] = true
+		} else if mode != oauthModeHTTPError && m.spent[reqRefresh] {
+			m.reuses.Add(1)
+		}
 		m.mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
-		if mode == oauthModeHTTPError {
+		if !accepted {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
 			return
 		}
 
-		newRefresh := fmt.Sprintf("rt-rot-%d", seq)
 		var accessTok string
 		switch mode {
 		case oauthModeRotate:
@@ -245,6 +284,15 @@ type codexModel struct {
 	oauthExp   int
 	oauthCalls int64
 	nextSeq    int
+
+	// spent holds refresh tokens consumed by a successful rotation.
+	spent map[string]bool
+	// lost holds spent tokens whose replacement existed only in a pending
+	// persist dropped by Reopen; storage legitimately still holds them.
+	lost map[string]bool
+	// expectedReuses counts refresh attempts the model predicts with a lost
+	// token; any other reuse of a spent token is a bug.
+	expectedReuses int64
 }
 
 type loadedModelRes struct {
@@ -281,6 +329,16 @@ func (m *codexModel) load(keyringKey, fileKey string) (loadedModelRes, error) {
 		return loadedModelRes{}, errors.New("corrupt or unreadable codex cli")
 	}
 	return loadedModelRes{}, ErrNotAuthenticated
+}
+
+// dropPending discards pending rotated credentials without persisting them
+// (Reopen, Save, Logout). If storage still holds the spent token they
+// replaced, a later refresh legitimately presents it, so it is marked lost.
+func (m *codexModel) dropPending(lockKey string) {
+	if p, ok := m.pending[lockKey]; ok {
+		m.lost[p.priorRefreshToken] = true
+		delete(m.pending, lockKey)
+	}
 }
 
 func (m *codexModel) isExpired(c Credentials, skew time.Duration) bool {
@@ -341,6 +399,13 @@ func (m *codexModel) refreshAndPersist(res loadedModelRes) (Credentials, error) 
 	if m.oauthMode == oauthModeHTTPError {
 		return Credentials{}, errors.New("oauth error")
 	}
+	if m.spent[res.creds.RefreshToken] {
+		if m.lost[res.creds.RefreshToken] {
+			m.expectedReuses++
+		}
+		return Credentials{}, errors.New("invalid_grant: refresh token already used")
+	}
+	m.spent[res.creds.RefreshToken] = true
 
 	var refreshed Credentials
 	newRefresh := fmt.Sprintf("rt-rot-%d", seq)
@@ -417,12 +482,7 @@ type codexMachine struct {
 func (cm *codexMachine) init(t *rapid.T, testingT *testing.T, srv *mockCodexOAuthServer) {
 	cm.testingT = testingT
 	cm.oauthSrv = srv
-	cm.oauthSrv.calls.Store(0)
-	cm.oauthSrv.mu.Lock()
-	cm.oauthSrv.nextSeq = 0
-	cm.oauthSrv.mode = oauthModeRotate
-	cm.oauthSrv.expiresInSec = 3600
-	cm.oauthSrv.mu.Unlock()
+	cm.oauthSrv.reset()
 
 	tmp := testingT.TempDir()
 	cm.dataDir = filepath.Join(tmp, "data")
@@ -435,6 +495,8 @@ func (cm *codexMachine) init(t *rapid.T, testingT *testing.T, srv *mockCodexOAut
 		clock:     clock,
 		oauthMode: oauthModeRotate,
 		oauthExp:  3600,
+		spent:     make(map[string]bool),
+		lost:      make(map[string]bool),
 	}
 	cm.newManager()
 }
@@ -492,6 +554,8 @@ func (cm *codexMachine) drawCreds(t *rapid.T) Credentials {
 	if rapid.IntRange(0, 6).Draw(t, "emptyRefresh") == 0 {
 		refTok = ""
 	}
+	// Each drawn credential models a fresh login that issued refTok.
+	cm.oauthSrv.register(refTok)
 
 	return Credentials{
 		AccessToken:  accTok,
@@ -518,7 +582,7 @@ func (cm *codexMachine) Save(t *rapid.T) {
 
 	if insecure {
 		cm.model.file = storedSlot{state: slotValid, creds: enriched}
-		delete(cm.model.pending, cm.fileKey())
+		cm.model.dropPending(cm.fileKey())
 		if cm.model.failDel {
 			if !cm.model.failGet && (cm.model.keyring.state == slotValid || cm.model.keyring.state == slotCorrupt) {
 				if err == nil {
@@ -527,14 +591,14 @@ func (cm *codexMachine) Save(t *rapid.T) {
 				return
 			}
 			// Delete failed, but Get returned fault or absent -> Save ignores error and clears keyring pending.
-			delete(cm.model.pending, cm.keyringKey())
+			cm.model.dropPending(cm.keyringKey())
 			if err != nil {
 				t.Fatalf("Save(insecure=true) unexpected error when keyring absent/unreadable: %v", err)
 			}
 			return
 		}
 		cm.model.keyring = storedSlot{state: slotAbsent}
-		delete(cm.model.pending, cm.keyringKey())
+		cm.model.dropPending(cm.keyringKey())
 		if err != nil {
 			t.Fatalf("Save(insecure=true): %v", err)
 		}
@@ -549,9 +613,9 @@ func (cm *codexMachine) Save(t *rapid.T) {
 		return
 	}
 	cm.model.keyring = storedSlot{state: slotValid, creds: enriched}
-	delete(cm.model.pending, cm.keyringKey())
+	cm.model.dropPending(cm.keyringKey())
 	cm.model.file = storedSlot{state: slotAbsent}
-	delete(cm.model.pending, cm.fileKey())
+	cm.model.dropPending(cm.fileKey())
 	if err != nil {
 		t.Fatalf("Save(insecure=false): %v", err)
 	}
@@ -577,13 +641,13 @@ func (cm *codexMachine) Logout(t *rapid.T) {
 		keyringRemoved = true
 		cm.model.keyring = storedSlot{state: slotAbsent}
 	}
-	delete(cm.model.pending, cm.keyringKey())
+	cm.model.dropPending(cm.keyringKey())
 
 	if cm.model.file.state != slotAbsent {
 		fileRemoved = true
 		cm.model.file = storedSlot{state: slotAbsent}
 	}
-	delete(cm.model.pending, cm.fileKey())
+	cm.model.dropPending(cm.fileKey())
 
 	wantRemoved := keyringRemoved || fileRemoved
 	if keyringErr && !keyringHasData && fileRemoved {
@@ -739,6 +803,7 @@ func (cm *codexMachine) ExternalRotate(t *rapid.T) {
 		Plan:         "pro",
 		ExpiresAt:    cm.model.clock.Add(time.Duration(rapid.SampledFrom([]int{-10, 1800}).Draw(t, "extTTL")) * time.Second),
 	}
+	cm.oauthSrv.register(fresh.RefreshToken)
 	raw, _ := json.Marshal(fresh)
 	if targetKeyring {
 		cm.keyring.externalSet(keyringService, keyringAccount, string(raw))
@@ -840,8 +905,11 @@ func (cm *codexMachine) AdvanceClock(t *rapid.T) {
 }
 
 func (cm *codexMachine) Reopen(t *rapid.T) {
-	// Reopening drops in-memory pendingPersist, while preserving keyring, file, and CLI state.
-	clear(cm.model.pending)
+	// Reopening drops in-memory pendingPersist, while preserving keyring, file,
+	// and CLI state.
+	for key := range cm.model.pending {
+		cm.model.dropPending(key)
+	}
 	cm.newManager()
 }
 
@@ -849,6 +917,11 @@ func (cm *codexMachine) Check(t *rapid.T) {
 	// 1. Exact OAuth HTTP call count verifies cache hits, dedup, and pending-flush-without-re-exchange.
 	if gotCalls := cm.oauthSrv.calls.Load(); gotCalls != cm.model.oauthCalls {
 		t.Fatalf("OAuth server call count = %d, want %d", gotCalls, cm.model.oauthCalls)
+	}
+	// Spent refresh tokens are only ever presented after Reopen dropped the
+	// pending credentials that replaced them.
+	if got := cm.oauthSrv.reuses.Load(); got != cm.model.expectedReuses {
+		t.Fatalf("OAuth server saw %d spent refresh-token reuses, want %d (only after Reopen lost pending credentials)", got, cm.model.expectedReuses)
 	}
 
 	// 2. Status() must be read-only (0 extra OAuth calls) and match model exactly.

@@ -121,8 +121,10 @@ func (m *SessionManager) logoutAccountLocked(ctx context.Context, account Accoun
 	}
 	switch account.Method {
 	case AuthMethodOAuth:
-		if app, err := m.oauthAppForAccount(account, m.store); err == nil {
-			_ = app.Logout(ctx, did, "")
+		if resolved, err := m.store.ResolveOAuthClient(account); err == nil {
+			if app, err := m.oauthAppForAccount(resolved, m.store); err == nil {
+				_ = app.Logout(ctx, did, "")
+			}
 		}
 		if err := m.store.DeleteSession(ctx, did, ""); err != nil {
 			return fmt.Errorf("clear local session: %w", err)
@@ -170,8 +172,21 @@ func (m *SessionManager) LogoutAll(ctx context.Context) error {
 	}
 
 	_, hasFileAccount, _, fileErr := m.findInsecureFileAccount()
+	// A corrupt credentials file (or a quarantined copy) is still plaintext
+	// credential material, so logging out of everything deletes it.
+	hasCorruptFile := errors.Is(fileErr, errCredentialsCorrupt)
+	if hasCorruptFile {
+		fileErr = nil
+	}
+	var quarantined []string
+	if m.insecureStore != nil {
+		var qerr error
+		quarantined, qerr = m.insecureStore.quarantinedFiles()
+		fileErr = errors.Join(fileErr, qerr)
+	}
 
-	if len(keyringAccounts) == 0 && !hasFileAccount && keyringErr == nil && fileErr == nil {
+	if len(keyringAccounts) == 0 && !hasFileAccount && !hasCorruptFile && len(quarantined) == 0 &&
+		keyringErr == nil && fileErr == nil {
 		return ErrNotAuthenticated
 	}
 
@@ -190,6 +205,11 @@ func (m *SessionManager) LogoutAll(ctx context.Context) error {
 	if hasFileAccount {
 		if err := m.logoutFileLocked(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("logout file session: %w", err))
+		}
+	}
+	if hasCorruptFile || len(quarantined) > 0 {
+		if _, err := m.insecureStore.removeCorrupt(); err != nil {
+			errs = append(errs, fmt.Errorf("remove corrupt credentials file: %w", err))
 		}
 	}
 	return errors.Join(errs...)
@@ -220,11 +240,34 @@ func (m *SessionManager) logoutFileLocked(ctx context.Context) error {
 	return nil
 }
 
+// lockActiveAccount acquires every credential-store lock (in the global
+// sorted order) and then resolves the active account. Resolving first and
+// locking only that account's store would let the selection move to the other
+// store while waiting, leaving that store's refresh unserialized.
+func (m *SessionManager) lockActiveAccount(ctx context.Context) (Account, sessionSource, func(), error) {
+	unlock, err := acquireResourceLocks(ctx, m.allStoreLockKeys()...)
+	if err != nil {
+		return Account{}, sessionSourceAny, nil, err
+	}
+	account, source, err := m.activeAccount()
+	if err != nil {
+		unlock()
+		return Account{}, source, nil, err
+	}
+	return account, source, unlock, nil
+}
+
 func (m *SessionManager) activeAccount() (Account, sessionSource, error) {
 	m.mu.Lock()
 	selector := m.selector
 	preferredSource := m.selectorSource
 	m.mu.Unlock()
+
+	// An explicit keyring selection never consults the plaintext file, so an
+	// unreadable or corrupt credentials.json cannot block keyring accounts.
+	if preferredSource == sessionSourceKeyring {
+		return m.keyringAccount(selector)
+	}
 
 	fileAccount, hasFileAccount, fileActive, fileErr := m.findInsecureFileAccount()
 	if fileErr != nil {
@@ -253,13 +296,27 @@ func (m *SessionManager) activeAccount() (Account, sessionSource, error) {
 		keyringErr = err
 	}
 
-	if preferredSource != sessionSourceKeyring && hasFileAccount && selectorMatches(selector, fileAccount) {
+	if hasFileAccount && selectorMatches(selector, fileAccount) {
 		return fileAccount, sessionSourceInsecureFile, nil
 	}
 	if keyringErr != nil && !errors.Is(keyringErr, secretstore.ErrNotFound) {
 		return Account{}, sessionSourceKeyring, keyringErr
 	}
 	return Account{}, sessionSourceAny, ErrNotAuthenticated
+}
+
+func (m *SessionManager) keyringAccount(selector string) (Account, sessionSource, error) {
+	if m.store == nil {
+		return Account{}, sessionSourceAny, ErrNotAuthenticated
+	}
+	account, err := m.store.Account(selector)
+	if err == nil {
+		return account, sessionSourceKeyring, nil
+	}
+	if errors.Is(err, secretstore.ErrNotFound) {
+		return Account{}, sessionSourceAny, ErrNotAuthenticated
+	}
+	return Account{}, sessionSourceKeyring, err
 }
 
 func (m *SessionManager) findInsecureFileAccount() (Account, bool, bool, error) {

@@ -1,10 +1,13 @@
 package repoconfig
 
 import (
+	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"pgregory.net/rapid"
@@ -619,7 +622,10 @@ func TestPropFilterPathsAndMatchPathInstructions(t *testing.T) {
 		allPats := append(append([]string(nil), validPats...), badPats...)
 
 		origFiles := append([]string(nil), files...)
-		inc, ign := FilterPaths(files, allPats)
+		inc, ign, err := FilterPaths(files, allPats)
+		if err != nil {
+			t.Fatalf("FilterPaths: %v", err)
+		}
 
 		// Must not mutate input slice.
 		if !slices.Equal(files, origFiles) {
@@ -654,7 +660,10 @@ func TestPropFilterPathsAndMatchPathInstructions(t *testing.T) {
 		for i, pat := range allPats {
 			rules[i] = PathInstruction{Path: pat, Instructions: "rule-" + pat}
 		}
-		gotRules := MatchPathInstructions(rules, files)
+		gotRules, err := MatchPathInstructions(rules, files)
+		if err != nil {
+			t.Fatalf("MatchPathInstructions: %v", err)
+		}
 		var wantRules []MatchedPathInstruction
 		for _, r := range rules {
 			if _, valid := oracleMatchGlobRecursive(r.Path, "x"); !valid {
@@ -690,7 +699,10 @@ func TestPropFilterPathsAndMatchPathInstructions(t *testing.T) {
 func TestPropCandidateInstructionPaths(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		files := rapid.SliceOfN(rapid.Custom(genGitFilePath), 0, 20).Draw(t, "files")
-		got := CandidateInstructionPaths(files)
+		got, truncated := CandidateInstructionPaths(files)
+		if truncated {
+			t.Fatalf("CandidateInstructionPaths(%q) unexpectedly truncated", files)
+		}
 
 		// Independent reference computation of ancestor directories.
 		ancestors := make(map[string]struct{})
@@ -795,12 +807,130 @@ func FuzzCompileGlobMatch(f *testing.F) {
 		}
 
 		// FilterPaths consistency with single pattern.
-		inc, ign := FilterPaths([]string{filePath}, []string{pattern})
+		inc, ign, ferr := FilterPaths([]string{filePath}, []string{pattern})
+		if ferr != nil {
+			t.Fatalf("FilterPaths on one path exceeded budget: %v", ferr)
+		}
 		if got && (len(ign) != 1 || len(inc) != 0) {
 			t.Fatalf("FilterPaths disagreed with Match=true for pattern=%q path=%q", pattern, filePath)
 		}
 		if !got && (len(inc) != 1 || len(ign) != 0) {
 			t.Fatalf("FilterPaths disagreed with Match=false for pattern=%q path=%q", pattern, filePath)
 		}
+
+		// Consecutive '**' segments are equivalent to a single '**'.
+		if strings.Contains(pattern, "**") {
+			collapsed := collapseDoublestarForTest(pattern)
+			if collapsedGlob, cerr := CompileGlob(collapsed); cerr == nil && collapsedGlob.Match(filePath) != got {
+				t.Fatalf("pattern %q matched %q=%v but collapsed %q disagrees", pattern, filePath, got, collapsed)
+			}
+		}
 	})
+}
+
+// collapseDoublestarForTest drops a "**" segment that directly follows another
+// "**" segment in the raw pattern text, independently of CompileGlob.
+func collapseDoublestarForTest(pattern string) string {
+	var out []string
+	for _, seg := range strings.Split(pattern, "/") {
+		if seg == "**" && len(out) > 0 && out[len(out)-1] == "**" {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return strings.Join(out, "/")
+}
+
+func TestPropRepeatedDoublestarEquivalentToSingle(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		repeats := rapid.IntRange(1, 200).Draw(t, "repeats")
+		tail := rapid.SampledFrom([]string{"x", "*.go", "a/b", "?", "[a-z]*"}).Draw(t, "tail")
+		head := rapid.SampledFrom([]string{"", "src/", "a/*/"}).Draw(t, "head")
+		repeated := head + strings.Repeat("**/", repeats) + tail
+		single := head + "**/" + tail
+		repeatedGlob, err := CompileGlob(repeated)
+		if err != nil {
+			t.Fatalf("CompileGlob(%q): %v", repeated, err)
+		}
+		singleGlob, err := CompileGlob(single)
+		if err != nil {
+			t.Fatalf("CompileGlob(%q): %v", single, err)
+		}
+		files := rapid.SliceOfN(rapid.Custom(genGitFilePath), 1, 10).Draw(t, "files")
+		for _, fp := range files {
+			if repeatedGlob.Match(fp) != singleGlob.Match(fp) {
+				t.Fatalf("%q.Match(%q)=%v but %q.Match=%v", repeated, fp, repeatedGlob.Match(fp), single, singleGlob.Match(fp))
+			}
+		}
+	})
+}
+
+func TestCompileGlobRejectsTooManySegments(t *testing.T) {
+	ok := strings.Repeat("a/", maxGlobSegments-1) + "b"
+	if _, err := CompileGlob(ok); err != nil {
+		t.Fatalf("pattern with %d segments rejected: %v", maxGlobSegments, err)
+	}
+	if _, err := CompileGlob(ok + "/c"); err == nil {
+		t.Fatalf("pattern with %d segments accepted", maxGlobSegments+1)
+	}
+	// Collapsed '**' runs do not count against the cap.
+	if _, err := CompileGlob(strings.Repeat("**/", 10*maxGlobSegments) + "x"); err != nil {
+		t.Fatalf("repeated '**' pattern rejected: %v", err)
+	}
+}
+
+// Worst-case inputs (many '**' segments, deep paths, many files and rules)
+// must finish quickly: either matching completes or the work budget stops it.
+func TestGlobMatchingWorstCaseIsBounded(t *testing.T) {
+	deep := strings.Repeat("d/", 2000) + "f.go"
+	files := make([]string, 2000)
+	for i := range files {
+		files[i] = fmt.Sprintf("%s%d", deep, i)
+	}
+	var patterns []string
+	var rules []PathInstruction
+	for i := range 200 {
+		pat := strings.Repeat("**/d/", 30) + fmt.Sprintf("nomatch%d/**/x", i)
+		patterns = append(patterns, strings.Repeat("**/", 500)+pat)
+		rules = append(rules, PathInstruction{Path: pat, Instructions: "r"})
+	}
+
+	start := time.Now()
+	inc, ign, err := FilterPaths(files, patterns)
+	if !errors.Is(err, ErrMatchBudgetExceeded) {
+		t.Fatalf("FilterPaths err = %v, want ErrMatchBudgetExceeded", err)
+	}
+	if len(inc)+len(ign) != len(files) {
+		t.Fatalf("FilterPaths lost files: %d+%d != %d", len(inc), len(ign), len(files))
+	}
+	if _, err := MatchPathInstructions(rules, files); !errors.Is(err, ErrMatchBudgetExceeded) {
+		t.Fatalf("MatchPathInstructions err = %v, want ErrMatchBudgetExceeded", err)
+	}
+	candidates, truncated := CandidateInstructionPaths(files)
+	if !truncated || len(candidates) > 2+2*maxCandidateDirs {
+		t.Fatalf("CandidateInstructionPaths returned %d candidates (truncated=%v)", len(candidates), truncated)
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("worst-case matching took %v", elapsed)
+	}
+}
+
+func TestCandidateInstructionPathsBounds(t *testing.T) {
+	var files []string
+	for i := range maxCandidateDirs + 10 {
+		files = append(files, fmt.Sprintf("dir%04d/f.go", i))
+	}
+	got, truncated := CandidateInstructionPaths(files)
+	if !truncated || len(got) != 2+2*maxCandidateDirs {
+		t.Fatalf("got %d candidates truncated=%v, want %d truncated", len(got), truncated, 2+2*maxCandidateDirs)
+	}
+	if got[2] != "dir0000/AGENTS.md" || got[len(got)-1] != fmt.Sprintf("dir%04d/CLAUDE.md", maxCandidateDirs-1) {
+		t.Fatalf("unexpected kept candidates: first=%q last=%q", got[2], got[len(got)-1])
+	}
+
+	deep := strings.Repeat("a/", maxCandidateDepth+5) + "f.go"
+	got, truncated = CandidateInstructionPaths([]string{deep})
+	if !truncated || len(got) != 2+2*maxCandidateDepth {
+		t.Fatalf("deep path: got %d candidates truncated=%v, want %d truncated", len(got), truncated, 2+2*maxCandidateDepth)
+	}
 }

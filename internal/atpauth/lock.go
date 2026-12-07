@@ -37,17 +37,9 @@ func cacheFileLockKey(path string) string {
 	return "atp-cache:" + canonicalLockPath(path)
 }
 
-func (m *SessionManager) lockKeysForSource(source sessionSource) []string {
-	switch source {
-	case sessionSourceKeyring:
-		return []string{m.keyringLockKey()}
-	case sessionSourceInsecureFile:
-		return []string{m.insecureFileLockKey()}
-	default:
-		return []string{m.keyringLockKey(), m.insecureFileLockKey()}
-	}
-}
-
+// allStoreLockKeys lists the lock keys of both credential stores. Every
+// operation that resolves the active account or persists a refresh takes all
+// of them, so the account cannot switch stores mid-operation.
 func (m *SessionManager) allStoreLockKeys() []string {
 	return []string{m.keyringLockKey(), m.insecureFileLockKey()}
 }

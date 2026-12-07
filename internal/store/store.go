@@ -13,8 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alyraffauf/thimble/internal/filelock"
 	"github.com/pressly/goose/v3"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed migrations/*.sql
@@ -27,7 +29,26 @@ var (
 	// ErrEventNotPending is returned when finalizing an event whose stored
 	// status is missing or no longer pending.
 	ErrEventNotPending = errors.New("event is not pending")
+
+	// ErrEventTicketMismatch is returned when finalizing a pending event with
+	// state for a different ticket than the one the event was claimed for.
+	ErrEventTicketMismatch = errors.New("event belongs to a different ticket")
 )
+
+// timestampLayout is the fixed-width UTC format stored in TEXT timestamp
+// columns. Every value has nine fractional digits and a literal Z, so
+// lexical order equals chronological order and indexed `updated_at < ?`
+// comparisons are exact to the nanosecond.
+const timestampLayout = "2006-01-02T15:04:05.000000000Z"
+
+// formatTimestamp renders t in timestampLayout.
+func formatTimestamp(t time.Time) string {
+	return t.UTC().Format(timestampLayout)
+}
+
+// openRetryWindow bounds how long Open keeps retrying SQLITE_BUSY during
+// schema initialization when the caller's context has no earlier deadline.
+const openRetryWindow = 30 * time.Second
 
 const (
 	EventStatusPending   = "pending"
@@ -100,8 +121,13 @@ type Store struct {
 
 // Open initializes a SQLite database at path (or ":memory:") and runs all pending
 // embedded goose migrations.
+//
+// For file-backed databases, concurrent Opens (in this or other processes)
+// are serialized by an advisory lock on path+".lock" while pragmas and
+// migrations run, and SQLITE_BUSY during initialization is retried within
+// ctx (which also covers platforms without advisory locks).
 func Open(ctx context.Context, path string) (*Store, error) {
-	inMemory := path == ":memory:"
+	dbFile, inMemory := sqliteFilePath(path)
 	if !inMemory && !strings.HasPrefix(path, "file:") {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("create store directory: %w", err)
@@ -117,7 +143,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if err := initialize(ctx, db, inMemory); err != nil {
+	if err := initializeLocked(ctx, db, dbFile, inMemory); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -126,6 +152,70 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db:  db,
 		now: func() time.Time { return time.Now().UTC() },
 	}, nil
+}
+
+// sqliteFilePath returns the on-disk database file for a sqlite DSN, or
+// inMemory=true for ":memory:" and in-memory URI databases.
+func sqliteFilePath(dsn string) (file string, inMemory bool) {
+	if dsn == ":memory:" || dsn == "" {
+		return "", true
+	}
+	if !strings.HasPrefix(dsn, "file:") {
+		return dsn, false
+	}
+	rest, query, _ := strings.Cut(strings.TrimPrefix(dsn, "file:"), "?")
+	if rest == "" || strings.HasPrefix(rest, ":memory:") || strings.Contains("&"+query+"&", "&mode=memory&") {
+		return "", true
+	}
+	return rest, false
+}
+
+// initializeLocked runs initialize under the cross-process open lock for
+// file-backed databases, retrying SQLITE_BUSY until ctx or openRetryWindow
+// expires.
+func initializeLocked(ctx context.Context, db *sql.DB, dbFile string, inMemory bool) error {
+	if !inMemory && dbFile != "" {
+		release, err := filelock.Acquire(ctx, dbFile+".lock", 0o600)
+		switch {
+		case err == nil:
+			defer release()
+		case errors.Is(err, filelock.ErrUnsupported):
+			// Fall back to SQLITE_BUSY retries alone.
+		default:
+			return fmt.Errorf("acquire store open lock: %w", err)
+		}
+	}
+
+	deadline := time.Now().Add(openRetryWindow)
+	backoff := 5 * time.Millisecond
+	for {
+		err := initialize(ctx, db, inMemory)
+		if err == nil || !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, 250*time.Millisecond)
+	}
+}
+
+// isSQLiteBusy reports whether err is SQLITE_BUSY or SQLITE_LOCKED
+// (including extended result codes).
+func isSQLiteBusy(err error) bool {
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
+			return true
+		}
+		return false
+	}
+	// Some wrappers flatten the driver error into text.
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }
 
 // initialize applies connection pragmas and runs embedded schema migrations.
@@ -143,16 +233,99 @@ func initialize(ctx context.Context, db *sql.DB, inMemory bool) error {
 		}
 	}
 
-	subFS, err := fs.Sub(migrationsFS, "migrations")
+	provider, err := newMigrationProvider(db)
 	if err != nil {
-		return fmt.Errorf("open embedded migrations: %w", err)
-	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, db, subFS, goose.WithDisableGlobalRegistry(true))
-	if err != nil {
-		return fmt.Errorf("init goose provider: %w", err)
+		return err
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("apply sqlite migrations: %w", err)
+	}
+	return nil
+}
+
+// newMigrationProvider returns a goose provider over the embedded SQL
+// migrations plus the Go migrations registered in code.
+func newMigrationProvider(db *sql.DB) (*goose.Provider, error) {
+	subFS, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("open embedded migrations: %w", err)
+	}
+	provider, err := goose.NewProvider(goose.DialectSQLite3, db, subFS,
+		goose.WithDisableGlobalRegistry(true),
+		goose.WithGoMigrations(goose.NewGoMigration(5, &goose.GoFunc{RunTx: normalizeTimestampsUp}, nil)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("init goose provider: %w", err)
+	}
+	return provider, nil
+}
+
+// timestampColumns lists every TEXT timestamp column rewritten by migration 5.
+var timestampColumns = []struct{ table, column string }{
+	{"cursors", "updated_at"},
+	{"processed_events", "created_at"},
+	{"processed_events", "updated_at"},
+	{"pr_sessions", "updated_at"},
+	{"agent_conversations", "updated_at"},
+	{"repo_cache", "updated_at"},
+	{"ticket_body_commands", "updated_at"},
+}
+
+// normalizeTimestampsUp is migration 5. It rewrites RFC 3339 timestamps
+// written by earlier versions (variable-width fractions, optional offsets)
+// into timestampLayout so retention pruning can compare strings directly
+// and use the updated_at indexes. Unparseable values are left untouched. It
+// also adds the missing ticket_body_commands updated_at index.
+func normalizeTimestampsUp(ctx context.Context, tx *sql.Tx) error {
+	for _, col := range timestampColumns {
+		if err := normalizeTimestampColumn(ctx, tx, col.table, col.column); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_ticket_body_commands_updated_at ON ticket_body_commands (updated_at)`); err != nil {
+		return fmt.Errorf("create ticket_body_commands updated_at index: %w", err)
+	}
+	return nil
+}
+
+func normalizeTimestampColumn(ctx context.Context, tx *sql.Tx, table, column string) error {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT rowid, %s FROM %s`, column, table))
+	if err != nil {
+		return fmt.Errorf("read %s.%s: %w", table, column, err)
+	}
+	type rewrite struct {
+		rowid int64
+		value string
+	}
+	var rewrites []rewrite
+	for rows.Next() {
+		var (
+			rowid int64
+			raw   string
+		)
+		if err := rows.Scan(&rowid, &raw); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan %s.%s: %w", table, column, err)
+		}
+		parsed, perr := time.Parse(time.RFC3339Nano, raw)
+		if perr != nil {
+			continue
+		}
+		if normalized := formatTimestamp(parsed); normalized != raw {
+			rewrites = append(rewrites, rewrite{rowid: rowid, value: normalized})
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("read %s.%s: %w", table, column, err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read %s.%s: %w", table, column, err)
+	}
+	update := fmt.Sprintf(`UPDATE %s SET %s = ? WHERE rowid = ?`, table, column)
+	for _, rw := range rewrites {
+		if _, err := tx.ExecContext(ctx, update, rw.value, rw.rowid); err != nil {
+			return fmt.Errorf("normalize %s.%s: %w", table, column, err)
+		}
 	}
 	return nil
 }
@@ -167,7 +340,7 @@ func (s *Store) Close() error {
 
 // timestamp returns the current time in the TEXT format stored in updated_at columns.
 func (s *Store) timestamp() string {
-	return s.now().Format(time.RFC3339Nano)
+	return formatTimestamp(s.now())
 }
 
 // parseTimestamp decodes an updated_at column; malformed values become the zero time.
@@ -374,11 +547,20 @@ func (s *Store) setPRPausedExec(ctx context.Context, execer sqlExecer, ticketURI
 	return nil
 }
 
-func (s *Store) completePendingEventExec(ctx context.Context, execer sqlExecer, eventKey string) error {
+type sqlQueryExecer interface {
+	sqlExecer
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// completePendingEventExec marks a pending event completed. When ticketURI is
+// non-empty, the event must also have been claimed for that ticket; otherwise
+// ErrEventTicketMismatch is returned so the caller rolls back any state it
+// wrote for ticketURI in the same transaction.
+func (s *Store) completePendingEventExec(ctx context.Context, execer sqlQueryExecer, eventKey, ticketURI string) error {
 	res, err := execer.ExecContext(ctx, `
 		UPDATE processed_events SET status = ?, error = '', updated_at = ?
-		WHERE event_key = ? AND status = ?
-	`, EventStatusCompleted, s.timestamp(), eventKey, EventStatusPending)
+		WHERE event_key = ? AND status = ? AND (? = '' OR ticket_uri = ?)
+	`, EventStatusCompleted, s.timestamp(), eventKey, EventStatusPending, ticketURI, ticketURI)
 	if err != nil {
 		return fmt.Errorf("complete event %q: %w", eventKey, err)
 	}
@@ -386,16 +568,31 @@ func (s *Store) completePendingEventExec(ctx context.Context, execer sqlExecer, 
 	if err != nil {
 		return fmt.Errorf("complete event %q rows affected: %w", eventKey, err)
 	}
-	if rows == 0 {
-		return fmt.Errorf("complete event %q: %w", eventKey, ErrEventNotPending)
+	if rows > 0 {
+		return nil
 	}
-	return nil
+	if ticketURI != "" {
+		var claimedTicket string
+		err := execer.QueryRowContext(ctx,
+			`SELECT ticket_uri FROM processed_events WHERE event_key = ? AND status = ?`,
+			eventKey, EventStatusPending,
+		).Scan(&claimedTicket)
+		if err == nil && claimedTicket != ticketURI {
+			return fmt.Errorf("complete event %q for ticket %q (claimed for %q): %w", eventKey, ticketURI, claimedTicket, ErrEventTicketMismatch)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("complete event %q: %w", eventKey, err)
+		}
+	}
+	return fmt.Errorf("complete event %q: %w", eventKey, ErrEventNotPending)
 }
 
 // CompleteEventWithSession atomically persists an optional PR session update
 // and transitions a pending eventKey to completed in a single SQLite
 // transaction. If eventKey is not pending, the transaction is rolled back and
-// ErrEventNotPending is returned.
+// ErrEventNotPending is returned. If sess is for a different ticket than the
+// event was claimed for, the transaction is rolled back and
+// ErrEventTicketMismatch is returned.
 func (s *Store) CompleteEventWithSession(ctx context.Context, eventKey string, sess *PRSession) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -403,12 +600,14 @@ func (s *Store) CompleteEventWithSession(ctx context.Context, eventKey string, s
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	ticketURI := ""
 	if sess != nil {
+		ticketURI = sess.TicketURI
 		if err := s.upsertPRSessionExec(ctx, tx, *sess); err != nil {
 			return err
 		}
 	}
-	if err := s.completePendingEventExec(ctx, tx, eventKey); err != nil {
+	if err := s.completePendingEventExec(ctx, tx, eventKey, ticketURI); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -418,7 +617,9 @@ func (s *Store) CompleteEventWithSession(ctx context.Context, eventKey string, s
 }
 
 // CompleteEventWithPause atomically persists a PR pause/resume transition and
-// marks its pending event completed in one SQLite transaction.
+// marks its pending event completed in one SQLite transaction. The event must
+// have been claimed for ticketURI; otherwise nothing is written and
+// ErrEventTicketMismatch is returned.
 func (s *Store) CompleteEventWithPause(ctx context.Context, eventKey, ticketURI, repoDID, ticketRkey string, paused bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -429,7 +630,7 @@ func (s *Store) CompleteEventWithPause(ctx context.Context, eventKey, ticketURI,
 	if err := s.setPRPausedExec(ctx, tx, ticketURI, repoDID, ticketRkey, paused); err != nil {
 		return err
 	}
-	if err := s.completePendingEventExec(ctx, tx, eventKey); err != nil {
+	if err := s.completePendingEventExec(ctx, tx, eventKey, ticketURI); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -578,11 +779,41 @@ func (s *Store) UpsertAgentConversation(ctx context.Context, conv AgentConversat
 	return nil
 }
 
+// retentionPruneSteps are PruneRetention's DELETE statements in execution
+// order (matching PruneStats fields). Each takes the formatted cutoff as its
+// only argument and compares updated_at directly so SQLite can use the
+// updated_at indexes; later steps rely on earlier deletions.
+var retentionPruneSteps = []struct{ table, index, query string }{
+	{"processed_events", "idx_processed_events_status_updated", `
+		DELETE FROM processed_events
+		WHERE status IN ('completed', 'failed') AND updated_at < ?`},
+	{"pr_sessions", "idx_pr_sessions_updated_at", `
+		DELETE FROM pr_sessions
+		WHERE paused = 0
+		  AND updated_at < ?
+		  AND ticket_uri NOT IN (SELECT ticket_uri FROM processed_events WHERE status = 'pending')`},
+	{"agent_conversations", "idx_agent_conversations_updated_at", `
+		DELETE FROM agent_conversations
+		WHERE updated_at < ?
+		  AND session_id NOT IN (SELECT acp_session_id FROM pr_sessions WHERE acp_session_id != '')`},
+	{"ticket_body_commands", "idx_ticket_body_commands_updated_at", `
+		DELETE FROM ticket_body_commands
+		WHERE updated_at < ?
+		  AND ticket_uri NOT IN (SELECT ticket_uri FROM pr_sessions)`},
+	{"repo_cache", "idx_repo_cache_updated_at", `
+		DELETE FROM repo_cache
+		WHERE updated_at < ?
+		  AND repo_did NOT IN (SELECT repo_did FROM pr_sessions)`},
+}
+
 // PruneRetention deletes expired state older than cutoff while preserving all
 // pending events and any conversations or repository cache entries still
 // referenced by surviving PR sessions.
+//
+// Timestamps are stored in fixed-width timestampLayout, so `updated_at < ?`
+// is an exact, index-backed comparison.
 func (s *Store) PruneRetention(ctx context.Context, cutoff time.Time) (PruneStats, error) {
-	cutoffStr := cutoff.UTC().Format(time.RFC3339Nano)
+	cutoffStr := formatTimestamp(cutoff)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return PruneStats{}, fmt.Errorf("begin retention prune: %w", err)
@@ -598,44 +829,11 @@ func (s *Store) PruneRetention(ctx context.Context, cutoff time.Time) (PruneStat
 		return res.RowsAffected()
 	}
 
-	if stats.Events, err = execCount(`
-		DELETE FROM processed_events
-		WHERE status != ? AND julianday(updated_at) < julianday(?)
-	`, EventStatusPending, cutoffStr); err != nil {
-		return PruneStats{}, fmt.Errorf("prune processed_events: %w", err)
-	}
-
-	if stats.Sessions, err = execCount(`
-		DELETE FROM pr_sessions
-		WHERE paused = 0
-		  AND julianday(updated_at) < julianday(?)
-		  AND ticket_uri NOT IN (SELECT ticket_uri FROM processed_events WHERE status = ?)
-	`, cutoffStr, EventStatusPending); err != nil {
-		return PruneStats{}, fmt.Errorf("prune pr_sessions: %w", err)
-	}
-
-	if stats.Conversations, err = execCount(`
-		DELETE FROM agent_conversations
-		WHERE julianday(updated_at) < julianday(?)
-		  AND session_id NOT IN (SELECT acp_session_id FROM pr_sessions WHERE acp_session_id != '')
-	`, cutoffStr); err != nil {
-		return PruneStats{}, fmt.Errorf("prune agent_conversations: %w", err)
-	}
-
-	if stats.Commands, err = execCount(`
-		DELETE FROM ticket_body_commands
-		WHERE julianday(updated_at) < julianday(?)
-		  AND ticket_uri NOT IN (SELECT ticket_uri FROM pr_sessions)
-	`, cutoffStr); err != nil {
-		return PruneStats{}, fmt.Errorf("prune ticket_body_commands: %w", err)
-	}
-
-	if stats.Repos, err = execCount(`
-		DELETE FROM repo_cache
-		WHERE julianday(updated_at) < julianday(?)
-		  AND repo_did NOT IN (SELECT repo_did FROM pr_sessions)
-	`, cutoffStr); err != nil {
-		return PruneStats{}, fmt.Errorf("prune repo_cache: %w", err)
+	counts := []*int64{&stats.Events, &stats.Sessions, &stats.Conversations, &stats.Commands, &stats.Repos}
+	for i, step := range retentionPruneSteps {
+		if *counts[i], err = execCount(step.query, cutoffStr); err != nil {
+			return PruneStats{}, fmt.Errorf("prune %s: %w", step.table, err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

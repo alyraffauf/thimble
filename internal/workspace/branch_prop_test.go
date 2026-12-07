@@ -3,6 +3,7 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"testing"
@@ -10,36 +11,33 @@ import (
 	"pgregory.net/rapid"
 )
 
-// oracleValidBranchName is an independent implementation of the git-check-ref-format
-// + CLI flag-safety branch name rules.
-func oracleValidBranchName(name string) bool {
-	if len(name) == 0 || name == "@" {
+// gitAcceptsBranch reports whether real `git check-ref-format` accepts
+// refs/heads/<name>. Git is the reference implementation of ref-name rules,
+// so the tests compare against it instead of a hand-copied oracle.
+func gitAcceptsBranch(tb testing.TB, name string) bool {
+	tb.Helper()
+	cmd := exec.Command("git", "check-ref-format", "refs/heads/"+name)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
 		return false
 	}
-	if name[0] == '-' || name[0] == '/' || name[len(name)-1] == '/' || name[len(name)-1] == '.' {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		b := name[i]
-		if b <= 0x20 || b == 0x7f {
-			return false
-		}
-		if strings.IndexByte(":^~?*[\\", b) >= 0 {
-			return false
-		}
-		if i+1 < len(name) {
-			pair := name[i : i+2]
-			if pair == ".." || pair == "//" || pair == "@{" {
-				return false
-			}
-		}
-	}
-	for _, seg := range strings.Split(name, "/") {
-		if len(seg) == 0 || seg[0] == '.' || strings.HasSuffix(seg, ".lock") {
-			return false
-		}
-	}
-	return true
+	tb.Fatalf("git check-ref-format %q: %v\nstderr: %s", name, err, stderr.String())
+	return false
+}
+
+// thimbleStricterThanGit lists the branch names Thimble deliberately rejects
+// even though Git accepts them under refs/heads/:
+//   - a leading '-' would be parsed as an option when the bare branch name is
+//     passed to git fetch/rev-parse;
+//   - "@" alone is Git's shorthand for HEAD in revision expressions.
+func thimbleStricterThanGit(name string) bool {
+	return strings.HasPrefix(name, "-") || name == "@"
 }
 
 func genValidBranchSegment(t *rapid.T) string {
@@ -140,31 +138,65 @@ func genSingleDefectBranchName(t *rapid.T) string {
 	}
 }
 
-func TestPropBranchNameDifferentialAndPrepareReject(t *testing.T) {
+// TestPropBranchNameGitDifferential compares isValidBranchName with
+// `git check-ref-format refs/heads/<name>` on a bounded sample of valid,
+// single-defect, and arbitrary names. Thimble must never accept a name Git
+// rejects, and may reject a Git-valid name only for the documented stricter
+// rules in thimbleStricterThanGit.
+func TestPropBranchNameGitDifferential(t *testing.T) {
+	// Each check spawns git once; keep the default run to ~150 names.
+	restore := withBoundedRapid(t, 150, 30)
+	defer restore()
+
+	rapid.Check(t, func(rt *rapid.T) {
+		var name string
+		switch rapid.IntRange(0, 2).Draw(rt, "kind") {
+		case 0:
+			name = genValidBranchName(rt)
+		case 1:
+			name = genSingleDefectBranchName(rt)
+		default:
+			// exec arguments cannot carry NUL bytes.
+			name = strings.ReplaceAll(rapid.String().Draw(rt, "arb"), "\x00", "")
+		}
+		got := isValidBranchName(name)
+		gitOK := gitAcceptsBranch(t, name)
+		switch {
+		case got && !gitOK:
+			rt.Fatalf("isValidBranchName(%q)=true but git check-ref-format rejects it", name)
+		case !got && gitOK && !thimbleStricterThanGit(name):
+			rt.Fatalf("isValidBranchName(%q)=false but git accepts it and no documented stricter rule applies", name)
+		case got && thimbleStricterThanGit(name):
+			rt.Fatalf("isValidBranchName(%q)=true despite stricter rule", name)
+		}
+	})
+}
+
+func TestBranchNameStricterRulesAreGitValid(t *testing.T) {
+	// Pin the documented divergences: Git accepts these, Thimble rejects them.
+	for _, name := range []string{"-flag", "--upload-pack=sh", "@"} {
+		if !gitAcceptsBranch(t, name) {
+			t.Fatalf("git now rejects %q; drop it from thimbleStricterThanGit", name)
+		}
+		if isValidBranchName(name) {
+			t.Fatalf("isValidBranchName(%q)=true, want stricter rejection", name)
+		}
+	}
+}
+
+func TestPropBranchNamePrepareReject(t *testing.T) {
 	mgr := NewManager(t.TempDir())
 	ctx := context.Background()
 
 	rapid.Check(t, func(rt *rapid.T) {
 		valid := genValidBranchName(rt)
-		if !oracleValidBranchName(valid) {
-			rt.Fatalf("generator produced invalid branch %q", valid)
-		}
 		if !isValidBranchName(valid) {
 			rt.Fatalf("isValidBranchName rejected valid branch %q", valid)
 		}
 
 		bad := genSingleDefectBranchName(rt)
-		if oracleValidBranchName(bad) {
-			rt.Fatalf("defect generator accidentally produced valid branch %q", bad)
-		}
 		if isValidBranchName(bad) {
 			rt.Fatalf("isValidBranchName ACCEPTED mutated invalid branch %q", bad)
-		}
-
-		// Arbitrary strings must agree with independent oracle.
-		arb := rapid.String().Draw(rt, "arb")
-		if got, want := isValidBranchName(arb), oracleValidBranchName(arb); got != want {
-			rt.Fatalf("isValidBranchName(%q)=%v != oracle=%v", arb, got, want)
 		}
 
 		// Prepare must reject non-empty invalid TargetBranch and SourceBranch BEFORE invoking git.
@@ -193,34 +225,6 @@ func TestPropBranchNameDifferentialAndPrepareReject(t *testing.T) {
 	})
 }
 
-func TestPropBranchNameGitCheckRefFormatSoundness(t *testing.T) {
-	// Collect a sample of generated valid branch names and verify every single one
-	// accepted by isValidBranchName is also accepted by real `git check-ref-format`.
-	seen := make(map[string]struct{})
-	var refs []string
-	rapid.Check(t, func(rt *rapid.T) {
-		b := genValidBranchName(rt)
-		if isValidBranchName(b) && len(refs) < 20 {
-			if _, ok := seen[b]; !ok {
-				seen[b] = struct{}{}
-				refs = append(refs, "refs/heads/"+b)
-			}
-		}
-	})
-	if len(refs) == 0 {
-		t.Fatal("no valid branch names generated")
-	}
-
-	for _, ref := range refs {
-		cmd := exec.Command("git", "check-ref-format", ref)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("git check-ref-format %q rejected branch accepted by isValidBranchName: %v\nstderr: %s", ref, err, stderr.String())
-		}
-	}
-}
-
 func FuzzIsValidBranchName(f *testing.F) {
 	seeds := []string{
 		"", "@", "main", "feature/foo-bar_1.2", "-flag", "--upload-pack=sh",
@@ -234,12 +238,7 @@ func FuzzIsValidBranchName(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, name string) {
-		got := isValidBranchName(name)
-		want := oracleValidBranchName(name)
-		if got != want {
-			t.Fatalf("isValidBranchName(%q)=%v != oracle=%v", name, got, want)
-		}
-		if !got {
+		if !isValidBranchName(name) {
 			return
 		}
 		// Security invariants that MUST hold for every accepted branch name.

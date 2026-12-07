@@ -63,6 +63,7 @@ func TestSessionManagerConcurrencyAndDeadlockFreedom(t *testing.T) {
 			tokenSeq      int
 			validTokens   = make(map[string]bool)
 			expiredTokens = make(map[string]bool)
+			validRefresh  = make(map[string]bool)
 			createCount   atomic.Int64
 			refreshCount  atomic.Int64
 			callSeq       atomic.Int64
@@ -75,7 +76,20 @@ func TestSessionManagerConcurrencyAndDeadlockFreedom(t *testing.T) {
 			acc := fmt.Sprintf("acc-%d", tokenSeq)
 			ref := fmt.Sprintf("ref-%d", tokenSeq)
 			validTokens[acc] = true
+			validRefresh[ref] = true
 			return acc, ref
+		}
+		// spendRefresh consumes a refresh token; like a real PDS, each one
+		// works exactly once.
+		spendRefresh := func(r *http.Request) bool {
+			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			mu.Lock()
+			defer mu.Unlock()
+			if !validRefresh[tok] {
+				return false
+			}
+			delete(validRefresh, tok)
+			return true
 		}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +105,14 @@ func TestSessionManagerConcurrencyAndDeadlockFreedom(t *testing.T) {
 					"refreshJwt": ref,
 				})
 			case "/xrpc/com.atproto.server.refreshSession":
+				if !spendRefresh(r) {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error":   "ExpiredToken",
+						"message": "refresh token already used or unknown",
+					})
+					return
+				}
 				n := refreshCount.Add(1)
 				if int(n)%refreshFailModulo == 0 {
 					w.WriteHeader(http.StatusUnauthorized)
@@ -272,10 +294,12 @@ func TestSessionManagerConcurrencyAndDeadlockFreedom(t *testing.T) {
 			cached, ok := mgr.loadCachedSessionLocked(srv.URL)
 			finalGen := mgr.gen
 			mgr.mu.Unlock()
-			if ok {
-				if cached.AccountDID != did || cached.AccessToken == "" || cached.RefreshToken == "" {
-					rt.Fatalf("corrupt cached session after concurrent run: %+v", cached)
-				}
+			// createSession ran at least once and always writes the cache.
+			if !ok {
+				rt.Fatalf("no usable cached session after concurrent run")
+			}
+			if cached.AccountDID != did || cached.AccessToken == "" || cached.RefreshToken == "" {
+				rt.Fatalf("corrupt cached session after concurrent run: %+v", cached)
 			}
 			if finalGen < maxGen {
 				rt.Fatalf("final gen %d < observed maxGen %d", finalGen, maxGen)
