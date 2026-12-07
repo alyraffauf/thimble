@@ -687,7 +687,6 @@ func (d *Daemon) authorizeMentionActor(ctx context.Context, view *tangled.TrackD
 		Kind:             scope.EventComment,
 		RepoDID:          view.Repo.Did,
 		OwnerDID:         view.Repo.Owner.Did,
-		RepoSlug:         view.Repo.Slug,
 		PRAuthorDID:      prAuthorDID,
 		ActorDID:         actorDID,
 		MentionedDIDs:    mentionDIDs,

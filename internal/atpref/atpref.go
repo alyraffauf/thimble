@@ -91,23 +91,6 @@ func ParseDID(raw string) (string, error) {
 	return did.String(), nil
 }
 
-// ParseDIDRepoRef parses a repository reference pinned by DID: either a bare
-// repository DID ("did:...") or "<owner-did>/<slug>". Owner handles are rejected.
-func ParseDIDRepoRef(raw string) (RepoRef, error) {
-	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(trimmed, "@") {
-		return RepoRef{}, fmt.Errorf("invalid repository reference %q: owner handles are not allowed; use a DID (did:... or did:.../slug)", raw)
-	}
-	ref, err := ParseRepoRef(trimmed)
-	if err != nil {
-		return RepoRef{}, err
-	}
-	if !ref.IsDID() && !strings.HasPrefix(ref.Owner, "did:") {
-		return RepoRef{}, fmt.Errorf("invalid repository reference %q: owner handles are not allowed; use a DID (did:... or did:.../slug)", raw)
-	}
-	return ref, nil
-}
-
 // ATURI is a syntactically validated AT-URI with explicit authority, collection,
 // and record key components.
 type ATURI struct {

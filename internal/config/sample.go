@@ -38,7 +38,8 @@ timeout = "30s"
 [scope]
 # Review PRs targeting any repository owned by these DIDs (handles are not allowed).
 owners = []
-# Review PRs targeting specific repositories (repo DID or "<owner-did>/repo").
+# Review PRs targeting specific repositories, by repo DID (did:plc:...).
+# Owner/name references are not accepted: repo DIDs survive renames.
 repos = []
 # Review PRs authored by these DIDs on any repository (including third-party repos).
 authors = []

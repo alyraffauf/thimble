@@ -390,9 +390,11 @@ func (c *Config) Validate() error {
 	validateDIDList("mentions.accounts", c.Mentions.Accounts)
 	validateDIDList("mentions.allowlist", c.Mentions.Allowlist)
 
+	// Repos are identified only by their repo DID, which survives renames and
+	// ownership transfers; "<owner>/<name>" references are not accepted.
 	for _, repo := range c.Scope.Repos {
-		if _, err := atpref.ParseDIDRepoRef(repo); err != nil {
-			errs = append(errs, fmt.Errorf("scope.repos: %w", err))
+		if _, err := atpref.ParseDID(repo); err != nil {
+			errs = append(errs, fmt.Errorf("scope.repos: %q is not a repo DID; use the repository's DID (did:plc:... or did:web:...), not a handle or owner/name reference", repo))
 		}
 	}
 

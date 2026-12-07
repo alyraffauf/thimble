@@ -69,14 +69,6 @@ func genRepoSlug(t *rapid.T) string {
 	return rapid.StringMatching(`[a-zA-Z0-9][a-zA-Z0-9._-]{0,15}`).Draw(t, "slug")
 }
 
-func genValidRepoRef(t *rapid.T) string {
-	did := genValidDID(t)
-	if rapid.Bool().Draw(t, "bare_repo_did") {
-		return did
-	}
-	return did + "/" + genRepoSlug(t)
-}
-
 func genHandleRepoRef(t *rapid.T) string {
 	h := genHandle(t)
 	if rapid.Bool().Draw(t, "bare_handle_repo") {
@@ -156,7 +148,7 @@ func genValidConfig(t *rapid.T) Config {
 	if nRepos > 0 {
 		repos = make([]string, nRepos)
 		for i := range repos {
-			repos[i] = genValidRepoRef(t)
+			repos[i] = genValidDID(t)
 		}
 	}
 
@@ -277,21 +269,6 @@ func oracleIsValidDID(raw string) bool {
 	return true
 }
 
-func oracleIsValidDIDRepoRef(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.ContainsAny(s, " \t\r\n") || strings.HasPrefix(s, "@") {
-		return false
-	}
-	if !strings.Contains(s, "/") {
-		return oracleIsValidDID(s)
-	}
-	owner, slug, ok := strings.Cut(s, "/")
-	if !ok || owner == "" || slug == "" || strings.Contains(slug, "/") {
-		return false
-	}
-	return oracleIsValidDID(owner)
-}
-
 func oracleIsHTTPURL(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -359,8 +336,9 @@ func oracleValidate(c Config) bool {
 			}
 		}
 	}
+	// Repos are pinned by repo DID only.
 	for _, repo := range c.Scope.Repos {
-		if !oracleIsValidDIDRepoRef(repo) {
+		if !oracleIsValidDID(repo) {
 			return false
 		}
 	}
@@ -542,6 +520,7 @@ func TestPropConfigSingleDefectAlwaysRejected(t *testing.T) {
 		case 19:
 			badRepo := rapid.SampledFrom([]string{
 				genHandleRepoRef(t),
+				genValidDID(t) + "/" + genRepoSlug(t),
 				genValidDID(t) + "/a/b",
 				genValidDID(t) + "/",
 				"/onlyslug",
@@ -616,6 +595,7 @@ func TestPropConfigHandlesAlwaysRejectedInAllDIDFields(t *testing.T) {
 		checkRejected("mentions.allowlist", func(c *Config) { c.Mentions.Allowlist = append(c.Mentions.Allowlist, handle) })
 		checkRejected("scope.repos (bare handle)", func(c *Config) { c.Scope.Repos = append(c.Scope.Repos, handle) })
 		checkRejected("scope.repos (handle/slug)", func(c *Config) { c.Scope.Repos = append(c.Scope.Repos, handle+"/"+slug) })
+		checkRejected("scope.repos (owner-did/slug)", func(c *Config) { c.Scope.Repos = append(c.Scope.Repos, genValidDID(t)+"/"+slug) })
 	})
 }
 

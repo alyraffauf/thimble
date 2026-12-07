@@ -29,22 +29,22 @@ thimble auth login bot.example.com
 thimble auth codex login
 # Or: export ANTHROPIC_API_KEY="sk-ant-..."
 
-# Check your config and resolve configured bot DIDs and repos
+# Check your config and resolve configured bot DIDs
 thimble config validate
 
 # Start watching Jetstream v2 (edit config.toml or pass --provider codex)
 thimble daemon --provider codex
 
 # Or run a single review on demand
-thimble review --provider codex alice.example.com/my-repo 3lf4abcd12345
+thimble review --provider codex did:plc:repo1234567890abcdefghi 3lf4abcd12345
 ```
 
-Edit `config.toml` to choose what to review and which model backend to run (all scope and mention account lists require immutable DIDs rather than handles):
+Edit `config.toml` to choose what to review and which model backend to run (every scope and mention list takes DIDs: account DIDs for owners, authors, and mention accounts, and repo DIDs for `repos`; handles and owner/name references are rejected):
 
 ```toml
 [scope]
 owners = ["did:plc:alice1234567890abcdefg"]
-repos = ["did:plc:bob1234567890abcdefghij/some-repo"]
+repos = ["did:plc:repo1234567890abcdefghi"] # repo DIDs, not owner/name
 
 [mentions]
 enabled = true

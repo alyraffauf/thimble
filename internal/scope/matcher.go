@@ -29,11 +29,10 @@ const (
 	TriggerMention  TriggerKind = "mention"
 )
 
-// Resolved holds canonical DID/slug sets derived from user configuration.
+// Resolved holds canonical DID sets derived from user configuration.
 type Resolved struct {
 	OwnerDIDs        map[string]struct{}
 	RepoDIDs         map[string]struct{}
-	RepoOwnerSlugs   map[string]struct{} // "<ownerDID>/<lowercaseSlug>"
 	AuthorDIDs       map[string]struct{}
 	IgnoreAuthorDIDs map[string]struct{}
 
@@ -53,7 +52,6 @@ type EventFacts struct {
 	Kind                EventKind
 	RepoDID             string
 	OwnerDID            string
-	RepoSlug            string
 	PRAuthorDID         string
 	ActorDID            string
 	ActorIsCollaborator bool
@@ -113,9 +111,9 @@ func (m *Matcher) HasBotMention(mentionedDIDs, mentionedHandles []string) bool {
 
 // MatchesAutoScope reports whether a PR matches any configured auto-review scope:
 // repo owner account, explicit repo, or PR author account (on any repo).
-func (m *Matcher) MatchesAutoScope(repoDID, ownerDID, repoSlug, prAuthorDID string) (bool, string) {
+func (m *Matcher) MatchesAutoScope(repoDID, ownerDID, prAuthorDID string) (bool, string) {
 	switch {
-	case m.matchesExplicitRepo(repoDID, ownerDID, repoSlug):
+	case m.matchesExplicitRepo(repoDID):
 		return true, "matched configured repo"
 	case m.matchesOwner(ownerDID):
 		return true, "matched configured owner account"
@@ -166,7 +164,7 @@ func (m *Matcher) Evaluate(facts EventFacts) Decision {
 }
 
 func (m *Matcher) matchesAutoScope(facts EventFacts) (bool, string) {
-	return m.MatchesAutoScope(facts.RepoDID, facts.OwnerDID, facts.RepoSlug, facts.PRAuthorDID)
+	return m.MatchesAutoScope(facts.RepoDID, facts.OwnerDID, facts.PRAuthorDID)
 }
 
 func (m *Matcher) evaluateMention(facts EventFacts) Decision {
@@ -195,7 +193,7 @@ func (m *Matcher) matchesMentionScope(facts EventFacts) bool {
 	case config.MentionScopeOwners:
 		return m.matchesOwner(facts.OwnerDID)
 	case config.MentionScopeRepos:
-		return m.matchesExplicitRepo(facts.RepoDID, facts.OwnerDID, facts.RepoSlug)
+		return m.matchesExplicitRepo(facts.RepoDID)
 	case config.MentionScopeConfigured, "":
 		ok, _ := m.matchesAutoScope(facts)
 		return ok
@@ -236,21 +234,15 @@ func (m *Matcher) matchesOwner(ownerDID string) bool {
 	return ownerDID != "" && contains(m.cfg.OwnerDIDs, ownerDID)
 }
 
-func (m *Matcher) matchesExplicitRepo(repoDID, ownerDID, repoSlug string) bool {
-	if repoDID != "" && contains(m.cfg.RepoDIDs, repoDID) {
-		return true
-	}
-	return ownerDID != "" && repoSlug != "" && contains(m.cfg.RepoOwnerSlugs, RepoKey(ownerDID, repoSlug))
+// matchesExplicitRepo matches only by repo DID, which is stable across repo
+// renames and ownership changes.
+func (m *Matcher) matchesExplicitRepo(repoDID string) bool {
+	return repoDID != "" && contains(m.cfg.RepoDIDs, repoDID)
 }
 
 func contains(set map[string]struct{}, key string) bool {
 	_, ok := set[key]
 	return ok
-}
-
-// RepoKey returns the normalized "<ownerDID>/<lowercaseSlug>" lookup key.
-func RepoKey(ownerDID, slug string) string {
-	return ownerDID + "/" + strings.ToLower(strings.TrimSpace(slug))
 }
 
 func normalizeHandle(handle string) string {

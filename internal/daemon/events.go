@@ -167,7 +167,6 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 
 	repoDID := view.Repo.Did
 	ownerDID := view.Repo.Owner.Did
-	slug := view.Repo.Slug
 	prAuthorDID := view.Author.Did
 
 	actorDID := prAuthorDID
@@ -196,7 +195,6 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 		Kind:             scope.EventNewPR,
 		RepoDID:          repoDID,
 		OwnerDID:         ownerDID,
-		RepoSlug:         slug,
 		PRAuthorDID:      prAuthorDID,
 		ActorDID:         actorDID,
 		MentionedDIDs:    mentionDIDs,
@@ -314,7 +312,6 @@ func (d *Daemon) handlePatch(ctx, jobCtx context.Context, ev *jetstream.Event, p
 		Kind:        scope.EventNewPatch,
 		RepoDID:     view.Repo.Did,
 		OwnerDID:    view.Repo.Owner.Did,
-		RepoSlug:    view.Repo.Slug,
 		PRAuthorDID: view.Author.Did,
 		ActorDID:    actorDID,
 	})
@@ -428,7 +425,6 @@ func (d *Daemon) handleComment(ctx, jobCtx context.Context, ev *jetstream.Event,
 		Kind:             scope.EventComment,
 		RepoDID:          view.Repo.Did,
 		OwnerDID:         view.Repo.Owner.Did,
-		RepoSlug:         view.Repo.Slug,
 		PRAuthorDID:      view.Author.Did,
 		ActorDID:         editorDID,
 		MentionedDIDs:    mentionDIDs,

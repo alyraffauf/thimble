@@ -157,17 +157,13 @@ func TestPropParseDID_ValidAndCanonical(t *testing.T) {
 		if err != nil || got2 != got {
 			t.Fatalf("ParseDID not idempotent: (%q, %v)", got2, err)
 		}
-		// Consistent with ParseRepoRef and ParseDIDRepoRef.
+		// Consistent with ParseRepoRef.
 		ref, err := ParseRepoRef(wsLead + did + wsTrail)
 		if err != nil {
 			t.Fatalf("ParseRepoRef(%q) failed: %v", did, err)
 		}
 		if !ref.IsDID() || ref.DID != did || ref.Owner != "" || ref.Slug != "" || ref.String() != did {
 			t.Fatalf("ParseRepoRef(%q) = %#v", did, ref)
-		}
-		dref, err := ParseDIDRepoRef(wsLead + did + wsTrail)
-		if err != nil || dref != ref {
-			t.Fatalf("ParseDIDRepoRef(%q) = (%#v, %v), want %#v", did, dref, err, ref)
 		}
 	})
 }
@@ -336,71 +332,6 @@ func TestPropParseRepoRef_SingleDefectRejected(t *testing.T) {
 	})
 }
 
-func TestPropParseDIDRepoRef_DifferentialOracle(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		wsLead := genOuterWS().Draw(t, "ws_lead")
-		wsTrail := genOuterWS().Draw(t, "ws_trail")
-		kind := rapid.IntRange(0, 4).Draw(t, "kind")
-
-		switch kind {
-		case 0: // bare DID -> must accept
-			did := genValidDID().Draw(t, "did")
-			got, err := ParseDIDRepoRef(wsLead + did + wsTrail)
-			if err != nil {
-				t.Fatalf("ParseDIDRepoRef(%q) failed: %v", did, err)
-			}
-			if !got.IsDID() || got.DID != did {
-				t.Fatalf("ParseDIDRepoRef(%q) = %#v", did, got)
-			}
-		case 1: // did/slug -> must accept
-			did := genValidDID().Draw(t, "did")
-			slug := genValidSlug().Draw(t, "slug")
-			got, err := ParseDIDRepoRef(wsLead + did + "/" + slug + wsTrail)
-			if err != nil {
-				t.Fatalf("ParseDIDRepoRef(%q) failed: %v", did+"/"+slug, err)
-			}
-			if got.IsDID() || got.Owner != did || got.Slug != slug {
-				t.Fatalf("ParseDIDRepoRef = %#v", got)
-			}
-		case 2: // handle/slug -> must reject
-			handle := genValidHandle().Draw(t, "handle")
-			slug := genValidSlug().Draw(t, "slug")
-			if got, err := ParseDIDRepoRef(wsLead + handle + "/" + slug + wsTrail); err == nil {
-				t.Fatalf("ParseDIDRepoRef accepted handle owner: %#v", got)
-			}
-		case 3: // @did/slug -> must reject
-			did := genValidDID().Draw(t, "did")
-			slug := genValidSlug().Draw(t, "slug")
-			if got, err := ParseDIDRepoRef(wsLead + "@" + did + "/" + slug + wsTrail); err == nil {
-				t.Fatalf("ParseDIDRepoRef accepted @-prefixed DID: %#v", got)
-			}
-		case 4: // arbitrary string -> relational oracle with ParseRepoRef
-			raw := rapid.String().Draw(t, "raw")
-			dref, derr := ParseDIDRepoRef(raw)
-			rref, rerr := ParseRepoRef(raw)
-			if derr == nil {
-				if rerr != nil {
-					t.Fatalf("ParseDIDRepoRef(%q) succeeded (%#v) while ParseRepoRef failed (%v)", raw, dref, rerr)
-				}
-				if dref != rref {
-					t.Fatalf("ParseDIDRepoRef(%q) = %#v != ParseRepoRef = %#v", raw, dref, rref)
-				}
-				if strings.HasPrefix(strings.TrimSpace(raw), "@") {
-					t.Fatalf("ParseDIDRepoRef(%q) accepted @-prefixed input", raw)
-				}
-				if !dref.IsDID() && !strings.HasPrefix(dref.Owner, "did:") {
-					t.Fatalf("ParseDIDRepoRef(%q) returned non-DID owner: %#v", raw, dref)
-				}
-				// Idempotent.
-				dref2, err2 := ParseDIDRepoRef(dref.String())
-				if err2 != nil || dref2 != dref {
-					t.Fatalf("ParseDIDRepoRef not idempotent on %q: (%#v, %v)", dref.String(), dref2, err2)
-				}
-			}
-		}
-	})
-}
-
 func TestPropParseATURI_ValidAndCollection(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		var auth string
@@ -509,11 +440,6 @@ func FuzzParseDID(f *testing.F) {
 		if err != nil || got2 != got {
 			t.Fatalf("ParseDID(%q) -> %q not idempotent: (%q, %v)", raw, got, got2, err)
 		}
-		// Consistency with ParseDIDRepoRef.
-		ref, err := ParseDIDRepoRef(got)
-		if err != nil || !ref.IsDID() || ref.DID != got {
-			t.Fatalf("ParseDIDRepoRef(%q) = (%#v, %v), want DID %q", got, ref, err, got)
-		}
 	})
 }
 
@@ -583,61 +509,6 @@ func FuzzParseRepoRef(f *testing.F) {
 		if err != nil || reparsed != ref {
 			t.Fatalf("ParseRepoRef(%q) -> %#v -> %q not idempotent: (%#v, %v)", raw, ref, canon, reparsed, err)
 		}
-		// Differential relation with ParseDIDRepoRef.
-		trimmed := strings.TrimSpace(raw)
-		wantDIDAccepted := !strings.HasPrefix(trimmed, "@") && (ref.IsDID() || strings.HasPrefix(ref.Owner, "did:"))
-		dref, derr := ParseDIDRepoRef(raw)
-		if wantDIDAccepted {
-			if derr != nil || dref != ref {
-				t.Fatalf("ParseDIDRepoRef(%q) = (%#v, %v), want %#v", raw, dref, derr, ref)
-			}
-		} else {
-			if derr == nil {
-				t.Fatalf("ParseDIDRepoRef(%q) unexpectedly succeeded with %#v", raw, dref)
-			}
-		}
-	})
-}
-
-func FuzzParseDIDRepoRef(f *testing.F) {
-	seeds := []string{
-		"",
-		"did:plc:ewvi7nxzyoun6zhxrhs64oiz",
-		"did:plc:ewvi7nxzyoun6zhxrhs64oiz/thimble",
-		"@did:plc:ewvi7nxzyoun6zhxrhs64oiz/thimble",
-		"did:web:tangled.sh/core",
-		"alice.bsky.social/thimble",
-		"@alice.bsky.social/thimble",
-		"  did:plc:ewvi7nxzyoun6zhxrhs64oiz/my-repo\n",
-		"did:plc:ewvi7nxzyoun6zhxrhs64oiz/\vrepo",
-	}
-	for _, s := range seeds {
-		f.Add(s)
-	}
-
-	f.Fuzz(func(t *testing.T, raw string) {
-		ref, err := ParseDIDRepoRef(raw)
-		if err != nil {
-			return
-		}
-		if strings.HasPrefix(strings.TrimSpace(raw), "@") {
-			t.Fatalf("ParseDIDRepoRef(%q) accepted @-prefixed input: %#v", raw, ref)
-		}
-		if !ref.IsDID() && !strings.HasPrefix(ref.Owner, "did:") {
-			t.Fatalf("ParseDIDRepoRef(%q) accepted non-DID owner: %#v", raw, ref)
-		}
-		if containsAnySpace(ref.String()) {
-			t.Fatalf("ParseDIDRepoRef(%q) returned whitespace in %q", raw, ref.String())
-		}
-		// Must agree with ParseRepoRef and be idempotent.
-		rref, rerr := ParseRepoRef(raw)
-		if rerr != nil || rref != ref {
-			t.Fatalf("ParseDIDRepoRef(%q) = %#v disagrees with ParseRepoRef = (%#v, %v)", raw, ref, rref, rerr)
-		}
-		reparsed, err := ParseDIDRepoRef(ref.String())
-		if err != nil || reparsed != ref {
-			t.Fatalf("ParseDIDRepoRef not idempotent on %q: (%#v, %v)", ref.String(), reparsed, err)
-		}
 	})
 }
 
@@ -683,9 +554,6 @@ func TestRegressionParseRepoRef_UnicodeWhitespaceRejected(t *testing.T) {
 	for _, tc := range cases {
 		if ref, err := ParseRepoRef(tc); err == nil {
 			t.Errorf("ParseRepoRef(%q) = %#v, want error", tc, ref)
-		}
-		if ref, err := ParseDIDRepoRef(tc); err == nil {
-			t.Errorf("ParseDIDRepoRef(%q) = %#v, want error", tc, ref)
 		}
 	}
 }

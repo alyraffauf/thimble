@@ -25,7 +25,6 @@ var (
 		"did:plc:bot1aaaaaaaaaaaaaaaaaaaa",
 		"did:plc:bot2aaaaaaaaaaaaaaaaaaaa",
 	}
-	universeSlugs   = []string{"thimble", "App", "my-repo"}
 	universeHandles = []string{"thimble.bsky.social", "bot.tangled.org", "alice.bsky.social"}
 )
 
@@ -40,14 +39,6 @@ func genDIDSet(t *rapid.T, name string) map[string]struct{} {
 }
 
 func genResolved(t *rapid.T) Resolved {
-	repoOwnerSlugs := make(map[string]struct{})
-	for _, owner := range universeDIDs[:2] {
-		for _, slug := range universeSlugs {
-			if rapid.Bool().Draw(t, "ros_"+owner[8:14]+"_"+slug) {
-				repoOwnerSlugs[owner+"/"+strings.ToLower(slug)] = struct{}{}
-			}
-		}
-	}
 	mentionHandles := make(map[string]struct{})
 	for _, h := range universeHandles {
 		if rapid.Bool().Draw(t, "mh_"+h) {
@@ -57,7 +48,6 @@ func genResolved(t *rapid.T) Resolved {
 	return Resolved{
 		OwnerDIDs:        genDIDSet(t, "owners"),
 		RepoDIDs:         genDIDSet(t, "repos"),
-		RepoOwnerSlugs:   repoOwnerSlugs,
 		AuthorDIDs:       genDIDSet(t, "authors"),
 		IgnoreAuthorDIDs: genDIDSet(t, "ignore"),
 		OnNewPR:          rapid.Bool().Draw(t, "on_new_pr"),
@@ -90,7 +80,6 @@ func genOptionalDID(t *rapid.T, name string) string {
 }
 
 func genEventFacts(t *rapid.T) EventFacts {
-	slug := rapid.SampledFrom(append([]string{"", "THIMBLE", "  App  "}, universeSlugs...)).Draw(t, "repo_slug")
 	mentionedDIDs := rapid.SliceOfN(rapid.SampledFrom(append([]string{""}, universeDIDs...)), 0, 3).Draw(t, "mentioned_dids")
 	mentionedHandles := rapid.SliceOfN(rapid.SampledFrom([]string{
 		"", "thimble.bsky.social", "@THIMBLE.BSKY.SOCIAL", "  @Bot.Tangled.Org ", "alice.bsky.social",
@@ -102,7 +91,6 @@ func genEventFacts(t *rapid.T) EventFacts {
 		}).Draw(t, "kind"),
 		RepoDID:             genOptionalDID(t, "repo_did"),
 		OwnerDID:            genOptionalDID(t, "owner_did"),
-		RepoSlug:            slug,
 		PRAuthorDID:         genOptionalDID(t, "pr_author_did"),
 		ActorDID:            genOptionalDID(t, "actor_did"),
 		ActorIsCollaborator: rapid.Bool().Draw(t, "actor_is_collab"),
@@ -134,8 +122,7 @@ func oracleEvaluate(cfg Resolved, f EventFacts) oracleDecision {
 	}
 
 	matchesOwner := oracleHas(cfg.OwnerDIDs, f.OwnerDID)
-	matchesRepo := oracleHas(cfg.RepoDIDs, f.RepoDID) ||
-		(f.OwnerDID != "" && f.RepoSlug != "" && oracleHas(cfg.RepoOwnerSlugs, f.OwnerDID+"/"+strings.ToLower(strings.TrimSpace(f.RepoSlug))))
+	matchesRepo := oracleHas(cfg.RepoDIDs, f.RepoDID)
 	matchesAuthor := oracleHas(cfg.AuthorDIDs, f.PRAuthorDID)
 	matchesAuto := matchesRepo || matchesOwner || matchesAuthor
 
@@ -326,17 +313,6 @@ func TestPropMatcherEvaluateOracleAndSecurityInvariants(t *testing.T) {
 			}
 		}
 
-		// 7. RepoSlug case-insensitivity metamorphic invariant.
-		if facts.RepoSlug != "" {
-			upperFacts := facts
-			upperFacts.RepoSlug = strings.ToUpper(facts.RepoSlug)
-			lowerFacts := facts
-			lowerFacts.RepoSlug = strings.ToLower(facts.RepoSlug)
-			if m.Evaluate(upperFacts) != m.Evaluate(lowerFacts) {
-				t.Fatalf("RepoSlug case changed decision: upper=%+v lower=%+v", m.Evaluate(upperFacts), m.Evaluate(lowerFacts))
-			}
-		}
-
 		// 8. DID-only matching: substituting handles into DID fields never matches DID sets.
 		handleFacts := facts
 		handleFacts.RepoDID = "repo.tangled.org"
@@ -345,7 +321,7 @@ func TestPropMatcherEvaluateOracleAndSecurityInvariants(t *testing.T) {
 		handleFacts.ActorDID = "alice.bsky.social"
 		handleFacts.ActorIsCollaborator = false
 		handleFacts.CollaboratorKnown = true
-		if ok, _ := m.MatchesAutoScope(handleFacts.RepoDID, handleFacts.OwnerDID, handleFacts.RepoSlug, handleFacts.PRAuthorDID); ok {
+		if ok, _ := m.MatchesAutoScope(handleFacts.RepoDID, handleFacts.OwnerDID, handleFacts.PRAuthorDID); ok {
 			t.Fatalf("MatchesAutoScope matched handle-only facts: %+v", handleFacts)
 		}
 
@@ -365,16 +341,9 @@ type mockAccountResp struct {
 	err    error
 }
 
-type mockRepoResp struct {
-	meta RepoMetadata
-	err  error
-}
-
 type fakeResolver struct {
 	accounts     map[string]mockAccountResp
-	repos        map[string]mockRepoResp
 	accountCalls []string
-	repoCalls    []string
 }
 
 func (f *fakeResolver) ResolveAccount(_ context.Context, handleOrDID string) (string, string, error) {
@@ -383,19 +352,6 @@ func (f *fakeResolver) ResolveAccount(_ context.Context, handleOrDID string) (st
 		return resp.did, resp.handle, resp.err
 	}
 	return handleOrDID, "resolved.bsky.social", nil
-}
-
-func (f *fakeResolver) GetRepoByName(_ context.Context, ownerDID, slug string) (RepoMetadata, error) {
-	key := ownerDID + "/" + slug
-	f.repoCalls = append(f.repoCalls, key)
-	if resp, ok := f.repos[key]; ok {
-		return resp.meta, resp.err
-	}
-	return RepoMetadata{
-		RepoDID:  "did:plc:resolvedrepoaaaaaaaaaaaa",
-		OwnerDID: ownerDID,
-		Slug:     slug,
-	}, nil
 }
 
 func genValidDIDForScope(t *rapid.T, label string) string {
@@ -438,13 +394,13 @@ func TestPropResolveDifferentialOracle(t *testing.T) {
 		ignores, wantIgnores := genDIDListWithBlanks("ignores")
 		allowlist, wantAllowlist := genDIDListWithBlanks("allowlist")
 		accounts, wantMentionDIDs := genDIDListWithBlanks("accounts")
+		repos, wantRepoDIDs := genDIDListWithBlanks("repos")
 
 		mentionsEnabled := rapid.Bool().Draw(t, "mentions_enabled")
 		accountMode := rapid.IntRange(0, 2).Draw(t, "account_mode") // 0=ok, 1=error, 2=mismatched DID
 
 		resolver := &fakeResolver{
 			accounts: make(map[string]mockAccountResp),
-			repos:    make(map[string]mockRepoResp),
 		}
 		wantMentionHandles := make(map[string]struct{})
 		expectAccountErr := false
@@ -468,39 +424,6 @@ func TestPropResolveDifferentialOracle(t *testing.T) {
 				resolver.accounts[did] = mockAccountResp{did: "did:plc:wrongdid0000000000000000", handle: "bot.bsky.social"}
 				if mentionsEnabled {
 					expectAccountErr = true
-				}
-			}
-		}
-
-		nRepos := rapid.IntRange(0, 4).Draw(t, "n_repos")
-		var repos []string
-		wantRepoDIDs := make(map[string]struct{})
-		wantOwnerSlugs := make(map[string]struct{})
-		wantResolvedCount := 0
-		wantUnresolvedCount := 0
-		wantRepoLookups := 0
-
-		for i := 0; i < nRepos; i++ {
-			if rapid.Bool().Draw(t, fmt.Sprintf("bare_repo_%d", i)) {
-				did := genValidDIDForScope(t, fmt.Sprintf("repo_did_%d", i))
-				repos = append(repos, did)
-				wantRepoDIDs[did] = struct{}{}
-			} else {
-				owner := genValidDIDForScope(t, fmt.Sprintf("repo_owner_%d", i))
-				slug := rapid.StringMatching(`[A-Za-z][a-zA-Z0-9_-]{1,8}`).Draw(t, fmt.Sprintf("repo_slug_%d", i))
-				repos = append(repos, owner+"/"+slug)
-				wantOwnerSlugs[owner+"/"+strings.ToLower(slug)] = struct{}{}
-				wantRepoLookups++
-				if rapid.Bool().Draw(t, fmt.Sprintf("repo_fail_%d", i)) {
-					resolver.repos[owner+"/"+slug] = mockRepoResp{err: errors.New("repo not found")}
-					wantUnresolvedCount++
-				} else {
-					resolvedDID := genValidDIDForScope(t, fmt.Sprintf("resolved_repo_%d", i))
-					resolver.repos[owner+"/"+slug] = mockRepoResp{
-						meta: RepoMetadata{RepoDID: resolvedDID, OwnerDID: owner, Slug: slug},
-					}
-					wantRepoDIDs[resolvedDID] = struct{}{}
-					wantResolvedCount++
 				}
 			}
 		}
@@ -541,26 +464,13 @@ func TestPropResolveDifferentialOracle(t *testing.T) {
 			t.Fatalf("Resolve failed unexpectedly: %v", err)
 		}
 
-		if len(resolver.repoCalls) != wantRepoLookups {
-			t.Fatalf("GetRepoByName calls = %d, want %d", len(resolver.repoCalls), wantRepoLookups)
-		}
-		if len(res.ResolvedRepos) != wantResolvedCount || len(res.UnresolvedRepos) != wantUnresolvedCount {
-			t.Fatalf("repos resolved=%d/%d unresolved=%d/%d",
-				len(res.ResolvedRepos), wantResolvedCount, len(res.UnresolvedRepos), wantUnresolvedCount)
-		}
-		for _, u := range res.UnresolvedRepos {
-			if u.Raw == "" || u.Err == nil {
-				t.Fatalf("invalid UnresolvedRepo entry: %+v", u)
-			}
-		}
-		assertSetEqual(t, "OwnerDIDs", res.Scope.OwnerDIDs, wantOwners)
-		assertSetEqual(t, "AuthorDIDs", res.Scope.AuthorDIDs, wantAuthors)
-		assertSetEqual(t, "IgnoreAuthorDIDs", res.Scope.IgnoreAuthorDIDs, wantIgnores)
-		assertSetEqual(t, "AllowlistDIDs", res.Scope.AllowlistDIDs, wantAllowlist)
-		assertSetEqual(t, "MentionDIDs", res.Scope.MentionDIDs, wantMentionDIDs)
-		assertSetEqual(t, "MentionHandles", res.Scope.MentionHandles, wantMentionHandles)
-		assertSetEqual(t, "RepoDIDs", res.Scope.RepoDIDs, wantRepoDIDs)
-		assertSetEqual(t, "RepoOwnerSlugs", res.Scope.RepoOwnerSlugs, wantOwnerSlugs)
+		assertSetEqual(t, "OwnerDIDs", res.OwnerDIDs, wantOwners)
+		assertSetEqual(t, "AuthorDIDs", res.AuthorDIDs, wantAuthors)
+		assertSetEqual(t, "IgnoreAuthorDIDs", res.IgnoreAuthorDIDs, wantIgnores)
+		assertSetEqual(t, "AllowlistDIDs", res.AllowlistDIDs, wantAllowlist)
+		assertSetEqual(t, "MentionDIDs", res.MentionDIDs, wantMentionDIDs)
+		assertSetEqual(t, "MentionHandles", res.MentionHandles, wantMentionHandles)
+		assertSetEqual(t, "RepoDIDs", res.RepoDIDs, wantRepoDIDs)
 	})
 }
 
@@ -580,7 +490,7 @@ func TestPropResolveRejectsHandles(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		handle := genHandleForScope(t, "bad_handle")
 		slug := rapid.StringMatching(`[a-z]{2,8}`).Draw(t, "slug")
-		field := rapid.IntRange(0, 6).Draw(t, "field")
+		field := rapid.IntRange(0, 7).Draw(t, "field")
 
 		cfg := config.Config{
 			Mentions: config.MentionsConfig{Enabled: rapid.Bool().Draw(t, "enabled")},
@@ -600,15 +510,18 @@ func TestPropResolveRejectsHandles(t *testing.T) {
 			cfg.Scope.Repos = []string{handle}
 		case 6:
 			cfg.Scope.Repos = []string{handle + "/" + slug}
+		case 7:
+			// Owner-DID/name references are rejected: repos are pinned by repo DID.
+			cfg.Scope.Repos = []string{genValidDIDForScope(t, "owner_did") + "/" + slug}
 		}
 
 		resolver := &fakeResolver{}
 		if _, err := Resolve(context.Background(), cfg, resolver); err == nil {
-			t.Fatalf("Resolve accepted handle %q in field %d", handle, field)
+			t.Fatalf("Resolve accepted non-DID input in field %d (handle %q)", field, handle)
 		}
 		// Must fail before calling remote resolver!
-		if len(resolver.accountCalls) != 0 || len(resolver.repoCalls) != 0 {
-			t.Fatalf("Resolve made remote calls on invalid handle input: acct=%v repo=%v", resolver.accountCalls, resolver.repoCalls)
+		if len(resolver.accountCalls) != 0 {
+			t.Fatalf("Resolve made remote calls on invalid input: %v", resolver.accountCalls)
 		}
 	})
 }

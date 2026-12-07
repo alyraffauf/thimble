@@ -251,13 +251,11 @@ type configInitOutput struct {
 }
 
 type configValidateOutput struct {
-	Valid            bool     `json:"valid"`
-	Owners           int      `json:"owners,omitempty"`
-	Repos            int      `json:"repos,omitempty"`
-	ResolvedRepoDIDs int      `json:"resolvedRepoDids,omitempty"`
-	UnresolvedRepos  []string `json:"unresolvedRepos,omitempty"`
-	Authors          int      `json:"authors,omitempty"`
-	MentionAccounts  int      `json:"mentionAccounts,omitempty"`
+	Valid           bool `json:"valid"`
+	Owners          int  `json:"owners,omitempty"`
+	Repos           int  `json:"repos,omitempty"`
+	Authors         int  `json:"authors,omitempty"`
+	MentionAccounts int  `json:"mentionAccounts,omitempty"`
 }
 
 type versionOutput struct {
@@ -270,21 +268,6 @@ type cliScopeResolver struct {
 
 func (r cliScopeResolver) ResolveAccount(ctx context.Context, handleOrDID string) (string, string, error) {
 	return r.client.ResolveAccount(ctx, handleOrDID)
-}
-
-func (r cliScopeResolver) GetRepoByName(ctx context.Context, ownerDID, slug string) (scope.RepoMetadata, error) {
-	meta, err := r.client.GetRepoByName(ctx, ownerDID, slug)
-	if err != nil {
-		return scope.RepoMetadata{}, err
-	}
-	return scope.RepoMetadata{
-		RepoDID:    meta.RepoDID,
-		OwnerDID:   meta.OwnerDID,
-		Slug:       meta.Slug,
-		Name:       meta.Name,
-		KnotHost:   meta.KnotHost,
-		Visibility: meta.Visibility,
-	}, nil
 }
 
 func newConfigCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {
@@ -332,7 +315,7 @@ func newConfigCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.C
 	var resolveRemote bool
 	validateCmd := &cobra.Command{
 		Use:   "validate",
-		Short: "Validate configuration and optionally resolve configured bot DIDs and repos",
+		Short: "Validate configuration and optionally resolve configured bot DIDs",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := loadCfg()
@@ -351,25 +334,17 @@ func newConfigCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.C
 				if err != nil {
 					return err
 				}
-				if len(res.UnresolvedRepos) > 0 {
-					var errs []error
-					for _, u := range res.UnresolvedRepos {
-						errs = append(errs, fmt.Errorf("unresolved repo %q: %w", u.Raw, u.Err))
-					}
-					return errors.Join(errs...)
-				}
 				out := configValidateOutput{
-					Valid:            true,
-					Owners:           len(res.Scope.OwnerDIDs),
-					Repos:            len(cfg.Scope.Repos),
-					ResolvedRepoDIDs: len(res.Scope.RepoDIDs),
-					Authors:          len(res.Scope.AuthorDIDs),
-					MentionAccounts:  len(res.Scope.MentionDIDs),
+					Valid:           true,
+					Owners:          len(res.OwnerDIDs),
+					Repos:           len(res.RepoDIDs),
+					Authors:         len(res.AuthorDIDs),
+					MentionAccounts: len(res.MentionDIDs),
 				}
 				return outputCommand(cmd, out, func(r configValidateOutput) error {
 					_, err := fmt.Fprintf(cmd.OutOrStdout(),
-						"config valid (owners=%d repos=%d resolved_repo_dids=%d authors=%d mention_accounts=%d)\n",
-						r.Owners, r.Repos, r.ResolvedRepoDIDs, r.Authors, r.MentionAccounts,
+						"config valid (owners=%d repos=%d authors=%d mention_accounts=%d)\n",
+						r.Owners, r.Repos, r.Authors, r.MentionAccounts,
 					)
 					return err
 				})
@@ -380,7 +355,7 @@ func newConfigCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.C
 			})
 		},
 	}
-	validateCmd.Flags().BoolVar(&resolveRemote, "resolve", true, "Resolve configured bot DIDs and repos against ATProto and Bobbin")
+	validateCmd.Flags().BoolVar(&resolveRemote, "resolve", true, "Resolve configured bot DIDs against ATProto")
 
 	showCmd := &cobra.Command{
 		Use:   "show",
