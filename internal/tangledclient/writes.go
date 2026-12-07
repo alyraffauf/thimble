@@ -335,6 +335,13 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 	}
 	var receipt knot.Receipt
 	writeErr := authedKnot.Procedure(ctx, procedure, input, &receipt)
+	if updateRkey == "" && isKnotMintsRkeyRejection(writeErr) {
+		// This knot refuses caller-assigned comment rkeys (definite 400, so
+		// nothing was committed). Resend without one and adopt the rkey the
+		// knot minted. Without a known rkey an ambiguous outcome cannot be
+		// reconciled, so it is reported as ambiguous rather than retried.
+		return c.createCommentWithKnotRkey(ctx, authedKnot, knotEndpoint, actorDID.String(), meta.RepoDID, input, preWriteWarning)
+	}
 	switch {
 	case writeErr == nil:
 		if verr := knot.ValidateReceipt(receipt, meta.RepoDID, lex.CollectionComment, targetRkey); verr != nil {
@@ -472,6 +479,57 @@ func isWriteConflict(err error) bool {
 		return true
 	}
 	return false
+}
+
+// isKnotMintsRkeyRejection reports whether err is a knot's definite refusal of
+// a caller-assigned rkey on createRecord (newer knots mint comment rkeys
+// themselves and reject an explicit one with 400 InvalidRequest).
+func isKnotMintsRkeyRejection(err error) bool {
+	var apiErr *atclient.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Message)
+	return strings.Contains(msg, "mints the record key") || strings.Contains(msg, "leave rkey out")
+}
+
+// createCommentWithKnotRkey creates a comment without a caller-assigned rkey
+// and returns the receipt for the rkey the knot minted.
+func (c *Client) createCommentWithKnotRkey(
+	ctx context.Context,
+	authedKnot *knot.Client,
+	knotEndpoint, actorDID, repoDID string,
+	input map[string]any,
+	preWriteWarning []string,
+) (*CreatedRecordResult, error) {
+	const procedure = "com.atproto.repo.createRecord"
+	minted := make(map[string]any, len(input))
+	for k, v := range input {
+		if k != "rkey" {
+			minted[k] = v
+		}
+	}
+	var receipt knot.Receipt
+	if err := authedKnot.Procedure(ctx, procedure, minted, &receipt); err != nil {
+		if isDefiniteHTTPClientError(err) {
+			return nil, fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, err)
+		}
+		return nil, fmt.Errorf("%w: post PR comment to knot %s (%s, knot-assigned rkey): %w", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, err)
+	}
+	if err := knot.ValidateReceipt(receipt, repoDID, lex.CollectionComment, ""); err != nil {
+		return nil, fmt.Errorf("%w: knot %s returned invalid %s receipt: %w", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, err)
+	}
+	parsed, err := atpref.ParseATURIWithCollection(receipt.URI, lex.CollectionComment)
+	if err != nil {
+		return nil, fmt.Errorf("%w: knot %s returned unparseable receipt URI %q: %w", ErrWriteOutcomeAmbiguous, knotEndpoint, receipt.URI, err)
+	}
+	warnings := append(preWriteWarning, c.finishWrite(ctx, actorDID, receipt)...)
+	return &CreatedRecordResult{
+		URI:      receipt.URI,
+		CID:      receipt.CID,
+		Rkey:     parsed.RKey,
+		Warnings: warnings,
+	}, nil
 }
 
 func isDefiniteHTTPClientError(err error) bool {

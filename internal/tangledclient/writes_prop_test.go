@@ -62,6 +62,7 @@ type writeWorld struct {
 	commitDelay    atomic.Int64 // nanoseconds
 	appViewGetRec  atomic.Int32 // HTTP status Bobbin returns for com.atproto.repo.getRecord
 	declRepo       atomic.Value // string
+	mintsRkey      atomic.Bool  // knot rejects caller rkeys on createRecord and mints its own
 
 	decoyHits, knotPosts, attestPuts, awaitCalls atomic.Int64
 
@@ -220,6 +221,16 @@ func (w *writeWorld) serveKnot(rw http.ResponseWriter, r *http.Request) {
 		rkey, _ := in["rkey"].(string)
 		record, _ := in["record"].(map[string]any)
 		cid := recordCID(record)
+		if !isPut && w.mintsRkey.Load() {
+			if rkey != "" {
+				w.mu.Lock()
+				w.writes = append(w.writes, in)
+				w.mu.Unlock()
+				writeJSON(rw, 400, map[string]any{"error": "InvalidRequest", "message": "this knot mints the record key for org.tangled.feed.comment; please leave rkey out"})
+				return
+			}
+			rkey = knotMintedRkey
+		}
 
 		w.mu.Lock()
 		w.writes = append(w.writes, in)
@@ -276,6 +287,34 @@ func (w *writeWorld) comment(ctx context.Context, body string, opts CommentOptio
 	opts.TicketURI = w.ticketURI
 	opts.TicketCID = w.ticketCID
 	return w.client.CommentOnPullRequest(ctx, w.repoDID, "3k2yihcrp6f2c", body, opts)
+}
+
+const knotMintedRkey = "3k2yihcrp9mnt"
+
+func TestCreateFallsBackToKnotMintedRkey(t *testing.T) {
+	t.Parallel()
+	w := newWriteWorld(t, worldOpts{allowInsecureLoopback: true})
+	w.mintsRkey.Store(true)
+	res, err := w.comment(context.Background(), "review body", CommentOptions{CreateRkey: "3k2yihcrp7ccc"})
+	if err != nil {
+		t.Fatalf("knot that mints rkeys must still accept the comment: %v", err)
+	}
+	if res.Rkey != knotMintedRkey || res.URI != w.commentURI(knotMintedRkey) {
+		t.Fatalf("result %+v, want knot-minted rkey %s", res, knotMintedRkey)
+	}
+	w.mu.Lock()
+	writes := append([]map[string]any(nil), w.writes...)
+	_, committed := w.records[knotMintedRkey]
+	w.mu.Unlock()
+	if len(writes) != 2 {
+		t.Fatalf("knot saw %d createRecord calls, want rejected attempt plus one retry", len(writes))
+	}
+	if _, hasRkey := writes[1]["rkey"]; hasRkey {
+		t.Fatalf("retry still sent rkey: %v", writes[1]["rkey"])
+	}
+	if !committed || w.attestPuts.Load() != 1 {
+		t.Fatalf("committed=%v attestations=%d, want committed and attested once", committed, w.attestPuts.Load())
+	}
 }
 
 // --- B1: DID-selected endpoints obey the public destination policy ---
