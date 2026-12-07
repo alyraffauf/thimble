@@ -343,7 +343,7 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	if len(bodies) != 1 {
 		t.Fatalf("after review: %d comments, want 1: %q", len(bodies), bodies)
 	}
-	for _, want := range []string{"Found divide-by-zero bug", "**Verdict:** Needs changes"} {
+	for _, want := range []string{"Found divide-by-zero bug", "**Verdict:** Needs changes."} {
 		if !strings.Contains(bodies[0], want) {
 			t.Fatalf("review comment missing %q:\n%s", want, bodies[0])
 		}
@@ -570,7 +570,7 @@ max_tokens = 1024
 		"> Commit: `" + f.headOID[:7] + "`.",
 		"<summary>Review (1 finding)</summary>",
 		"Unchecked divide by zero in Ratio",
-		"**Verdict:** Needs changes",
+		"**Verdict:** Needs changes.",
 	} {
 		if !strings.Contains(bodies[0], want) {
 			t.Fatalf("CLI review comment missing %q:\n%s", want, bodies[0])

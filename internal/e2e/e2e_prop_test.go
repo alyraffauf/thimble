@@ -1143,7 +1143,7 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		}
 		// Verify rendered comment structure & walkthrough toggling.
 		commentBody := extractCommentBody(comments[0].Value)
-		if !strings.Contains(commentBody, "**Verdict:** Mergeable as-is") {
+		if !strings.Contains(commentBody, "**Verdict:** Mergeable as-is.") {
 			rt.Fatalf("rendered comment missing verdict: %q", commentBody)
 		}
 		hasWalkthroughSection := strings.Contains(commentBody, "<summary>Walkthrough</summary>")

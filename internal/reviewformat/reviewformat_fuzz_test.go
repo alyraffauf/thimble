@@ -56,7 +56,7 @@ func FuzzRenderReview(f *testing.F) {
 			t.Fatalf("verdict mismatch: validate=%q render=%q", vVal, vRen)
 		}
 		full := FormatStructured(rendered, Meta{ModelID: "test", Verdict: vRen})
-		if !strings.HasSuffix(full, "\n\n**Verdict:** "+string(vRen)) {
+		if !strings.HasSuffix(full, "\n\n**Verdict:** "+string(vRen)+".") {
 			t.Fatalf("FormatStructured missing bottom verdict: %q", full)
 		}
 		assertVerdictTopLevel(t, full, vRen, wantSectionCount(rev, opts))
@@ -96,7 +96,7 @@ func FuzzFormat(f *testing.F) {
 			}
 		}
 		if parsed, err := ParseVerdict(verdict); err == nil {
-			if !strings.HasSuffix(out, "\n\n**Verdict:** "+string(parsed)) {
+			if !strings.HasSuffix(out, "\n\n**Verdict:** "+string(parsed)+".") {
 				t.Fatalf("Format did not end with canonical verdict %q: %q", parsed, out)
 			}
 		}

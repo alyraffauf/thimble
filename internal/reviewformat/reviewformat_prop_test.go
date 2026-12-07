@@ -350,7 +350,7 @@ func TestPropValidStructuredReviewRendersAndFormatsCleanly(t *testing.T) {
 		if !utf8.ValidString(full) {
 			t.Fatalf("FormatStructured produced invalid UTF-8")
 		}
-		wantSuffix := "\n\n**Verdict:** " + string(verdict)
+		wantSuffix := "\n\n**Verdict:** " + string(verdict) + "."
 		if !strings.HasSuffix(full, wantSuffix) {
 			t.Fatalf("FormatStructured did not end with %q:\n%s", wantSuffix, full)
 		}
@@ -408,7 +408,7 @@ func assertVerdictTopLevel(t interface {
 	if !ok {
 		t.Fatalf("last top-level block is %T, want verdict paragraph:\n%s", doc.LastChild(), full)
 	}
-	if got, want := string(last.Lines().Value(src)), "**Verdict:** "+string(verdict); got != want {
+	if got, want := string(last.Lines().Value(src)), "**Verdict:** "+string(verdict)+"."; got != want {
 		t.Fatalf("last top-level paragraph = %q, want %q:\n%s", got, want, full)
 	}
 	if strong, ok := last.FirstChild().(*ast.Emphasis); !ok || strong.Level != 2 {
@@ -682,7 +682,7 @@ func TestPropFormatAndStripTrailingVerdict(t *testing.T) {
 			}
 		}
 		// Verdict must appear ONCE at the bottom (no duplicate from stripped trailing verdict!).
-		if !strings.HasSuffix(rest, "\n\n**Verdict:** "+string(verdict)) {
+		if !strings.HasSuffix(rest, "\n\n**Verdict:** "+string(verdict)+".") {
 			t.Fatalf("Format missing canonical bottom verdict: %q", rest)
 		}
 		if strings.Count(strings.ToLower(rest), "verdict") != 1 {
@@ -755,7 +755,7 @@ func TestFormatStripsEmphasizedAndHeadingVerdictRegression(t *testing.T) {
 		if strings.Count(strings.ToLower(out), "verdict") != 1 {
 			t.Fatalf("Format(%q) left duplicate verdict:\n%s", trailer, out)
 		}
-		if !strings.HasSuffix(out, "\n\n**Verdict:** Do not merge") {
+		if !strings.HasSuffix(out, "\n\n**Verdict:** Do not merge.") {
 			t.Fatalf("Format(%q) missing final verdict:\n%s", trailer, out)
 		}
 	}

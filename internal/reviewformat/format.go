@@ -59,7 +59,7 @@ type Meta struct {
 // Format wraps an agent-generated Markdown review body with a blockquote
 // advisory header containing bot disclosure, model, and commit provenance.
 // When meta.Verdict is set to a valid Verdict, Format renders it outside all
-// collapsible sections at the bottom as "**Verdict:** <choice>".
+// collapsible sections at the bottom as "**Verdict:** <choice>.".
 func Format(body string, meta Meta) string {
 	var verdict Verdict
 	if strings.TrimSpace(string(meta.Verdict)) != "" {
@@ -86,7 +86,7 @@ func formatWithHeader(body string, meta Meta, verdict Verdict) string {
 	}
 	out := buildHeader(meta) + "\n\n" + body
 	if verdict != "" {
-		out += "\n\n**Verdict:** " + string(verdict)
+		out += "\n\n**Verdict:** " + string(verdict) + "."
 	}
 	return out
 }
