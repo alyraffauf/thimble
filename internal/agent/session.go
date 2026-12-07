@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/alyraffauf/thimble/internal/gitcmd"
 	"github.com/alyraffauf/thimble/internal/llm"
@@ -124,6 +125,11 @@ type ReviewRequest struct {
 	AllowedRepos         []string
 	AllowedRkey          string
 	BuildPrompt          func(resumed bool) string
+	// CleanupContext optionally supplies the context for post-review
+	// persistence (the conversation save). The daemon passes a factory bound
+	// to its shared shutdown deadline so the save never outlasts shutdown;
+	// when nil, the save uses a fresh context bounded only by timeout.
+	CleanupContext func(timeout time.Duration) (context.Context, context.CancelFunc)
 }
 
 // SessionMetadata captures harness and model provenance for a review session.

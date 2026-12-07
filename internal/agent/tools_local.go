@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -37,13 +38,32 @@ const (
 	maxLogCommits          = 50
 )
 
+// localToolbox serves the read-only workspace tools. Every filesystem access
+// goes through rootFS (an os.Root opened once on the real workspace path), so a
+// path that is swapped for an escaping symlink after resolvePath validates it
+// still cannot be opened outside the workspace. The lexical and EvalSymlinks
+// checks in resolvePath remain as defense in depth and for error messages.
 type localToolbox struct {
 	root        string
+	rootFS      *os.Root
 	defaultBase string
 	defaultHead string
 }
 
-func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error) {
+// testHookAfterResolve, when non-nil, runs after a tool resolves and validates
+// its path but before it touches the filesystem. Tests use it to swap path
+// components and prove the os.Root boundary blocks the race.
+var testHookAfterResolve func(relSlash string)
+
+func afterResolve(relSlash string) {
+	if testHookAfterResolve != nil {
+		testHookAfterResolve(relSlash)
+	}
+}
+
+// newLocalToolbox opens the workspace root for the read-only tools. Callers
+// must Close the toolbox once its tools are no longer used.
+func newLocalToolbox(workspaceDir, defaultBase, defaultHead string) (*localToolbox, error) {
 	absRoot, err := filepath.Abs(workspaceDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace %q: %w", workspaceDir, err)
@@ -52,12 +72,25 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 	if err != nil {
 		return nil, fmt.Errorf("eval symlinks for workspace %q: %w", absRoot, err)
 	}
-	tb := &localToolbox{
+	rootFS, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root %q: %w", realRoot, err)
+	}
+	return &localToolbox{
 		root:        realRoot,
+		rootFS:      rootFS,
 		defaultBase: strings.TrimSpace(defaultBase),
 		defaultHead: strings.TrimSpace(defaultHead),
-	}
+	}, nil
+}
 
+// Close releases the workspace root handle.
+func (tb *localToolbox) Close() error {
+	return tb.rootFS.Close()
+}
+
+// tools returns the filesystem and Git tool definitions backed by tb.
+func (tb *localToolbox) tools() []Tool {
 	fsTools := []Tool{
 		{
 			Def: llm.ToolDef{
@@ -107,7 +140,7 @@ func newLocalTools(workspaceDir, defaultBase, defaultHead string) ([]Tool, error
 			Handler: tb.searchFiles,
 		},
 	}
-	return append(fsTools, tb.gitTools()...), nil
+	return append(fsTools, tb.gitTools()...)
 }
 
 // validateWorkspaceRelPath performs shared lexical validation for both live
@@ -154,6 +187,17 @@ func (tb *localToolbox) resolvePath(rel string) (string, string, error) {
 	return realTarget, filepath.ToSlash(relFromRoot), nil
 }
 
+// symlinkStaysInside reports whether the workspace-relative slash path rel
+// resolves to a location inside the workspace and outside .git.
+func (tb *localToolbox) symlinkStaysInside(rel string) bool {
+	realP, err := filepath.EvalSymlinks(filepath.Join(tb.root, filepath.FromSlash(rel)))
+	if err != nil {
+		return false
+	}
+	relCheck, err := filepath.Rel(tb.root, realP)
+	return err == nil && relCheck != ".." && !strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) && !isGitInternalPath(relCheck)
+}
+
 func isGitInternalPath(rel string) bool {
 	slashed := filepath.ToSlash(rel)
 	return slashed == ".git" || strings.HasPrefix(slashed, ".git/")
@@ -172,26 +216,34 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 		return "", errors.New("path is required")
 	}
 
-	target, relSlash, err := tb.resolvePath(in.Path)
+	_, relSlash, err := tb.resolvePath(in.Path)
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(target)
+	afterResolve(relSlash)
+	relNative := filepath.FromSlash(relSlash)
+	// Stat before opening so FIFOs and devices are rejected without blocking
+	// in open; recheck the opened handle in case the path changed between.
+	info, err := tb.rootFS.Stat(relNative)
 	if err != nil {
 		return "", fmt.Errorf("stat %q: %w", in.Path, err)
 	}
-	if info.IsDir() {
-		return "", fmt.Errorf("%q is a directory; use list_files instead", relSlash)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", relSlash)
+	if err := checkReadableFile(info, relSlash); err != nil {
+		return "", err
 	}
 
-	f, err := os.Open(target)
+	f, err := tb.rootFS.Open(relNative)
 	if err != nil {
 		return "", fmt.Errorf("open %q: %w", relSlash, err)
 	}
 	defer func() { _ = f.Close() }()
+	info, err = f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat %q: %w", relSlash, err)
+	}
+	if err := checkReadableFile(info, relSlash); err != nil {
+		return "", err
+	}
 
 	// Quick binary check on the first 8KB.
 	probe := make([]byte, 8192)
@@ -290,6 +342,16 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 	return header + out.String(), nil
 }
 
+func checkReadableFile(info fs.FileInfo, relSlash string) error {
+	if info.IsDir() {
+		return fmt.Errorf("%q is a directory; use list_files instead", relSlash)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file", relSlash)
+	}
+	return nil
+}
+
 // readBoundedLine reads one logical line from br, keeping at most maxBytes of
 // its content while draining the remainder up to '\n' or EOF so line numbering
 // remains exact even when files contain multi-megabyte minified lines.
@@ -341,27 +403,27 @@ func (tb *localToolbox) listFiles(ctx context.Context, raw json.RawMessage) (str
 		return "", fmt.Errorf("invalid list_files arguments: %w", err)
 	}
 
-	target, _, err := tb.resolvePath(in.Path)
+	_, relSlash, err := tb.resolvePath(in.Path)
 	if err != nil {
 		return "", err
 	}
 	limit := clampInt(in.MaxEntries, defaultListEntries, maxListEntries)
+	afterResolve(relSlash)
 
-	info, err := os.Stat(target)
+	info, err := tb.rootFS.Stat(filepath.FromSlash(relSlash))
 	if err != nil {
 		return "", fmt.Errorf("stat %q: %w", in.Path, err)
 	}
 	if !info.IsDir() {
-		rel, err := filepath.Rel(tb.root, target)
-		if err != nil {
-			return "", fmt.Errorf("list files: %w", err)
-		}
-		return filepath.ToSlash(rel), nil
+		return relSlash, nil
 	}
 
+	// Breadth-first so truncated listings favor shallow entries. Directories
+	// are opened through rootFS, and symlinks are listed (when they resolve
+	// inside the workspace) but never traversed.
 	var entries []string
 	truncated := false
-	queue := []string{target}
+	queue := []string{relSlash}
 
 	for len(queue) > 0 && !truncated {
 		if ctx.Err() != nil {
@@ -370,7 +432,7 @@ func (tb *localToolbox) listFiles(ctx context.Context, raw json.RawMessage) (str
 		dir := queue[0]
 		queue = queue[1:]
 
-		f, err := os.Open(dir)
+		f, err := tb.rootFS.Open(filepath.FromSlash(dir))
 		if err != nil {
 			continue
 		}
@@ -384,33 +446,19 @@ func (tb *localToolbox) listFiles(ctx context.Context, raw json.RawMessage) (str
 				if d.Name() == ".git" {
 					continue
 				}
-				fullPath := filepath.Join(dir, d.Name())
-				if d.Type()&os.ModeSymlink != 0 {
-					realP, serr := filepath.EvalSymlinks(fullPath)
-					if serr != nil {
-						continue
-					}
-					relCheck, serr := filepath.Rel(tb.root, realP)
-					if serr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || isGitInternalPath(relCheck) {
-						continue
-					}
-				}
-				if d.IsDir() {
-					queue = append(queue, fullPath)
+				rel := path.Join(dir, d.Name())
+				if d.Type()&os.ModeSymlink != 0 && !tb.symlinkStaysInside(rel) {
 					continue
 				}
-				rel, serr := filepath.Rel(tb.root, fullPath)
-				if serr != nil {
+				if d.IsDir() {
+					queue = append(queue, rel)
 					continue
 				}
 				if len(entries) >= limit {
 					truncated = true
 					break
 				}
-				entries = append(entries, filepath.ToSlash(rel))
-			}
-			if errors.Is(rerr, io.EOF) {
-				break
+				entries = append(entries, rel)
 			}
 			if rerr != nil {
 				break
@@ -447,16 +495,17 @@ func (tb *localToolbox) searchFiles(ctx context.Context, raw json.RawMessage) (s
 		return "", errors.New("invalid glob pattern")
 	}
 
-	target, relTarget, err := tb.resolvePath(in.Path)
+	_, relTarget, err := tb.resolvePath(in.Path)
 	if err != nil {
 		return "", err
 	}
 	limit := clampInt(in.MaxMatches, defaultSearchHits, maxSearchHits)
+	afterResolve(relTarget)
 
 	if rgPath, err := exec.LookPath("rg"); err == nil {
 		return tb.searchFilesRG(ctx, rgPath, in.Pattern, relTarget, in.Glob, limit)
 	}
-	return tb.searchFilesGo(ctx, in.Pattern, target, in.Glob, limit)
+	return tb.searchFilesGo(ctx, in.Pattern, relTarget, in.Glob, limit)
 }
 
 type cappedBuffer struct {
@@ -528,6 +577,7 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 	}
 
 	var matches []string
+	verified := map[string]bool{}
 	truncated := false
 	br := bufio.NewReaderSize(stdout, 16*1024)
 	for {
@@ -554,6 +604,18 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 			continue
 		}
 		pathPart = strings.TrimPrefix(filepath.ToSlash(pathPart), "./")
+		// rg follows an explicit search path even with --no-follow, so a
+		// path swapped for a symlink after resolvePath could lead outside
+		// the workspace. Drop any match that no longer resolves inside.
+		inside, seen := verified[pathPart]
+		if !seen {
+			_, _, verr := tb.resolvePath(pathPart)
+			inside = verr == nil
+			verified[pathPart] = inside
+		}
+		if !inside {
+			continue
+		}
 		matches = append(matches, fmt.Sprintf("%s:%s: %s", pathPart, lineNo, truncateText(text, maxSearchLineBytes)))
 		if len(matches) >= limit {
 			truncated = true
@@ -583,7 +645,10 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 	return formatSearchMatches(matches, limit, false, 0), nil
 }
 
-func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob string, limit int) (string, error) {
+// searchFilesGo is the pure-Go search fallback. relTarget is a validated
+// workspace-relative slash path ("." for the root); the walk runs on rootFS so
+// it cannot leave the workspace.
+func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, relTarget, glob string, limit int) (string, error) {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return "", fmt.Errorf("invalid regex %q: %w", pattern, err)
@@ -593,7 +658,8 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob
 	truncated := false
 	skippedFiles := 0
 
-	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+	fsys := tb.rootFS.FS()
+	err = fs.WalkDir(fsys, relTarget, func(p string, d fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -603,7 +669,7 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob
 		}
 		if d.Name() == ".git" {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
@@ -624,7 +690,7 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob
 			skippedFiles++
 			return nil
 		}
-		f, err := os.Open(p)
+		f, err := tb.rootFS.Open(filepath.FromSlash(p))
 		if err != nil {
 			skippedFiles++
 			return nil
@@ -645,11 +711,7 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, target, glob
 			return nil
 		}
 
-		rel, err := filepath.Rel(tb.root, p)
-		if err != nil {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
+		relSlash := p
 
 		br := bufio.NewReaderSize(f, 32*1024)
 		lineNo := 0

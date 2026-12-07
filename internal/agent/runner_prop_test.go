@@ -401,3 +401,179 @@ func TestRunnerRunReviewPropertySuite(t *testing.T) {
 		}
 	})
 }
+
+func newTestRunner(t *testing.T, prov llm.Provider, st *store.Store, resume bool, maxTurns int) *Runner {
+	t.Helper()
+	runner, err := NewRunner(RunnerOptions{
+		Config: config.AgentConfig{
+			Provider:       config.ProviderAnthropic,
+			Model:          "claude-test",
+			MaxTurns:       maxTurns,
+			MaxTokens:      1024,
+			ResumeSessions: resume,
+		},
+		Provider: prov,
+		Tangled:  &fakeTangledService{},
+		Store:    st,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	return runner
+}
+
+func testReviewRequest(wsDir, prompt string, skipSave bool) ReviewRequest {
+	return ReviewRequest{
+		WorkspaceDir:         wsDir,
+		TicketURI:            "at://did:plc:repo/org.tangled.track.ticket/pr1",
+		TicketCID:            "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+		SkipConversationSave: skipSave,
+		ReviewMode:           ReviewModeRaw,
+		CreateRkey:           "3lf4createkey1",
+		AllowedRepoDID:       "did:plc:repo",
+		AllowedRepos:         []string{"alice/demo", "did:plc:repo"},
+		AllowedRkey:          "pr1",
+		BuildPrompt:          func(bool) string { return prompt },
+	}
+}
+
+func submitThenFinishTurns() []llm.ChatResponse {
+	return []llm.ChatResponse{
+		{
+			StopReason: llm.StopToolUse,
+			Content: []llm.ContentBlock{{
+				Type:  llm.BlockToolUse,
+				ID:    "tc_submit",
+				Name:  "comment_on_pull_request",
+				Input: json.RawMessage(`{"repo":"alice/demo","rkey":"pr1","body":"Clean change."}`),
+			}},
+		},
+		{StopReason: llm.StopEndTurn, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "Posted review."}}},
+	}
+}
+
+// TestRunReviewSessionIDOnlyReferencesPersistedConversations checks that the
+// returned SessionID always names a saved conversation row unless the caller
+// skipped saving (walkthroughs), so the daemon never records a dangling or
+// stale resume pointer.
+func TestRunReviewSessionIDOnlyReferencesPersistedConversations(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	closed, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	_ = closed.Close()
+	wsDir := t.TempDir()
+
+	for _, tc := range []struct {
+		name        string
+		st          *store.Store
+		resume      bool
+		skipSave    bool
+		wantSession bool
+	}{
+		{"persisted", st, true, false, true},
+		{"resume disabled", st, false, false, false},
+		{"no store", nil, true, false, false},
+		{"store write fails", closed, true, false, false},
+		{"walkthrough skips save", st, true, true, true},
+		{"walkthrough with resume disabled", st, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &scriptedProvider{name: config.ProviderAnthropic, turns: submitThenFinishTurns()}
+			res, err := newTestRunner(t, prov, tc.st, tc.resume, 4).RunReview(ctx, testReviewRequest(wsDir, "Please review PR pr1", tc.skipSave))
+			if err != nil {
+				t.Fatalf("RunReview: %v", err)
+			}
+			if got := res.SessionID != ""; got != tc.wantSession {
+				t.Fatalf("SessionID=%q, want non-empty=%v", res.SessionID, tc.wantSession)
+			}
+			if tc.wantSession && !tc.skipSave {
+				if _, err := st.GetAgentConversation(ctx, res.SessionID); err != nil {
+					t.Fatalf("SessionID %q has no conversation row: %v", res.SessionID, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRunReviewRejectsOversizedPromptBeforeProvider(t *testing.T) {
+	prov := &scriptedProvider{name: config.ProviderAnthropic}
+	// <, >, and & each encode to 6 bytes, so 50 KiB of them is ~300 KiB on the wire.
+	prompt := strings.Repeat("<&>", 50*1024/3)
+	_, err := newTestRunner(t, prov, nil, false, 4).RunReview(context.Background(), testReviewRequest(t.TempDir(), prompt, true))
+	if !errors.Is(err, ErrPromptTooLarge) {
+		t.Fatalf("RunReview err=%v, want ErrPromptTooLarge", err)
+	}
+	if prov.callCount != 0 {
+		t.Fatalf("provider called %d times for an oversized prompt", prov.callCount)
+	}
+}
+
+// TestRunReviewRequestsStayWithinEncodedLimits drives many turns of reads of
+// an escape-heavy file and checks every provider request independently: the
+// encoded transcript fits maxRequestHistoryBytes, every tool_use is answered
+// in the next message, and each turn's successful tool output fits
+// maxTurnToolResultBytes by encoded size.
+func TestRunReviewRequestsStayWithinEncodedLimits(t *testing.T) {
+	wsDir := t.TempDir()
+	var heavy strings.Builder
+	for i := 0; i < maxReadFileLines; i++ {
+		heavy.WriteString(strings.Repeat("<&>\x01", 30))
+		heavy.WriteString("\n")
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "heavy.txt"), []byte(heavy.String()), 0o644); err != nil {
+		t.Fatalf("write heavy.txt: %v", err)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		nTurns := rapid.IntRange(1, 6).Draw(rt, "turns")
+		var turns []llm.ChatResponse
+		id := 0
+		for turn := 0; turn < nTurns; turn++ {
+			calls := rapid.IntRange(1, 5).Draw(rt, "calls")
+			var blocks []llm.ContentBlock
+			for c := 0; c < calls; c++ {
+				id++
+				start := rapid.IntRange(1, maxReadFileLines).Draw(rt, "start_line")
+				blocks = append(blocks, llm.ContentBlock{
+					Type:  llm.BlockToolUse,
+					ID:    fmt.Sprintf("tc_%d", id),
+					Name:  "read_file",
+					Input: json.RawMessage(fmt.Sprintf(`{"path":"heavy.txt","start_line":%d}`, start)),
+				})
+			}
+			turns = append(turns, llm.ChatResponse{StopReason: llm.StopToolUse, Content: blocks})
+		}
+		turns = append(turns, submitThenFinishTurns()...)
+		prov := &scriptedProvider{name: config.ProviderAnthropic, turns: turns}
+		if _, err := newTestRunner(t, prov, nil, false, nTurns+3).RunReview(context.Background(), testReviewRequest(wsDir, "Please review PR pr1", true)); err != nil {
+			rt.Fatalf("RunReview: %v", err)
+		}
+		for i, req := range prov.seenReqs {
+			if n := refJSONLen(req.Messages); n > maxRequestHistoryBytes {
+				rt.Fatalf("request %d marshals to %d bytes > %d", i, n, maxRequestHistoryBytes)
+			}
+			assertStrictToolPairs(rt, fmt.Sprintf("request %d", i), req.Messages)
+			for _, msg := range req.Messages {
+				turnBytes := 0
+				for _, b := range msg.Content {
+					// The budget gates tool output; short fixed error
+					// notices (such as "budget exceeded") are not output.
+					if b.Type == llm.BlockToolResult && !b.IsError {
+						turnBytes += refJSONLen(b.Content)
+					}
+				}
+				if turnBytes > maxTurnToolResultBytes {
+					rt.Fatalf("request %d carries a turn with %d encoded tool result bytes > %d", i, turnBytes, maxTurnToolResultBytes)
+				}
+			}
+		}
+	})
+}

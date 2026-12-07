@@ -56,124 +56,170 @@ func scrubAmbientEnv(t testing.TB) {
 	})
 }
 
-// Independent reference oracle for buildHealthcheckURL.
-func oracleBuildHealthcheckURL(rawAddr string, ready bool) (string, bool) {
-	wantPath := "/healthz"
-	if ready {
-		wantPath = "/readyz"
-	}
-	s := strings.TrimSpace(rawAddr)
-	if s == "" {
-		return "", false
-	}
-	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
-		u, err := url.Parse(s)
-		if err != nil || u.Host == "" {
-			return "", false
-		}
-		if u.Path == "" || u.Path == "/" {
-			u.Path = wantPath
-		}
-		return u.String(), true
-	}
-	h, p, err := net.SplitHostPort(s)
-	if err != nil || strings.TrimSpace(p) == "" {
-		return "", false
-	}
-	if h == "" || h == "0.0.0.0" {
-		h = "127.0.0.1"
-	} else if h == "::" {
-		h = "::1"
-	}
-	return "http://" + net.JoinHostPort(h, p) + wantPath, true
+// healthcheckURLCases records buildHealthcheckURL's observed contract as
+// explicit input -> output mappings rather than re-deriving them. Each want
+// is the /healthz form; ready=true swaps the default path for /readyz only
+// where the default path is applied (wantDefault).
+//
+// Bare host:port inputs are daemon bind addresses: wildcard hosts are
+// rewritten to the matching loopback so the probe hits the local daemon.
+// Explicit http(s) URLs are taken literally (including a 0.0.0.0 or [::]
+// host, userinfo, query and fragment); only an empty or "/" path is
+// replaced with the default probe path.
+var healthcheckURLCases = []struct {
+	in          string
+	want        string // empty means the input must be rejected
+	wantDefault bool   // output path is the default probe path
+}{
+	// Bind addresses.
+	{in: ":8080", want: "http://127.0.0.1:8080/healthz", wantDefault: true},
+	{in: "0.0.0.0:8080", want: "http://127.0.0.1:8080/healthz", wantDefault: true},
+	{in: "[::]:8080", want: "http://[::1]:8080/healthz", wantDefault: true},
+	{in: "127.0.0.1:8080", want: "http://127.0.0.1:8080/healthz", wantDefault: true},
+	{in: "[::1]:8080", want: "http://[::1]:8080/healthz", wantDefault: true},
+	{in: "daemon.local:9090", want: "http://daemon.local:9090/healthz", wantDefault: true},
+	{in: " \t127.0.0.1:8080\n", want: "http://127.0.0.1:8080/healthz", wantDefault: true},
+	{in: "%c3%a9:80", want: "http://%C3%A9:80/healthz", wantDefault: true}, // non-ASCII host escapes are decoded and re-encoded
+	// The port is not range-checked here; config validation owns that.
+	{in: "127.0.0.1:99999", want: "http://127.0.0.1:99999/healthz", wantDefault: true},
+
+	// Explicit URLs: wildcard hosts are NOT rewritten.
+	{in: "http://0.0.0.0:8080", want: "http://0.0.0.0:8080/healthz", wantDefault: true},
+	{in: "http://[::]:8080", want: "http://[::]:8080/healthz", wantDefault: true},
+	{in: "http://127.0.0.1:8080", want: "http://127.0.0.1:8080/healthz", wantDefault: true},
+	{in: "http://127.0.0.1:8080/", want: "http://127.0.0.1:8080/healthz", wantDefault: true},
+	{in: "https://example.test", want: "https://example.test/healthz", wantDefault: true},
+	{in: "http://:8080", want: "http://:8080/healthz", wantDefault: true}, // empty URL host is passed through
+	{in: "http://127.0.0.1:8080/?a=1", want: "http://127.0.0.1:8080/healthz?a=1", wantDefault: true},
+	{in: "https://example.test/custom/probe?a=1", want: "https://example.test/custom/probe?a=1"},
+	{in: "http://u:p@h:1/x#f", want: "http://u:p@h:1/x#f"},
+
+	// Rejections.
+	{in: ""},
+	{in: "   "},
+	{in: "http://"},
+	{in: "https://"},
+	{in: "http:///path"},
+	{in: "http://%zz"},
+	{in: "HTTP://127.0.0.1:8080"}, // scheme match is case-sensitive
+	{in: "ftp://x:1"},
+	{in: "127.0.0.1"},
+	{in: "[::1]"},
+	{in: "127.0.0.1:"},
+	{in: "localhost:http"},
+	{in: "%41:80"}, // Go rejects escapes of ASCII bytes in a host
 }
 
-func TestBuildHealthcheckURLProperty(t *testing.T) {
+func TestBuildHealthcheckURLTable(t *testing.T) {
+	for _, tc := range healthcheckURLCases {
+		for _, ready := range []bool{false, true} {
+			want := tc.want
+			if ready && tc.wantDefault {
+				want = strings.Replace(want, "/healthz", "/readyz", 1)
+			}
+			got, err := buildHealthcheckURL(tc.in, ready)
+			if tc.want == "" {
+				if err == nil {
+					t.Errorf("buildHealthcheckURL(%q, %v) = %q, want error", tc.in, ready, got)
+				}
+				continue
+			}
+			if err != nil || got != want {
+				t.Errorf("buildHealthcheckURL(%q, %v) = (%q, %v), want %q", tc.in, ready, got, err, want)
+			}
+		}
+	}
+}
+
+// checkHealthcheckURLInvariants asserts properties every accepted
+// buildHealthcheckURL result must satisfy, without predicting the exact
+// output string.
+func checkHealthcheckURLInvariants(t interface{ Fatalf(string, ...any) }, rawAddr string, ready bool, got string) {
+	defaultPath := "/healthz"
+	if ready {
+		defaultPath = "/readyz"
+	}
+	u, err := url.Parse(got)
+	if err != nil || u.Host == "" {
+		t.Fatalf("buildHealthcheckURL(%q, %v) returned unparseable URL %q: %v", rawAddr, ready, got, err)
+	}
+
+	trimmed := strings.TrimSpace(rawAddr)
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		in, err := url.Parse(trimmed)
+		if err != nil {
+			t.Fatalf("buildHealthcheckURL(%q, %v) accepted an unparseable URL", rawAddr, ready)
+		}
+		if u.Scheme != in.Scheme || u.Host != in.Host {
+			t.Fatalf("buildHealthcheckURL(%q, %v) = %q changed scheme/host", rawAddr, ready, got)
+		}
+		wantPath := in.Path
+		if wantPath == "" || wantPath == "/" {
+			wantPath = defaultPath
+		}
+		if u.Path != wantPath || u.RawQuery != in.RawQuery {
+			t.Fatalf("buildHealthcheckURL(%q, %v) = %q, want path %q and query %q preserved", rawAddr, ready, got, wantPath, in.RawQuery)
+		}
+		return
+	}
+
+	// Bare host:port: always plain http to the default path, never a
+	// wildcard host, same port, nothing smuggled in from the input.
+	if u.Scheme != "http" || u.Path != defaultPath {
+		t.Fatalf("buildHealthcheckURL(%q, %v) = %q, want http://...%s", rawAddr, ready, got, defaultPath)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		t.Fatalf("buildHealthcheckURL(%q, %v) leaked user/query/fragment in %q", rawAddr, ready, got)
+	}
+	if h := u.Hostname(); h == "" || h == "0.0.0.0" || h == "::" {
+		t.Fatalf("buildHealthcheckURL(%q, %v) kept wildcard host in %q", rawAddr, ready, got)
+	}
+	inHost, inPort, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		t.Fatalf("buildHealthcheckURL(%q, %v) accepted a non host:port address", rawAddr, ready)
+	}
+	if u.Port() != inPort {
+		t.Fatalf("buildHealthcheckURL(%q, %v) = %q changed port from %q", rawAddr, ready, got, inPort)
+	}
+	// Percent-escapes in a bare host are decoded by URL parsing (see the
+	// "%c3%a9:80" table row), so only escape-free hosts must survive unchanged.
+	wildcard := inHost == "" || inHost == "0.0.0.0" || inHost == "::"
+	if !wildcard && !strings.Contains(inHost, "%") && u.Hostname() != inHost {
+		t.Fatalf("buildHealthcheckURL(%q, %v) = %q changed non-wildcard host %q", rawAddr, ready, got, inHost)
+	}
+}
+
+// TestBuildHealthcheckURLInvariantsProperty drives the invariants with
+// structured host:port and URL inputs that a byte-level fuzzer rarely builds.
+func TestBuildHealthcheckURLInvariantsProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		ready := rapid.Bool().Draw(rt, "ready")
-		padL := rapid.SampledFrom([]string{"", " ", "\t"}).Draw(rt, "pad_l")
-		padR := rapid.SampledFrom([]string{"", " ", "\n"}).Draw(rt, "pad_r")
+		pad := rapid.SampledFrom([]string{"", " ", "\t", "\n"})
 		port := fmt.Sprintf("%d", rapid.IntRange(1, 65535).Draw(rt, "port"))
-
-		kind := rapid.SampledFrom([]string{
-			"empty",
-			"wildcard_empty_host",
-			"wildcard_v4",
-			"wildcard_v6",
-			"loopback_v4",
-			"loopback_v6",
-			"hostname",
-			"http_no_path",
-			"https_slash",
-			"http_custom_path",
-			"missing_port",
-			"empty_port",
-			"empty_http_host",
-		}).Draw(rt, "kind")
+		host := rapid.SampledFrom([]string{"", "0.0.0.0", "[::]", "127.0.0.1", "[::1]", "daemon.local"}).Draw(rt, "host")
+		path := rapid.SampledFrom([]string{"", "/", "/custom/probe", "/?a=1", "/x?a=1#f"}).Draw(rt, "path")
 
 		var raw string
-		switch kind {
-		case "empty":
-			raw = ""
-		case "wildcard_empty_host":
-			raw = ":" + port
-		case "wildcard_v4":
-			raw = "0.0.0.0:" + port
-		case "wildcard_v6":
-			raw = "[::]:" + port
-		case "loopback_v4":
-			raw = "127.0.0.1:" + port
-		case "loopback_v6":
-			raw = "[::1]:" + port
-		case "hostname":
-			raw = "daemon.local:" + port
-		case "http_no_path":
-			raw = "http://127.0.0.1:" + port
-		case "https_slash":
-			raw = "https://example.test:" + port + "/"
-		case "http_custom_path":
-			raw = "http://127.0.0.1:" + port + "/custom/probe?a=1"
-		case "missing_port":
-			raw = "127.0.0.1"
-		case "empty_port":
-			raw = "127.0.0.1:"
-		case "empty_http_host":
-			raw = "http://"
+		if scheme := rapid.SampledFrom([]string{"", "http://", "https://"}).Draw(rt, "scheme"); scheme == "" {
+			raw = host + ":" + port
+		} else {
+			raw = scheme + host + ":" + port + path
 		}
-		raw = padL + raw + padR
+		raw = pad.Draw(rt, "pad_l") + raw + pad.Draw(rt, "pad_r")
 
 		got, err := buildHealthcheckURL(raw, ready)
-		want, wantOK := oracleBuildHealthcheckURL(raw, ready)
-		if (err == nil) != wantOK {
-			rt.Fatalf("buildHealthcheckURL(%q, %v): err=%v wantOK=%v", raw, ready, err, wantOK)
+		if err != nil {
+			rt.Fatalf("buildHealthcheckURL(%q, %v) rejected a well-formed address: %v", raw, ready, err)
 		}
-		if wantOK {
-			if got != want {
-				rt.Fatalf("buildHealthcheckURL(%q, %v) = %q, want %q", raw, ready, got, want)
-			}
-			// Wildcard bind addresses must NEVER survive into client probe URL.
-			u, perr := url.Parse(got)
-			if perr != nil || u.Host == "" {
-				rt.Fatalf("returned URL %q failed url.Parse: %v", got, perr)
-			}
-			if u.Hostname() == "0.0.0.0" || u.Hostname() == "::" {
-				rt.Fatalf("wildcard host leaked into probe URL: %q", got)
-			}
-		}
+		checkHealthcheckURLInvariants(rt, raw, ready, got)
 	})
 }
 
 func FuzzBuildHealthcheckURL(f *testing.F) {
-	f.Add(":8080", false)
-	f.Add("0.0.0.0:9090", true)
-	f.Add("[::]:8080", false)
-	f.Add("127.0.0.1:8080", true)
-	f.Add("http://127.0.0.1:8080", false)
-	f.Add("https://example.org/", true)
-	f.Add("https://example.org/custom", true)
-	f.Add("", false)
-	f.Add("http://", false)
-	f.Add("127.0.0.1:", true)
+	for _, tc := range healthcheckURLCases {
+		f.Add(tc.in, false)
+		f.Add(tc.in, true)
+	}
 	f.Add("[ ]:0", false)
 	f.Add("user@127.0.0.1:8080", false)
 	f.Add("127.0.0.1:8080/evil", true)
@@ -183,29 +229,7 @@ func FuzzBuildHealthcheckURL(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if !strings.HasPrefix(got, "http://") && !strings.HasPrefix(got, "https://") {
-			t.Fatalf("buildHealthcheckURL(%q, %v) returned non-http URL %q", rawAddr, ready, got)
-		}
-		u, perr := url.Parse(got)
-		if perr != nil || u.Host == "" {
-			t.Fatalf("buildHealthcheckURL(%q, %v) returned unparseable URL %q: %v", rawAddr, ready, got, perr)
-		}
-		trimmed := strings.TrimSpace(rawAddr)
-		if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
-			wantPath := "/healthz"
-			if ready {
-				wantPath = "/readyz"
-			}
-			if u.Path != wantPath {
-				t.Fatalf("buildHealthcheckURL(%q, %v) path=%q want %q", rawAddr, ready, u.Path, wantPath)
-			}
-			if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-				t.Fatalf("buildHealthcheckURL(%q, %v) leaked user/query/fragment in %q", rawAddr, ready, got)
-			}
-			if u.Hostname() == "0.0.0.0" || u.Hostname() == "::" {
-				t.Fatalf("buildHealthcheckURL(%q, %v) kept wildcard host in %q", rawAddr, ready, got)
-			}
-		}
+		checkHealthcheckURLInvariants(t, rawAddr, ready, got)
 	})
 }
 

@@ -10,11 +10,9 @@ import (
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/prompt"
-	"github.com/alyraffauf/thimble/internal/reviewformat"
 	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
-	"github.com/alyraffauf/thimble/internal/workspace"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
@@ -46,11 +44,11 @@ type jobResult struct {
 func (d *Daemon) enqueueJob(ctx, jobCtx context.Context, job reviewJob, batch *cursorBatch) eventOutcome {
 	if !d.sched.canAdmit(job.TicketURI) {
 		d.metrics.IncReviewQueueRejected()
-		d.logger.Warn("review queue full; deferring event for replay",
+		d.logger.Warn("review queue full; waiting for capacity",
 			"ticket_uri", job.TicketURI,
 			"event_key", job.EventKey,
 		)
-		return eventRetryable
+		return eventQueueFull
 	}
 
 	claimed, err := d.store.ClaimEvent(ctx, job.EventKey, string(job.Trigger), job.TicketURI)
@@ -65,27 +63,32 @@ func (d *Daemon) enqueueJob(ctx, jobCtx context.Context, job reviewJob, batch *c
 
 	if !d.sched.admit(jobCtx, d, job, batch) {
 		d.metrics.IncReviewQueueRejected()
-		_ = d.store.FailEvent(context.Background(), job.EventKey, errQueueFull)
-		d.logger.Warn("review queue full after claim; deferring event for replay",
+		// Mark the claim failed so the retried (or replayed) event can re-claim it.
+		d.failEvent(job.EventKey, errQueueFull)
+		d.logger.Warn("review queue full after claim; waiting for capacity",
 			"ticket_uri", job.TicketURI,
 			"event_key", job.EventKey,
 		)
-		return eventRetryable
+		return eventQueueFull
 	}
 	return eventQueued
 }
 
-func (d *Daemon) processQueuedJob(item queuedJob) {
-	defer d.sched.wg.Done()
+// processQueuedJob runs one dequeued job. markStarted releases the job's
+// outstanding queue slot; it is called right after the global review slot is
+// acquired and (via defer) on every early-return or panic path.
+func (d *Daemon) processQueuedJob(item queuedJob, markStarted func()) {
+	defer d.sched.workerDone()
 	aborted := false
 	defer func() {
 		d.sched.finishBatchUnit(d, item.batchEntry, aborted)
 	}()
+	defer markStarted()
 
 	job := item.job
 	if d.draining.Load() || item.ctx.Err() != nil {
 		aborted = true
-		_ = d.store.FailEvent(context.Background(), job.EventKey, context.Canceled)
+		d.failEvent(job.EventKey, context.Canceled)
 		return
 	}
 
@@ -96,13 +99,14 @@ func (d *Daemon) processQueuedJob(item queuedJob) {
 	if err != nil {
 		aborted = item.ctx.Err() != nil || d.draining.Load()
 		d.logger.Error("failed to acquire PR lock", "ticket_uri", job.TicketURI, "event_key", job.EventKey, "err", err)
-		_ = d.store.FailEvent(context.Background(), job.EventKey, err)
+		d.failEvent(job.EventKey, err)
 		return
 	}
 	defer unlockPR()
 
 	select {
 	case d.sched.sem <- struct{}{}:
+		markStarted()
 		d.metrics.IncReviewsInFlight()
 		defer func() {
 			d.metrics.DecReviewsInFlight()
@@ -110,13 +114,13 @@ func (d *Daemon) processQueuedJob(item queuedJob) {
 		}()
 	case <-item.ctx.Done():
 		aborted = true
-		_ = d.store.FailEvent(context.Background(), job.EventKey, item.ctx.Err())
+		d.failEvent(job.EventKey, item.ctx.Err())
 		return
 	}
 
 	if d.draining.Load() || item.ctx.Err() != nil {
 		aborted = true
-		_ = d.store.FailEvent(context.Background(), job.EventKey, context.Canceled)
+		d.failEvent(job.EventKey, context.Canceled)
 		return
 	}
 
@@ -164,11 +168,16 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 	res, err := d.executeJob(ctx, job)
 	if err != nil {
 		if persistEvent {
-			_ = d.store.FailEvent(context.Background(), job.EventKey, err)
+			d.failEvent(job.EventKey, err)
 		}
 		d.metrics.ObserveReview(trigger, "error", time.Since(start))
 		return outcomeSkipped, err
 	}
+
+	// SQLite finalization runs after the review context may have expired, so
+	// it uses a cleanup context bounded by the shared shutdown deadline.
+	persistCtx, cancelPersist := d.cleanupContext(cleanupTimeout)
+	defer cancelPersist()
 
 	switch res.outcome {
 	case outcomePaused:
@@ -178,20 +187,20 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 		}
 		if persistEvent {
 			if err := d.store.CompleteEventWithPause(
-				context.Background(),
+				persistCtx,
 				job.EventKey,
 				res.pause.ticketURI,
 				res.pause.repoDID,
 				res.pause.ticketRkey,
 				res.pause.paused,
 			); err != nil {
-				_ = d.store.FailEvent(context.Background(), job.EventKey, err)
+				d.failEvent(job.EventKey, err)
 				d.metrics.ObserveReview(trigger, "error", time.Since(start))
 				return outcomeSkipped, fmt.Errorf("persist pause state and complete event: %w", err)
 			}
 		} else {
 			if err := d.store.SetPRPaused(
-				context.Background(),
+				persistCtx,
 				res.pause.ticketURI,
 				res.pause.repoDID,
 				res.pause.ticketRkey,
@@ -214,13 +223,13 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 
 	case outcomeSkipped, outcomeCompleted:
 		if persistEvent {
-			if err := d.store.CompleteEventWithSession(context.Background(), job.EventKey, res.session); err != nil {
-				_ = d.store.FailEvent(context.Background(), job.EventKey, err)
+			if err := d.store.CompleteEventWithSession(persistCtx, job.EventKey, res.session); err != nil {
+				d.failEvent(job.EventKey, err)
 				d.metrics.ObserveReview(trigger, "error", time.Since(start))
 				return outcomeSkipped, fmt.Errorf("persist review state and mark event completed: %w", err)
 			}
 		} else if res.session != nil {
-			if err := d.store.UpsertPRSession(context.Background(), *res.session); err != nil {
+			if err := d.store.UpsertPRSession(persistCtx, *res.session); err != nil {
 				d.metrics.ObserveReview(trigger, "error", time.Since(start))
 				return outcomeSkipped, fmt.Errorf("persist review session: %w", err)
 			}
@@ -405,55 +414,26 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 	}
 
 	targetCloneURL := d.repoCloneURL(view.Repo.Did, view.Repo.Owner.Handle, view.Repo.Slug)
-
 	sourceCloneURL := ""
-	sourceBranch := ""
-	if patchInfo.Patch != nil && patchInfo.Patch.Source != nil {
-		sourceBranch = patchInfo.Patch.Source.Branch
-		if patchInfo.Patch.Source.Repo != "" && patchInfo.Patch.Source.Repo != view.Repo.Did {
-			sourceCloneURL = d.cloneURLForRepoDID(ctx, patchInfo.Patch.Source.Repo)
-		}
+	if repo := forkSourceRepo(view, patchInfo.Patch); repo != "" {
+		sourceCloneURL = d.cloneURLForRepoDID(ctx, repo)
 	}
-
-	baseOID := ""
-	headOID := ""
-	if patchInfo.Patch != nil {
-		if patchInfo.Patch.Base != nil {
-			baseOID = patchInfo.Patch.Base.Oid
-		}
-		if patchInfo.Patch.Head != nil {
-			headOID = patchInfo.Patch.Head.Oid
-		}
-	}
-	targetBranch := ""
-	if view.TargetBranch != nil {
-		targetBranch = *view.TargetBranch
-	}
+	wsReq := buildWorkspaceRequest(view, job.TicketRkey, patchInfo.Patch, prevSession, targetCloneURL, sourceCloneURL)
 
 	if !job.Manual &&
 		(job.Trigger == scope.TriggerNewPatch || job.Trigger == scope.TriggerNewPR) &&
-		headOID != "" &&
-		prevSession.LastReviewedHeadOID == headOID {
+		wsReq.HeadOID != "" &&
+		prevSession.LastReviewedHeadOID == wsReq.HeadOID {
 		d.logger.Info("skipping duplicate automatic trigger for already-reviewed head",
 			"trigger", job.Trigger,
 			"ticket_uri", job.TicketURI,
-			"head_oid", headOID,
+			"head_oid", wsReq.HeadOID,
 		)
 		return jobResult{outcome: outcomeSkipped}, nil
 	}
 
 	prepStart := time.Now()
-	prepared, err := d.workspace.Prepare(ctx, workspace.Request{
-		RepoDID:        view.Repo.Did,
-		TicketRkey:     job.TicketRkey,
-		TargetCloneURL: targetCloneURL,
-		SourceCloneURL: sourceCloneURL,
-		SourceBranch:   sourceBranch,
-		BaseOID:        baseOID,
-		HeadOID:        headOID,
-		PrevHeadOID:    prevSession.LastReviewedHeadOID,
-		TargetBranch:   targetBranch,
-	})
+	prepared, err := d.workspace.Prepare(ctx, wsReq)
 	d.metrics.ObserveWorkspacePrepare(time.Since(prepStart), err == nil)
 	if err != nil {
 		return jobResult{}, fmt.Errorf("prepare workspace: %w", err)
@@ -464,7 +444,9 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		repoDID := view.Repo.Did
 		ticketRkey := job.TicketRkey
 		defer func() {
-			cleanCtx, cancelClean := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			// Cleanup outlives review cancellation but shares the daemon's
+			// shutdown deadline instead of stacking a fresh timeout.
+			cleanCtx, cancelClean := d.cleanupContext(cleanupTimeout)
 			defer cancelClean()
 			if cerr := d.worktreeCleaner.RemoveWorktree(cleanCtx, repoDID, ticketRkey); cerr != nil {
 				d.logger.Warn("remove completed PR worktree failed",
@@ -476,8 +458,8 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		}()
 	}
 
-	if headOID != "" && !strings.EqualFold(strings.TrimSpace(prepared.HeadOID), strings.TrimSpace(headOID)) {
-		return jobResult{}, fmt.Errorf("prepared workspace head %q does not match requested patch head %q", prepared.HeadOID, headOID)
+	if wsReq.HeadOID != "" && !strings.EqualFold(strings.TrimSpace(prepared.HeadOID), strings.TrimSpace(wsReq.HeadOID)) {
+		return jobResult{}, fmt.Errorf("prepared workspace head %q does not match requested patch head %q", prepared.HeadOID, wsReq.HeadOID)
 	}
 	if prepared.RepoConfigError != "" {
 		d.logger.Warn("ignoring invalid .thimble.toml on base commit",
@@ -492,10 +474,8 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		)
 	}
 
-	isWalkthrough := job.Trigger == scope.TriggerMention && job.MentionCommand == scope.CommandWalkthrough
 	runnerKey := d.reviewRunnerKey()
 	resumeID := ""
-	prevHeadOID := prevSession.LastReviewedHeadOID
 	if d.cfg.Agent.ResumeSessions &&
 		job.MentionCommand != scope.CommandReview &&
 		prevSession.RunnerKey == runnerKey &&
@@ -504,22 +484,6 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		resumeID = prevSession.SessionID
 	}
 
-	title := ""
-	if view.Title != nil && view.Title.MarkupMarkdown_Inline != nil {
-		title = view.Title.MarkupMarkdown_Inline.Text
-	}
-	body := ""
-	if view.Body != nil && view.Body.MarkupMarkdown != nil {
-		body = view.Body.MarkupMarkdown.Text
-	}
-	author := ""
-	if view.Author != nil {
-		if view.Author.Handle != "" {
-			author = view.Author.Handle
-		} else {
-			author = view.Author.Did
-		}
-	}
 	triggerActor := job.TriggerActor
 	if triggerActor != "" {
 		if _, handle, err := d.tangled.ResolveAccount(ctx, triggerActor); err == nil && handle != "" {
@@ -527,129 +491,71 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		}
 	}
 
-	allowedRepos := []string{repoTarget}
-	if view.Repo.Did != "" && view.Repo.Did != repoTarget {
-		allowedRepos = append(allowedRepos, view.Repo.Did)
-	}
-
-	diffBaseURL := ""
-	if roundKnown && strings.TrimSpace(d.cfg.Tangled.GitHost) != "" && repoTarget != "" && job.TicketRkey != "" {
-		diffBaseURL = fmt.Sprintf(
-			"%s/%s/pulls/%s/%d",
-			strings.TrimRight(strings.TrimSpace(d.cfg.Tangled.GitHost), "/"),
-			repoTarget,
-			job.TicketRkey,
-			patchRound,
-		)
-	}
-
-	sourceRepo := ""
-	if patchInfo.Patch != nil && patchInfo.Patch.Source != nil &&
-		patchInfo.Patch.Source.Repo != "" && patchInfo.Patch.Source.Repo != view.Repo.Did {
-		sourceRepo = patchInfo.Patch.Source.Repo
-	}
-
+	diffBaseURL := reviewDiffBaseURL(d.cfg.Tangled.GitHost, repoTarget, job.TicketRkey, patchRound, roundKnown)
+	title, body := ticketText(view)
 	linkedIssues := d.collectLinkedIssues(ctx, title, body, repoTarget, job.TicketURI, job.TicketRkey)
-	failingCI := d.collectFailingCI(ctx, repoTarget, prepared.HeadOID, sourceBranch, targetBranch)
+	failingCI := d.collectFailingCI(ctx, repoTarget, prepared.HeadOID, wsReq.SourceBranch, wsReq.TargetBranch)
 
-	replyToURI := ""
-	replyToCID := ""
-	if job.Trigger == scope.TriggerMention &&
-		strings.TrimSpace(job.TriggerCommentURI) != "" &&
-		strings.TrimSpace(job.TriggerCommentCID) != "" {
-		replyToURI = strings.TrimSpace(job.TriggerCommentURI)
-		replyToCID = strings.TrimSpace(job.TriggerCommentCID)
-	}
-
-	updateSummaryRkey := ""
-	if job.Trigger == scope.TriggerNewPatch && strings.TrimSpace(prevSession.SummaryCommentRkey) != "" {
-		updateSummaryRkey = strings.TrimSpace(prevSession.SummaryCommentRkey)
-	}
-
-	skipWalkthrough := prepared.IsTrivialDiff()
-	reviewMode := agent.ReviewModeFull
-	if isWalkthrough {
-		reviewMode = agent.ReviewModeWalkthrough
-	}
-
-	res, err := d.runner.RunReview(ctx, agent.ReviewRequest{
-		WorkspaceDir:         prepared.Dir,
-		TicketURI:            view.Uri,
-		TicketCID:            view.Cid,
-		BaseOID:              prepared.BaseOID,
-		HeadOID:              prepared.HeadOID,
-		DiffBaseURL:          diffBaseURL,
-		PinnedDiff:           prepared.DiffPatch,
-		HasPinnedDiff:        prepared.HasPinnedDiff,
-		ResumeSessionID:      resumeID,
-		SkipConversationSave: isWalkthrough,
-		ReviewMode:           reviewMode,
-		SkipWalkthrough:      skipWalkthrough,
-		ReplyToURI:           replyToURI,
-		ReplyToCID:           replyToCID,
-		CreateRkey:           job.CreateRkey,
-		UpdateSummaryRkey:    updateSummaryRkey,
-		ReviewMeta: reviewformat.Meta{
-			HeadOID: prepared.HeadOID,
-		},
-		AllowedRepoDID: view.Repo.Did,
-		AllowedRepos:   allowedRepos,
-		AllowedRkey:    job.TicketRkey,
-		BuildPrompt: func(resumed bool) string {
-			var promptComments []prompt.Comment
-			if !resumed {
-				if priorComments, cerr := d.tangled.ListComments(ctx, job.TicketURI, 50); cerr == nil {
-					promptComments = make([]prompt.Comment, 0, len(priorComments))
-					for _, c := range priorComments {
-						promptComments = append(promptComments, prompt.Comment{
-							EditorDID: c.EditorDID,
-							Body:      c.Body,
-							CreatedAt: c.CreatedAt,
-						})
-					}
-				} else {
-					d.logger.Debug("failed to fetch prior PR comments for prompt", "ticket_uri", job.TicketURI, "err", cerr)
+	reviewReq := buildReviewRequest(job, view, prepared, prevSession, repoTarget, resumeID, diffBaseURL)
+	reviewReq.CleanupContext = d.cleanupContext
+	skipWalkthrough := reviewReq.SkipWalkthrough
+	updatingSummary := reviewReq.UpdateSummaryRkey != ""
+	reviewReq.BuildPrompt = func(resumed bool) string {
+		var promptComments []prompt.Comment
+		if !resumed {
+			if priorComments, cerr := d.tangled.ListComments(ctx, job.TicketURI, 50); cerr == nil {
+				promptComments = make([]prompt.Comment, 0, len(priorComments))
+				for _, c := range priorComments {
+					promptComments = append(promptComments, prompt.Comment{
+						EditorDID: c.EditorDID,
+						Body:      c.Body,
+						CreatedAt: c.CreatedAt,
+					})
 				}
+			} else {
+				d.logger.Debug("failed to fetch prior PR comments for prompt", "ticket_uri", job.TicketURI, "err", cerr)
 			}
-			return prompt.Build(prompt.ReviewInput{
-				Trigger:              job.Trigger,
-				MentionCommand:       job.MentionCommand,
-				RepoTarget:           repoTarget,
-				RepoDID:              view.Repo.Did,
-				TicketRkey:           job.TicketRkey,
-				TicketURI:            job.TicketURI,
-				DiffBaseURL:          diffBaseURL,
-				Title:                title,
-				Body:                 body,
-				Author:               author,
-				TargetBranch:         targetBranch,
-				SourceRepo:           sourceRepo,
-				SourceBranch:         sourceBranch,
-				WorkspaceDir:         prepared.Dir,
-				BaseOID:              prepared.BaseOID,
-				PolicyOID:            prepared.PolicyOID,
-				HeadOID:              prepared.HeadOID,
-				PreviousHeadOID:      prevHeadOID,
-				DiffStat:             prepared.DiffStat,
-				DiffPatch:            prepared.DiffPatch,
-				DiffTruncated:        prepared.DiffTruncated,
-				InterdiffStat:        prepared.InterdiffStat,
-				InterdiffPatch:       prepared.InterdiffPatch,
-				InterdiffTruncated:   prepared.InterdiffTruncated,
-				InterdiffUnavailable: prepared.InterdiffUnavailable,
-				IgnoredFiles:         prepared.IgnoredFiles,
-				RepoInstructions:     prepared.RepoInstructions,
-				PathInstructions:     prepared.PathInstructions,
-				LinkedIssues:         linkedIssues,
-				FailingCI:            failingCI,
-				SkipWalkthrough:      skipWalkthrough,
-				UpdatingSummary:      updateSummaryRkey != "",
-				TriggerActor:         triggerActor,
-				PriorComments:        promptComments,
-				ResumedSession:       resumed,
-			})
-		},
-	})
+		}
+		return prompt.Build(prompt.ReviewInput{
+			Trigger:              job.Trigger,
+			MentionCommand:       job.MentionCommand,
+			RepoTarget:           repoTarget,
+			RepoDID:              view.Repo.Did,
+			TicketRkey:           job.TicketRkey,
+			TicketURI:            job.TicketURI,
+			DiffBaseURL:          diffBaseURL,
+			Title:                title,
+			Body:                 body,
+			Author:               ticketAuthor(view),
+			TargetBranch:         wsReq.TargetBranch,
+			SourceRepo:           forkSourceRepo(view, patchInfo.Patch),
+			SourceBranch:         wsReq.SourceBranch,
+			WorkspaceDir:         prepared.Dir,
+			BaseOID:              prepared.BaseOID,
+			PolicyOID:            prepared.PolicyOID,
+			HeadOID:              prepared.HeadOID,
+			PreviousHeadOID:      prevSession.LastReviewedHeadOID,
+			DiffStat:             prepared.DiffStat,
+			DiffPatch:            prepared.DiffPatch,
+			DiffTruncated:        prepared.DiffTruncated,
+			InterdiffStat:        prepared.InterdiffStat,
+			InterdiffPatch:       prepared.InterdiffPatch,
+			InterdiffTruncated:   prepared.InterdiffTruncated,
+			InterdiffUnavailable: prepared.InterdiffUnavailable,
+			IgnoredFiles:         prepared.IgnoredFiles,
+			RepoInstructions:     prepared.RepoInstructions,
+			PathInstructions:     prepared.PathInstructions,
+			LinkedIssues:         linkedIssues,
+			FailingCI:            failingCI,
+			SkipWalkthrough:      skipWalkthrough,
+			UpdatingSummary:      updatingSummary,
+			TriggerActor:         triggerActor,
+			PriorComments:        promptComments,
+			ResumedSession:       resumed,
+		})
+	}
+
+	res, err := d.runner.RunReview(ctx, reviewReq)
 	d.recordReviewSessionMetrics(res)
 	if err != nil {
 		return jobResult{}, fmt.Errorf("run review: %w", err)
@@ -679,46 +585,10 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		"resumed", res.Resumed,
 	)
 
-	// Keep walkthroughs separate from completed full reviews so a walkthrough
-	// never suppresses an automatic review for that head or replaces the saved
-	// full-review conversation and summary pointer.
-	if isWalkthrough {
-		return jobResult{outcome: outcomeCompleted}, nil
-	}
-
-	lastReviewedHead := prevSession.LastReviewedHeadOID
-	if prepared.HeadOID != "" {
-		lastReviewedHead = prepared.HeadOID
-	}
-
-	// Only pass a new summary comment pointer when this run posted/updated a
-	// canonical summary; leaving them empty preserves any concurrently updated
-	// summary pointer in SQLite.
-	newSummaryRkey := ""
-	newSummaryURI := ""
-	if job.Trigger != scope.TriggerMention {
-		first := res.PostedComments[0]
-		if rk := commentRkeyFromReceipt(first); rk != "" {
-			newSummaryRkey = rk
-			newSummaryURI = first.URI
-		}
-	}
-
-	var sess *store.PRSession
-	if res.SessionID != "" || newSummaryRkey != "" || lastReviewedHead != prevSession.LastReviewedHeadOID {
-		sess = &store.PRSession{
-			TicketURI:           job.TicketURI,
-			RepoDID:             view.Repo.Did,
-			TicketRkey:          job.TicketRkey,
-			SessionID:           res.SessionID,
-			WorkspacePath:       prepared.Dir,
-			RunnerKey:           runnerKey,
-			LastReviewedHeadOID: lastReviewedHead,
-			SummaryCommentRkey:  newSummaryRkey,
-			SummaryCommentURI:   newSummaryURI,
-		}
-	}
-	return jobResult{outcome: outcomeCompleted, session: sess}, nil
+	return jobResult{
+		outcome: outcomeCompleted,
+		session: buildPRSession(job, view.Repo.Did, prepared, prevSession, res, runnerKey),
+	}, nil
 }
 
 // revalidateCommentCommand fetches the live comment record by URI, verifies the

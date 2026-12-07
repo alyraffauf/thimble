@@ -92,6 +92,17 @@ func initTestGitWorkspace(t testing.TB) (root string, outsideFile string, baseOI
 	return root, outsideFile, baseOID, headOID, files
 }
 
+// openTestToolbox opens a localToolbox on root and closes it at test cleanup.
+func openTestToolbox(t testing.TB, root, base, head string) *localToolbox {
+	t.Helper()
+	tb, err := newLocalToolbox(root, base, head)
+	if err != nil {
+		t.Fatalf("newLocalToolbox: %v", err)
+	}
+	t.Cleanup(func() { _ = tb.Close() })
+	return tb
+}
+
 // Independent reference oracle for read_file built strictly on os.ReadFile.
 func oracleReadFile(root, relPath string, startLine, endLine int) (string, error) {
 	full := filepath.Join(root, filepath.FromSlash(relPath))
@@ -160,19 +171,11 @@ func oracleReadFile(root, relPath string, startLine, endLine int) (string, error
 
 func TestLocalToolsSandboxingAndReadOracle(t *testing.T) {
 	root, outsideFile, baseOID, headOID, staticFiles := initTestGitWorkspace(t)
-	tools, err := newLocalTools(root, baseOID, headOID)
-	if err != nil {
-		t.Fatalf("newLocalTools: %v", err)
-	}
-	toolMap := make(map[string]ToolHandler, len(tools))
-	for _, tl := range tools {
+	tb := openTestToolbox(t, root, baseOID, headOID)
+	toolMap := make(map[string]ToolHandler)
+	for _, tl := range tb.tools() {
 		toolMap[tl.Def.Name] = tl.Handler
 	}
-
-	// Build a real localToolbox for direct searchFilesGo oracle testing too.
-	absRoot, _ := filepath.Abs(root)
-	realRoot, _ := filepath.EvalSymlinks(absRoot)
-	tb := &localToolbox{root: realRoot, defaultBase: baseOID, defaultHead: headOID}
 
 	ctx := context.Background()
 
@@ -278,7 +281,7 @@ func TestLocalToolsSandboxingAndReadOracle(t *testing.T) {
 
 			// Also test Go fallback walker directly (excluding invalid filepath.Match syntax like "**").
 			if _, merr := filepath.Match(glob, "test"); merr == nil {
-				goOut, goErr := tb.searchFilesGo(ctx, pattern, tb.root, glob, 50)
+				goOut, goErr := tb.searchFilesGo(ctx, pattern, ".", glob, 50)
 				if goErr == nil {
 					if strings.Contains(goOut, "GIT_INTERNAL_SENTINEL_XYZ") ||
 						strings.Contains(goOut, "TOP_SECRET_OUTSIDE_DATA") ||
@@ -331,12 +334,8 @@ func TestLocalToolsSandboxingAndReadOracle(t *testing.T) {
 	// 4. Generated dynamic files with arbitrary lines & line ranges match oracle.
 	t.Run("DynamicGeneratedFilesMatchOracle", func(t *testing.T) {
 		dynRoot := t.TempDir()
-		dynTools, err := newLocalTools(dynRoot, "", "")
-		if err != nil {
-			t.Fatalf("newLocalTools: %v", err)
-		}
 		var readFn ToolHandler
-		for _, tl := range dynTools {
+		for _, tl := range openTestToolbox(t, dynRoot, "", "").tools() {
 			if tl.Def.Name == "read_file" {
 				readFn = tl.Handler
 			}
@@ -461,7 +460,7 @@ func FuzzLocalToolPath(f *testing.F) {
 	if err != nil {
 		f.Fatalf("eval symlinks: %v", err)
 	}
-	tb := &localToolbox{root: realRoot}
+	tb := openTestToolbox(f, root, "", "")
 
 	f.Add("README.md")
 	f.Add("../outside_secret.txt")
@@ -510,4 +509,111 @@ func FuzzLocalToolPath(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestLocalToolsRootBlocksResolveOpenSwap replaces a validated directory with
+// an out-of-root symlink after resolvePath accepts the path but before the
+// tool opens it. The os.Root boundary must refuse the escape, so no tool
+// returns content from outside the workspace.
+func TestLocalToolsRootBlocksResolveOpenSwap(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "repo")
+	outside := filepath.Join(parent, "outside")
+	sub := filepath.Join(root, "sub")
+	for _, dir := range []string{sub, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	const secret = "OUTSIDE_SWAP_SECRET"
+	if err := os.WriteFile(filepath.Join(sub, "file.txt"), []byte("inside content\n"), 0o644); err != nil {
+		t.Fatalf("write inside file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "file.txt"), []byte(secret+"\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(parent, "symlink_probe")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	tb := openTestToolbox(t, root, "", "")
+	handlers := map[string]ToolHandler{}
+	for _, tl := range tb.tools() {
+		handlers[tl.Def.Name] = tl.Handler
+	}
+
+	stash := filepath.Join(root, "sub_orig")
+	swap := func() {
+		if err := os.Rename(sub, stash); err != nil {
+			t.Fatalf("stash sub: %v", err)
+		}
+		if err := os.Symlink(outside, sub); err != nil {
+			t.Fatalf("symlink sub: %v", err)
+		}
+	}
+	restore := func() {
+		if err := os.Remove(sub); err != nil {
+			t.Fatalf("remove swapped sub: %v", err)
+		}
+		if err := os.Rename(stash, sub); err != nil {
+			t.Fatalf("restore sub: %v", err)
+		}
+	}
+	var hookedPaths []string
+	armed := false
+	testHookAfterResolve = func(rel string) {
+		hookedPaths = append(hookedPaths, rel)
+		if armed {
+			armed = false
+			swap()
+		}
+	}
+	t.Cleanup(func() { testHookAfterResolve = nil })
+
+	ctx := context.Background()
+	call := func(tool string, args map[string]any) (string, error) {
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal args: %v", err)
+		}
+		return handlers[tool](ctx, raw)
+	}
+
+	// Without the swap the same calls see the inside file.
+	if out, err := call("read_file", map[string]any{"path": "sub/file.txt"}); err != nil || !strings.Contains(out, "inside content") {
+		t.Fatalf("baseline read_file: out=%q err=%v", out, err)
+	}
+
+	cases := []struct {
+		name      string
+		tool      string
+		args      map[string]any
+		wantError bool
+		noRG      bool
+	}{
+		{"read_file", "read_file", map[string]any{"path": "sub/file.txt"}, true, false},
+		{"list_files", "list_files", map[string]any{"path": "sub"}, true, false},
+		{"search_files", "search_files", map[string]any{"pattern": secret, "path": "sub"}, false, false},
+		{"search_files go fallback", "search_files", map[string]any{"pattern": secret, "path": "sub"}, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.noRG {
+				t.Setenv("PATH", "")
+			}
+			hookedPaths = nil
+			armed = true
+			out, err := call(tc.tool, tc.args)
+			restore()
+			if armed || len(hookedPaths) != 1 {
+				t.Fatalf("swap hook did not run exactly once between resolve and open (paths=%v)", hookedPaths)
+			}
+			if strings.Contains(out, secret) {
+				t.Fatalf("%s returned out-of-root content after the swap: %q", tc.tool, out)
+			}
+			if tc.wantError && err == nil {
+				t.Fatalf("%s succeeded through an escaping symlink: %q", tc.tool, out)
+			}
+		})
+	}
 }

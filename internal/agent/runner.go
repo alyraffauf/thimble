@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/alyraffauf/thimble/internal/config"
-	"github.com/alyraffauf/thimble/internal/gitcmd"
 	"github.com/alyraffauf/thimble/internal/llm"
 	"github.com/alyraffauf/thimble/internal/metrics"
 	"github.com/alyraffauf/thimble/internal/store"
@@ -117,10 +116,12 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		return ReviewResult{}, errors.New("BuildPrompt callback is required")
 	}
 
-	localTools, err := newLocalTools(req.WorkspaceDir, req.BaseOID, req.HeadOID)
+	localBox, err := newLocalToolbox(req.WorkspaceDir, req.BaseOID, req.HeadOID)
 	if err != nil {
 		return ReviewResult{}, fmt.Errorf("init local review tools: %w", err)
 	}
+	defer func() { _ = localBox.Close() }()
+	localTools := localBox.tools()
 
 	agentName := "thimble/" + r.provider.Name()
 	meta := req.ReviewMeta
@@ -224,16 +225,55 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		}
 	}
 
+	// persistSession saves the transcript unless the caller opted out. When a
+	// save was attempted but did not persist this run's history, the session
+	// ID is cleared so the daemon never records a dangling or stale resume
+	// pointer (it overwrites pr_sessions with whatever SessionID we return).
 	persistSession := func() {
 		if req.SkipConversationSave {
 			return
 		}
-		r.saveSession(sessionID, req.TicketURI, messages)
+		newSaveCtx := req.CleanupContext
+		if newSaveCtx == nil {
+			newSaveCtx = func(timeout time.Duration) (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), timeout)
+			}
+		}
+		saveCtx, cancelSave := newSaveCtx(saveSessionTimeout)
+		saved := r.saveSession(saveCtx, sessionID, req.TicketURI, messages)
+		cancelSave()
+		if !saved {
+			sessionID = ""
+		}
+	}
+
+	// failTurn handles a turn that cannot complete. If comment_on_pull_request
+	// already succeeded on an earlier turn, it preserves the receipt and
+	// returns success so replay never posts a duplicate review.
+	failTurn := func(err error) (ReviewResult, error) {
+		if sub.status == submissionPosted {
+			r.logger.Warn("agent turn failed after comment was already posted; completing review to avoid duplicate posts",
+				"turn", turnsUsed,
+				"provider", r.provider.Name(),
+				"comments_posted", len(sub.receipts()),
+				"err", err,
+			)
+			persistSession()
+			return buildResult(), nil
+		}
+		if sub.status == submissionAmbiguous {
+			persistSession()
+			return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
+		}
+		return buildResult(), fmt.Errorf("agent turn %d (%s): %w", turnsUsed, r.provider.Name(), err)
 	}
 
 	for turn := 0; turn < maxTurns; turn++ {
 		turnsUsed = turn + 1
-		reqMessages := boundMessagesForRequest(messages, maxRequestHistoryBytes)
+		reqMessages, err := boundMessagesForRequest(messages, maxRequestHistoryBytes)
+		if err != nil {
+			return failTurn(err)
+		}
 		chatStart := time.Now()
 		resp, err := r.provider.Chat(ctx, llm.ChatRequest{
 			Model:           r.cfg.Model,
@@ -246,24 +286,7 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		})
 		if err != nil {
 			r.metrics.ObserveLLMRequest(r.provider.Name(), resolvedModel, time.Since(chatStart), false)
-			// If comment_on_pull_request already succeeded on an earlier turn,
-			// preserve the receipt and return success so replay never posts a
-			// duplicate review.
-			if sub.status == submissionPosted {
-				r.logger.Warn("agent turn failed after comment was already posted; completing review to avoid duplicate posts",
-					"turn", turnsUsed,
-					"provider", r.provider.Name(),
-					"comments_posted", len(sub.receipts()),
-					"err", err,
-				)
-				persistSession()
-				return buildResult(), nil
-			}
-			if sub.status == submissionAmbiguous {
-				persistSession()
-				return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
-			}
-			return buildResult(), fmt.Errorf("agent turn %d (%s): %w", turnsUsed, r.provider.Name(), err)
+			return failTurn(err)
 		}
 
 		if strings.TrimSpace(resp.Model) != "" {
@@ -355,17 +378,19 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 						"err", toolErr,
 					)
 				} else if call.Name != "comment_on_pull_request" {
+					// Budget by JSON-encoded size: escapes for control
+					// characters, <>&, and invalid UTF-8 can inflate raw
+					// bytes up to 6x on the wire.
 					remaining := maxTurnToolResultBytes - turnResultBytes
-					if remaining <= 0 {
+					if remaining < minTurnToolResultClipBytes {
 						block.IsError = true
 						block.Content = "Error: per-turn tool result byte budget exceeded; call fewer or narrower tools per turn"
-					} else if len(block.Content) > remaining {
-						clipped, _ := gitcmd.ClipUTF8WithNotice(block.Content, remaining, "\n... (turn result budget reached)")
-						block.Content = clipped
+					} else if jsonStringLen(block.Content) > remaining {
+						block.Content = clipStringToJSONBudget(block.Content, remaining, turnBudgetNotice)
 					}
 				}
 				r.metrics.IncToolCall(metricToolName, !block.IsError)
-				turnResultBytes += len(block.Content)
+				turnResultBytes += jsonStringLen(block.Content)
 				results = append(results, block)
 
 				if sub.status == submissionAmbiguous {

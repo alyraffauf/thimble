@@ -230,27 +230,32 @@ func (m *schedulerWatermarkSM) Check(t *rapid.T) {
 		}
 	}
 
-	// 2. Internal cursor queue must match reference queue exactly.
+	// 2. The in-memory cursor queue stays bounded by the work that can still
+	// block the watermark: completed batches behind a stalled head coalesce,
+	// so at most one completed entry sits between any two incomplete ones.
+	// In the daemon, incomplete batches are bounded by maxTotalQueued +
+	// concurrency + 1 (outstanding jobs, running jobs, the dispatching batch),
+	// which makes the queue O(maxTotalQueued + concurrency).
+	incomplete := 0
+	for _, b := range m.refQueue {
+		if b.pending > 0 || b.aborted {
+			incomplete++
+		}
+	}
 	m.s.cursorMu.Lock()
 	gotLen := len(m.s.cursorQueue)
-	if gotLen != len(m.refQueue) {
-		m.s.cursorMu.Unlock()
-		t.Fatalf("cursorQueue len=%d want %d", gotLen, len(m.refQueue))
-	}
+	var prev uint64
 	for i, got := range m.s.cursorQueue {
-		want := m.refQueue[i]
-		if got.cursor != want.cursor || got.pending != want.pending || got.aborted != want.aborted {
+		if i > 0 && got.cursor <= prev {
 			m.s.cursorMu.Unlock()
-			t.Fatalf("cursorQueue[%d] mismatch: got {cursor:%d pending:%d aborted:%v}, want {cursor:%d pending:%d aborted:%v}",
-				i, got.cursor, got.pending, got.aborted, want.cursor, want.pending, want.aborted)
+			t.Fatalf("cursorQueue not strictly increasing at %d: %d after %d", i, got.cursor, prev)
 		}
-		// Any aborted head must hold the watermark strictly below its cursor.
-		if i == 0 && got.aborted && m.refCommit >= got.cursor {
-			m.s.cursorMu.Unlock()
-			t.Fatalf("watermark %d advanced past aborted batch %d", m.refCommit, got.cursor)
-		}
+		prev = got.cursor
 	}
 	m.s.cursorMu.Unlock()
+	if gotLen > 2*incomplete+1 {
+		t.Fatalf("cursorQueue len=%d exceeds bound 2*incomplete+1=%d", gotLen, 2*incomplete+1)
+	}
 
 	// 3. Active directory snapshot must match reference ref-count map.
 	snap := m.s.activeDirSnapshot()
@@ -523,7 +528,7 @@ func TestSchedulerQueueCapacityBounds(t *testing.T) {
 		// Populate queues directly under lock to check admission predicates deterministically.
 		s.prQueueMu.Lock()
 		s.prQueues["pr1"] = &prQueue{items: make([]queuedJob, maxPerPR), running: true}
-		s.totalQueued = maxPerPR
+		s.outstanding = maxPerPR
 		s.prQueueMu.Unlock()
 
 		if s.canAdmit("pr1") {

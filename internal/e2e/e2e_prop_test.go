@@ -3,9 +3,11 @@ package e2e_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -307,6 +309,7 @@ type localKnot struct {
 	srv         *httptest.Server
 	mu          sync.Mutex
 	comments    map[string]storedKnotComment
+	created     []string // rkeys in createRecord order
 	createCount int
 	putCount    int
 }
@@ -355,6 +358,7 @@ func newLocalKnot(t testing.TB) *localKnot {
 		}
 		uri := fmt.Sprintf("at://%s/%s/%s", body.Repo, body.Collection, rkey)
 		k.comments[rkey] = storedKnotComment{URI: uri, CID: e2eValidCID1, Rkey: rkey, Value: body.Record}
+		k.created = append(k.created, rkey)
 		k.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"uri": uri,
@@ -525,6 +529,12 @@ type localAnthropic struct {
 	ticketRkey    string
 	readContents  []string
 	requestCounts int
+
+	// checkoutDir, when set, is stat'ed on every request so the test can
+	// prove the review ran inside the worktree the workspace manager reports.
+	checkoutDir     string
+	checkoutPresent int
+	checkoutMissing []string
 }
 
 func newLocalAnthropic(t testing.TB, targetFile, ticketRkey string) *localAnthropic {
@@ -603,6 +613,15 @@ func newLocalAnthropic(t testing.TB, targetFile, ticketRkey string) *localAnthro
 		}
 		targetFile := a.targetFile
 		ticketRkey := a.ticketRkey
+		if a.checkoutDir != "" {
+			// The runner is blocked on this request, so the PR worktree must be
+			// checked out at checkoutDir with the changed file present.
+			if _, err := os.Stat(filepath.Join(a.checkoutDir, targetFile)); err == nil {
+				a.checkoutPresent++
+			} else {
+				a.checkoutMissing = append(a.checkoutMissing, err.Error())
+			}
+		}
 		a.mu.Unlock()
 
 		var resp map[string]any
@@ -666,6 +685,25 @@ func newLocalAnthropic(t testing.TB, targetFile, ticketRkey string) *localAnthro
 	a.srv = httptest.NewServer(mux)
 	t.Cleanup(a.srv.Close)
 	return a
+}
+
+// watchCheckout makes every subsequent request verify dir/targetFile exists.
+func (a *localAnthropic) watchCheckout(dir string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.checkoutDir = dir
+}
+
+func (a *localAnthropic) checkoutObservations() (present int, missing []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.checkoutPresent, append([]string(nil), a.checkoutMissing...)
+}
+
+func (a *localAnthropic) requests() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.requestCounts
 }
 
 func (a *localAnthropic) readOutputs() []string {
@@ -816,6 +854,123 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// fatalfTB is the subset of testing.TB and *rapid.T used by shared builders.
+type fatalfTB interface {
+	Helper()
+	Fatalf(format string, args ...any)
+}
+
+// e2eDaemonOptions wires one production daemon.Daemon against the local fakes.
+type e2eDaemonOptions struct {
+	Store         *store.Store
+	Attestations  *tangledclient.AttestationQueue
+	DataDir       string
+	WorkspacesDir string
+	Directory     identity.Directory
+	HTTPClient    *http.Client
+	AppViewURL    string
+	GitHost       string
+	JetstreamURL  string
+	Validator     *lex.Validator
+	Provider      llm.Provider
+	// Configure applies scenario-specific settings (agent, mentions, ...) on
+	// top of the shared defaults before the runner and daemon are built.
+	Configure func(*config.Config)
+}
+
+// newE2EDaemon builds the real atpauth -> tangledclient -> agent.Runner ->
+// workspace.Manager -> daemon.Daemon stack used by every E2E scenario.
+func newE2EDaemon(tb fatalfTB, o e2eDaemonOptions) (*daemon.Daemon, *tangledclient.Client) {
+	tb.Helper()
+	sessMgr, err := atpauth.NewSessionManager(atpauth.Options{
+		Account:          e2eBotDID,
+		PasswordProvider: func() (string, error) { return "test-app-password", nil },
+		StateDir:         o.DataDir,
+		HTTPClient:       o.HTTPClient,
+		Directory:        o.Directory,
+	})
+	if err != nil {
+		tb.Fatalf("NewSessionManager: %v", err)
+	}
+	tc, err := tangledclient.New(tangledclient.Options{
+		AppViewURL:            o.AppViewURL,
+		HTTPClient:            o.HTTPClient,
+		Directory:             o.Directory,
+		Validator:             o.Validator,
+		Auth:                  sessMgr,
+		Attestations:          o.Attestations,
+		AllowInsecureLoopback: true,
+	})
+	if err != nil {
+		tb.Fatalf("tangledclient.New: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Daemon.DataDir = o.DataDir
+	cfg.Daemon.WorkspacesDir = o.WorkspacesDir
+	cfg.Daemon.StateDB = filepath.Join(o.DataDir, "thimble.db")
+	cfg.Daemon.Concurrency = 1
+	cfg.Daemon.ReviewTimeout = 15 * time.Second
+	cfg.Daemon.ShutdownTimeout = 5 * time.Second
+	cfg.Jetstream.Host = o.JetstreamURL
+	cfg.Jetstream.FailoverHosts = nil
+	cfg.Jetstream.Zstd = false
+	cfg.Tangled.AppViewURL = o.AppViewURL
+	cfg.Tangled.GitHost = o.GitHost
+	cfg.Scope.Owners = []string{e2eOwnerDID}
+	cfg.Triggers.OnNewPR = true
+	cfg.Triggers.OnNewPatch = true
+	if o.Configure != nil {
+		o.Configure(&cfg)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m := metrics.New("e2e")
+	runner, err := agent.NewRunner(agent.RunnerOptions{
+		Config:   cfg.Agent,
+		Provider: o.Provider,
+		Tangled:  tc,
+		Store:    o.Store,
+		Logger:   logger,
+		Metrics:  m,
+	})
+	if err != nil {
+		tb.Fatalf("agent.NewRunner: %v", err)
+	}
+	ws := workspace.NewManager(o.WorkspacesDir)
+	d, err := daemon.New(context.Background(), daemon.Dependencies{
+		Config:          cfg,
+		Store:           o.Store,
+		Tangled:         tc,
+		SpindleOpener:   tc,
+		Attestations:    tc,
+		Workspace:       ws,
+		WorktreeCleaner: ws,
+		WorkspacePruner: ws,
+		Runner:          runner,
+		Validator:       o.Validator,
+		Logger:          logger,
+		Metrics:         m,
+	})
+	if err != nil {
+		tb.Fatalf("daemon.New: %v", err)
+	}
+	return d, tc
+}
+
+// assertPathRemoved fails unless path definitively does not exist. Any other
+// stat error, or a successful stat, fails so the check can never pass vacuously.
+func assertPathRemoved(tb fatalfTB, path, what string) {
+	tb.Helper()
+	_, err := os.Stat(path)
+	switch {
+	case err == nil:
+		tb.Fatalf("%s %s still exists after review completed", what, path)
+	case !errors.Is(err, fs.ErrNotExist):
+		tb.Fatalf("stat %s %s: %v (want ErrNotExist)", what, path, err)
+	}
+}
+
 func waitUntil(t *rapid.T, timeout time.Duration, desc string, cond func() bool) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -902,89 +1057,35 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		bobbin := newLocalBobbin(t, knot.srv.URL, ticketRkey)
 		bobbin.prependPatch("3lf4patch0001", baseOID, head1OID)
 		anthropic := newLocalAnthropic(t, fileName, ticketRkey)
+		// The worktree path the production workspace.Manager uses for this PR.
+		checkoutDir := workspace.NewManager(wsDir).CheckoutDir(e2eRepoDID, ticketRkey)
+		anthropic.watchCheckout(checkoutDir)
 		js := newLocalJetstream(t)
 
 		dir := &staticDirectory{pdsURL: pds.srv.URL, knotURL: knot.srv.URL}
 		httpClient := &http.Client{Timeout: 10 * time.Second}
 
 		buildDaemon := func(st *store.Store, attQ *tangledclient.AttestationQueue) (*daemon.Daemon, *tangledclient.Client) {
-			sessMgr, err := atpauth.NewSessionManager(atpauth.Options{
-				Account:          e2eBotDID,
-				PasswordProvider: func() (string, error) { return "test-app-password", nil },
-				StateDir:         dataDir,
-				HTTPClient:       httpClient,
-				Directory:        dir,
+			return newE2EDaemon(rt, e2eDaemonOptions{
+				Store:         st,
+				Attestations:  attQ,
+				DataDir:       dataDir,
+				WorkspacesDir: wsDir,
+				Directory:     dir,
+				HTTPClient:    httpClient,
+				AppViewURL:    bobbin.srv.URL,
+				GitHost:       gitRepo.httpSrv.URL,
+				JetstreamURL:  js.srv.URL,
+				Validator:     val,
+				Provider:      llm.NewAnthropicProvider("test-anthropic-key", anthropic.srv.URL, httpClient),
+				Configure: func(cfg *config.Config) {
+					cfg.Agent.Provider = config.ProviderAnthropic
+					cfg.Agent.Model = "claude-e2e-test"
+					cfg.Agent.MaxTurns = 6
+					cfg.Agent.MaxTokens = 1024
+					cfg.Agent.ResumeSessions = true
+				},
 			})
-			if err != nil {
-				rt.Fatalf("NewSessionManager: %v", err)
-			}
-			tc, err := tangledclient.New(tangledclient.Options{
-				AppViewURL:            bobbin.srv.URL,
-				HTTPClient:            httpClient,
-				Directory:             dir,
-				Validator:             val,
-				Auth:                  sessMgr,
-				Attestations:          attQ,
-				AllowInsecureLoopback: true,
-			})
-			if err != nil {
-				rt.Fatalf("tangledclient.New: %v", err)
-			}
-
-			cfg := config.DefaultConfig()
-			cfg.Daemon.DataDir = dataDir
-			cfg.Daemon.WorkspacesDir = wsDir
-			cfg.Daemon.StateDB = dbPath
-			cfg.Daemon.Concurrency = 1
-			cfg.Daemon.ReviewTimeout = 15 * time.Second
-			cfg.Daemon.ShutdownTimeout = 5 * time.Second
-			cfg.Jetstream.Host = js.srv.URL
-			cfg.Jetstream.FailoverHosts = nil
-			cfg.Jetstream.Zstd = false
-			cfg.Tangled.AppViewURL = bobbin.srv.URL
-			cfg.Tangled.GitHost = gitRepo.httpSrv.URL
-			cfg.Scope.Owners = []string{e2eOwnerDID}
-			cfg.Triggers.OnNewPR = true
-			cfg.Triggers.OnNewPatch = true
-			cfg.Agent.Provider = config.ProviderAnthropic
-			cfg.Agent.Model = "claude-e2e-test"
-			cfg.Agent.MaxTurns = 6
-			cfg.Agent.MaxTokens = 1024
-			cfg.Agent.ResumeSessions = true
-
-			prov := llm.NewAnthropicProvider("test-anthropic-key", anthropic.srv.URL, httpClient)
-			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			m := metrics.New("e2e")
-			runner, err := agent.NewRunner(agent.RunnerOptions{
-				Config:   cfg.Agent,
-				Provider: prov,
-				Tangled:  tc,
-				Store:    st,
-				Logger:   logger,
-				Metrics:  m,
-			})
-			if err != nil {
-				rt.Fatalf("agent.NewRunner: %v", err)
-			}
-			ws := workspace.NewManager(wsDir)
-			d, err := daemon.New(context.Background(), daemon.Dependencies{
-				Config:          cfg,
-				Store:           st,
-				Tangled:         tc,
-				SpindleOpener:   tc,
-				Attestations:    tc,
-				Workspace:       ws,
-				WorktreeCleaner: ws,
-				WorkspacePruner: ws,
-				Runner:          runner,
-				Validator:       val,
-				Logger:          logger,
-				Metrics:         m,
-			})
-			if err != nil {
-				rt.Fatalf("daemon.New: %v", err)
-			}
-			return d, tc
 		}
 
 		// --- Daemon Run #1 ---
@@ -1003,17 +1104,23 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			return len(js.cursors()) >= 1
 		})
 
-		// Emit Round-1 PR ticket create event over Jetstream v2.
+		// Emit Round-1 PR ticket create event over Jetstream v2. publishTicket
+		// always sends the identical commit (rev, CID, rkey, record) so it can
+		// be replayed verbatim at a later seq.
+		ticketRev := syntax.NewTID(1735689600_001000, 1).String()
+		publishTicket := func(seq uint64) {
+			js.publishCommit(seq, e2eRepoDID, "create", lex.CollectionTicket, ticketRkey,
+				ticketRev, e2eValidCID1, map[string]any{
+					"$type":        lex.CollectionTicket,
+					"title":        map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": "E2E PR"},
+					"body":         map[string]any{"$type": "org.tangled.markup.markdown", "text": "Adds generated feature"},
+					"targetBranch": "main",
+					"state":        "open",
+					"createdAt":    "2026-01-01T00:00:00Z",
+				})
+		}
 		lastSeq := uint64(10)
-		js.publishCommit(lastSeq, e2eRepoDID, "create", lex.CollectionTicket, ticketRkey,
-			syntax.NewTID(1735689600_001000, 1).String(), e2eValidCID1, map[string]any{
-				"$type":        lex.CollectionTicket,
-				"title":        map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": "E2E PR"},
-				"body":         map[string]any{"$type": "org.tangled.markup.markdown", "text": "Adds generated feature"},
-				"targetBranch": "main",
-				"state":        "open",
-				"createdAt":    "2026-01-01T00:00:00Z",
-			})
+		publishTicket(lastSeq)
 
 		// Wait until Round-1 comment lands on Knot and SQLite session updates.
 		waitUntil(rt, 8*time.Second, "round-1 review completion", func() bool {
@@ -1024,6 +1131,10 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		creates, puts, comments := knot.stats()
 		if creates != 1 || puts != 0 || len(comments) != 1 {
 			rt.Fatalf("after round 1: creates=%d puts=%d len=%d, want 1/0/1", creates, puts, len(comments))
+		}
+		// Verify the review ran inside the worktree at checkoutDir.
+		if present, missing := anthropic.checkoutObservations(); present == 0 || len(missing) != 0 {
+			rt.Fatalf("round 1: checkout %s present on %d LLM requests, missing on %v; want present on all", checkoutDir, present, missing)
 		}
 		// Verify agent actually read the real generated Git file content.
 		reads := anthropic.readOutputs()
@@ -1082,6 +1193,7 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 
 		// Optional Round-2 patch: push real commit #2, update Bobbin, emit patch commit.
 		expectedHead := head1OID
+		var publishPatch func(seq uint64)
 		if hasRound2Patch {
 			round2Files := map[string]string{
 				fileName: fmt.Sprintf("package demo\n\n// Token2: %s\nfunc Feature() string { return %q }\n", token2, token2),
@@ -1091,14 +1203,18 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			bobbin.prependPatch("3lf4patch0002", baseOID, head2OID)
 
 			lastSeq = 20
-			js.publishCommit(lastSeq, e2eRepoDID, "create", lex.CollectionPatch, "3lf4patch0002",
-				syntax.NewTID(1735689600_002000, 1).String(), e2eValidCID2, map[string]any{
-					"$type":     lex.CollectionPatch,
-					"ticket":    ticketRkey,
-					"base":      map[string]any{"oid": baseOID},
-					"head":      map[string]any{"oid": head2OID},
-					"createdAt": "2026-01-01T00:00:05Z",
-				})
+			patchRev := syntax.NewTID(1735689600_002000, 1).String()
+			publishPatch = func(seq uint64) {
+				js.publishCommit(seq, e2eRepoDID, "create", lex.CollectionPatch, "3lf4patch0002",
+					patchRev, e2eValidCID2, map[string]any{
+						"$type":     lex.CollectionPatch,
+						"ticket":    ticketRkey,
+						"base":      map[string]any{"oid": baseOID},
+						"head":      map[string]any{"oid": head2OID},
+						"createdAt": "2026-01-01T00:00:05Z",
+					})
+			}
+			publishPatch(lastSeq)
 
 			waitUntil(rt, 8*time.Second, "round-2 in-place update completion", func() bool {
 				sess, err := st1.GetPRSession(context.Background(), ticketURI)
@@ -1132,14 +1248,8 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			rt.Fatalf("timed out waiting for daemon #1 graceful shutdown")
 		}
 
-		// Verify worktree was cleaned up after completed reviews.
-		wtEntries, _ := os.ReadDir(filepath.Join(wsDir, "worktrees"))
-		for _, ent := range wtEntries {
-			sub, _ := os.ReadDir(filepath.Join(wsDir, "worktrees", ent.Name()))
-			if len(sub) != 0 {
-				rt.Fatalf("expected cleaned worktree dir, found leftover entries under %s: %v", ent.Name(), sub)
-			}
-		}
+		// The worktree observed during the review must be gone afterwards.
+		assertPathRemoved(rt, checkoutDir, "PR worktree")
 		_ = st1.Close()
 
 		// --- Daemon Run #2 (Restart & Replay Idempotency) ---
@@ -1158,8 +1268,21 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		waitUntil(rt, 5*time.Second, "daemon #2 reconnect with persisted cursor", func() bool {
 			return len(js.cursors()) >= 2
 		})
-		// Give daemon #2 a moment to ingest any inclusive cursor replay.
-		time.Sleep(80 * time.Millisecond)
+
+		// Re-publish the already-processed commits verbatim (same rev, CID,
+		// rkey) at new seqs past the persisted cursor, as a relay would after a
+		// reconnect. Daemon #2 must consume them without reviewing again.
+		llmRequestsBefore := anthropic.requests()
+		replaySeq := lastSeq + 5
+		publishTicket(replaySeq)
+		if publishPatch != nil {
+			replaySeq++
+			publishPatch(replaySeq)
+		}
+		waitUntil(rt, 5*time.Second, "daemon #2 cursor past replayed commits", func() bool {
+			cur, err := st2.GetCursor(context.Background(), streamKey)
+			return err == nil && cur.Seq >= replaySeq
+		})
 
 		run2Cancel()
 		select {
@@ -1183,6 +1306,9 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		}
 		if finalCreates != 1 || finalPuts != wantPuts || len(finalComments) != 1 {
 			rt.Fatalf("after restart replay: creates=%d puts=%d len=%d, want 1/%d/1", finalCreates, finalPuts, len(finalComments), wantPuts)
+		}
+		if got := anthropic.requests(); got != llmRequestsBefore {
+			rt.Fatalf("replayed commits triggered %d new LLM requests, want 0", got-llmRequestsBefore)
 		}
 		sess, err := st2.GetPRSession(context.Background(), ticketURI)
 		if err != nil {

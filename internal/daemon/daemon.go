@@ -139,8 +139,25 @@ type Daemon struct {
 	sched               *scheduler
 	ready               atomic.Bool
 	draining            atomic.Bool
+	jsConns             *jetstreamConnTracker
 	maintenanceInterval time.Duration
 	now                 func() time.Time
+
+	// Retry policy for retryable events while their batch is held. Unexported
+	// so tests can shorten intervals.
+	eventRetryMin      time.Duration
+	eventRetryMax      time.Duration
+	eventRetryAttempts int
+	eventRetryDeadline time.Duration
+	queueFullRecheck   time.Duration
+
+	// Bounded shutdown: postCancelGrace follows cancelJobs; cleanupBase is
+	// cancelled at the shared shutdown deadline.
+	postCancelGrace  time.Duration
+	cleanupMu        sync.Mutex
+	cleanupBase      context.Context
+	cancelCleanup    context.CancelFunc
+	shutdownDeadline time.Time
 }
 
 // New constructs a Daemon and resolves configured handles and repositories into
@@ -184,7 +201,7 @@ func New(ctx context.Context, deps Dependencies) (*Daemon, error) {
 		}
 	}
 
-	return &Daemon{
+	d := &Daemon{
 		cfg:                 deps.Config,
 		store:               deps.Store,
 		tangled:             deps.Tangled,
@@ -201,7 +218,15 @@ func New(ctx context.Context, deps Dependencies) (*Daemon, error) {
 		sched:               newScheduler(deps.Config.Daemon.Concurrency),
 		maintenanceInterval: defaultMaintenanceInterval,
 		now:                 time.Now,
-	}, nil
+		eventRetryMin:       defaultEventRetryMin,
+		eventRetryMax:       defaultEventRetryMax,
+		eventRetryAttempts:  defaultEventRetryAttempts,
+		eventRetryDeadline:  defaultEventRetryDeadline,
+		queueFullRecheck:    defaultQueueFullRecheck,
+		postCancelGrace:     defaultPostCancelGrace,
+	}
+	d.jsConns = &jetstreamConnTracker{notify: d.setReady}
+	return d, nil
 }
 
 // Metrics returns the Prometheus metrics collector owned by this daemon.
@@ -242,6 +267,7 @@ func (d *Daemon) SubscribeJetstream(ctx context.Context) (*jetstream.Client, str
 		jetstream.WithKinds([]jetstream.Kind{jetstream.KindCommit}),
 		jetstream.WithZstdCompression(d.cfg.Jetstream.Zstd),
 		jetstream.WithLogger(d.logger),
+		jetstream.WithHTTPClient(d.jetstreamHTTPClient()),
 	}
 	if len(d.cfg.Jetstream.FailoverHosts) > 0 {
 		// Failover across Jetstream v2 instances requires time-based cursors
@@ -276,9 +302,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	defer unlockDaemon()
 
+	cancelCleanup := d.installCleanupBase()
+	defer cancelCleanup()
+
+	if d.jsConns == nil {
+		d.jsConns = &jetstreamConnTracker{notify: d.setReady}
+	}
 	d.draining.Store(false)
 	d.setReady(false)
 	defer d.setReady(false)
+	defer d.jsConns.setActive(false)
 
 	_, stopHealth, err := d.startHealthServer()
 	if err != nil {
@@ -359,7 +392,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	jobCtx, cancelJobs := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelJobs()
 
-	d.setReady(true)
+	// Readiness follows the live websocket: the tracking transport marks the
+	// daemon ready once a Jetstream upgrade succeeds (not when the loop starts)
+	// and not-ready when that connection drops.
+	d.jsConns.setActive(true)
 
 	nowFn := d.now
 	if nowFn == nil {
@@ -371,9 +407,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				break
 			}
-			d.setReady(false)
+			// Reflect the transport's view: a reconnect may already have
+			// produced a fresh live connection by the time this error surfaces.
+			d.setReady(d.jsConns.connected())
 			if errors.Is(err, jetstream.ErrFatal) {
 				d.metrics.IncJetstreamError("fatal")
+				d.stopStream()
 				d.drainInFlight(cancelJobs)
 				return fmt.Errorf("fatal jetstream error: %w", err)
 			}
@@ -382,6 +421,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			continue
 		}
 
+		// Fallback: a delivered batch proves the stream is live.
 		d.setReady(true)
 		d.metrics.IncJetstreamBatch()
 
@@ -397,50 +437,36 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 
 		entry := d.sched.beginBatch(batch.LastCursor(), lastWitnessed)
+		var dispatchErr error
 		for i := range events {
-			if d.handleEvent(ctx, jobCtx, &events[i], entry) == eventRetryable && ctx.Err() != nil {
+			if dispatchErr = d.dispatchEvent(ctx, jobCtx, &events[i], entry); dispatchErr != nil {
+				// Hold the cursor below this batch so a restart (or the next
+				// read after shutdown) replays it from the last durable cursor.
 				d.sched.abortBatch(entry)
+				break
 			}
 		}
 		d.sched.endBatchDispatch(d, entry)
+		if dispatchErr != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			d.stopStream()
+			d.drainInFlight(cancelJobs)
+			return fmt.Errorf("event dispatch failed; restart to replay from held cursor: %w", dispatchErr)
+		}
 	}
 
-	d.setReady(false)
+	d.stopStream()
 	d.drainInFlight(cancelJobs)
 	return nil
 }
 
-// drainInFlight implements two-phase shutdown: in-flight reviews get up to
-// daemon.shutdown_timeout to complete cleanly before their contexts are
-// cancelled.
-func (d *Daemon) drainInFlight(cancelJobs context.CancelFunc) {
-	d.draining.Store(true)
-	timeout := d.cfg.Daemon.ShutdownTimeout
-	if timeout <= 0 {
-		d.logger.Info("shutting down daemon; cancelling in-flight reviews")
-		cancelJobs()
-		d.sched.wait()
-		return
-	}
-
-	d.logger.Info("shutting down daemon; draining in-flight reviews", "shutdown_timeout", timeout)
-	done := make(chan struct{})
-	go func() {
-		d.sched.wait()
-		close(done)
-	}()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	select {
-	case <-done:
-		return
-	case <-timer.C:
-		d.logger.Warn("shutdown drain timeout exceeded; cancelling remaining in-flight reviews", "shutdown_timeout", timeout)
-		cancelJobs()
-		<-done
-	}
+// stopStream marks the daemon not ready and stops connection callbacks from
+// flipping readiness while it shuts down.
+func (d *Daemon) stopStream() {
+	d.jsConns.setActive(false)
+	d.setReady(false)
 }
 
 func (d *Daemon) runMaintenanceLoop(ctx context.Context) {

@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -67,7 +66,9 @@ func (d *Daemon) startHealthServer() (net.Addr, func(), error) {
 	d.logger.Info("serving health and prometheus metrics", "addr", ln.Addr().String())
 
 	stop := func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), healthShutdownTimeout)
+		// Bounded by the shared shutdown deadline so health shutdown never
+		// extends the deployment's stop budget past drain + grace + 5s.
+		shutdownCtx, cancel := d.shutdownBudgetContext(healthShutdownTimeout)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			d.logger.Warn("health server shutdown error", "err", err)

@@ -41,9 +41,91 @@
   in {
     formatter = forAllSystems (pkgs: treefmtEval.${pkgs.stdenv.hostPlatform.system}.config.build.wrapper);
 
-    checks = forAllSystems (pkgs: {
-      formatting = treefmtEval.${pkgs.stdenv.hostPlatform.system}.config.build.check self;
-    });
+    checks = forAllSystems (pkgs: let
+      inherit (pkgs) lib;
+      inherit (pkgs.stdenv.hostPlatform) system;
+
+      # Evaluate (never build) a minimal NixOS system using the module and
+      # return the thimble unit's serviceConfig.
+      thimbleServiceConfig = settings:
+        (nixpkgs.lib.nixosSystem {
+          modules = [
+            self.nixosModules.thimble
+            {
+              nixpkgs.hostPlatform = system;
+              boot.isContainer = true;
+              system.stateVersion = lib.trivial.release;
+              services.thimble = {
+                enable = true;
+                inherit settings;
+              };
+            }
+          ];
+        }).config.systemd.services.thimble.serviceConfig;
+      stopSecFor = shutdownTimeout: (thimbleServiceConfig {daemon.shutdown_timeout = shutdownTimeout;}).TimeoutStopSec;
+      rejected = shutdownTimeout: !(builtins.tryEval (stopSecFor shutdownTimeout)).success;
+
+      # TimeoutStopSec = shutdown_timeout + 10s post-cancel grace + 5s health
+      # server shutdown + 15s margin.
+      moduleExpectations = [
+        {
+          name = "KillMode";
+          got = (thimbleServiceConfig {}).KillMode;
+          want = "mixed";
+        }
+        {
+          name = "TimeoutStopSec with default shutdown_timeout";
+          got = (thimbleServiceConfig {}).TimeoutStopSec;
+          want = 75;
+        }
+        {
+          name = "TimeoutStopSec with shutdown_timeout 2m";
+          got = stopSecFor "2m";
+          want = 150;
+        }
+        {
+          name = "TimeoutStopSec with shutdown_timeout 1m30s";
+          got = stopSecFor "1m30s";
+          want = 120;
+        }
+        {
+          name = "TimeoutStopSec with shutdown_timeout 1h";
+          got = stopSecFor "1h";
+          want = 3630;
+        }
+        {
+          name = "TimeoutStopSec with shutdown_timeout 0";
+          got = stopSecFor "0";
+          want = 30;
+        }
+        {
+          name = "shutdown_timeout 500ms rejected";
+          got = rejected "500ms";
+          want = true;
+        }
+        {
+          name = "shutdown_timeout 1.5m rejected";
+          got = rejected "1.5m";
+          want = true;
+        }
+        {
+          name = "integer shutdown_timeout rejected";
+          got = rejected 45;
+          want = true;
+        }
+      ];
+      moduleFailures = builtins.filter (e: e.got != e.want) moduleExpectations;
+    in
+      {
+        formatting = treefmtEval.${system}.config.build.check self;
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        nixos-module = assert lib.assertMsg (moduleFailures == []) ''
+          thimble NixOS module checks failed:
+          ${lib.concatMapStringsSep "\n" (e: "  ${e.name}: got ${builtins.toJSON e.got}, want ${builtins.toJSON e.want}") moduleFailures}
+        '';
+          pkgs.runCommand "thimble-nixos-module-check" {} "touch $out";
+      });
 
     nixosModules = rec {
       thimble = import ./nix/nixos-module.nix {

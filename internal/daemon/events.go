@@ -23,13 +23,20 @@ const (
 	eventIgnored eventOutcome = iota
 	eventQueued
 	eventRetryable
+	// eventQueueFull is a retryable outcome caused by exhausted review queue
+	// capacity; the dispatcher waits for a freed slot instead of backing off.
+	eventQueueFull
 )
+
+func (o eventOutcome) retryable() bool {
+	return o == eventRetryable || o == eventQueueFull
+}
 
 func (o eventOutcome) metricLabel() string {
 	switch o {
 	case eventQueued:
 		return "queued"
-	case eventRetryable:
+	case eventRetryable, eventQueueFull:
 		return "retryable"
 	default:
 		return "ignored"

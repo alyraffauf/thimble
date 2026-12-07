@@ -13,7 +13,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    stop_grace_period: 60s
+    # Must outlast the daemon's shutdown sequence before Docker sends SIGKILL:
+    # THIMBLE_DAEMON_SHUTDOWN_TIMEOUT (45s review drain) + 10s for cancelled
+    # reviews to unwind + 5s health server shutdown + 15s margin = 75s.
+    # Raise both together.
+    stop_grace_period: 75s
     ports:
       # Bind health + Prometheus /metrics to localhost by default.
       - "127.0.0.1:8080:8080"

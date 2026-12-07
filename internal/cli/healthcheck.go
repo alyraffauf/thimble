@@ -14,10 +14,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	defaultHealthcheckAddr    = "127.0.0.1:8080"
-	defaultHealthcheckTimeout = 5 * time.Second
-)
+const defaultHealthcheckTimeout = 5 * time.Second
 
 type healthcheckOutput struct {
 	OK     bool   `json:"ok"`
@@ -36,14 +33,9 @@ func newHealthcheckCmd(loadCfg func() (*config.Config, error), opts Options) *co
 		Short: "Probe a running thimble daemon's /healthz or /readyz endpoint",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			target := strings.TrimSpace(addr)
-			if target == "" {
-				if cfg, err := loadCfg(); err == nil && strings.TrimSpace(cfg.Daemon.HealthAddr) != "" {
-					target = strings.TrimSpace(cfg.Daemon.HealthAddr)
-				}
-			}
-			if target == "" {
-				target = defaultHealthcheckAddr
+			target, err := healthcheckTarget(addr, loadCfg)
+			if err != nil {
+				return err
 			}
 
 			endpoint, err := buildHealthcheckURL(target, ready)
@@ -93,10 +85,32 @@ func newHealthcheckCmd(loadCfg func() (*config.Config, error), opts Options) *co
 		},
 	}
 
-	cmd.Flags().StringVar(&addr, "addr", "", "Daemon health address (defaults to daemon.health_addr / THIMBLE_DAEMON_HEALTH_ADDR / 127.0.0.1:8080)")
+	cmd.Flags().StringVar(&addr, "addr", "", "Daemon health address or URL (defaults to daemon.health_addr / THIMBLE_DAEMON_HEALTH_ADDR)")
 	cmd.Flags().BoolVar(&ready, "ready", false, "Check /readyz (readiness) instead of /healthz (liveness)")
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultHealthcheckTimeout, "HTTP probe timeout")
 	return cmd
+}
+
+// healthcheckTarget resolves the address to probe. An explicit --addr wins and
+// skips config loading entirely, so operators can still probe a daemon whose
+// config this process cannot read. Otherwise the address comes from
+// daemon.health_addr; config.Load already tolerates a missing default config
+// file, so any error here is a real problem (malformed TOML, bad env value,
+// unreadable secret file) and is reported instead of silently probing a
+// guessed address.
+func healthcheckTarget(addr string, loadCfg func() (*config.Config, error)) (string, error) {
+	if target := strings.TrimSpace(addr); target != "" {
+		return target, nil
+	}
+	cfg, err := loadCfg()
+	if err != nil {
+		return "", fmt.Errorf("load config: %w", err)
+	}
+	target := strings.TrimSpace(cfg.Daemon.HealthAddr)
+	if target == "" {
+		return "", fmt.Errorf("health server disabled: daemon.health_addr (THIMBLE_DAEMON_HEALTH_ADDR) is not set; configure it or pass --addr")
+	}
+	return target, nil
 }
 
 func buildHealthcheckURL(rawAddr string, ready bool) (string, error) {

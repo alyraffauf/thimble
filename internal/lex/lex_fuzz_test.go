@@ -70,6 +70,10 @@ func FuzzValidateJSON(f *testing.F) {
 	f.Add(uint8(1), samplePatch)
 	f.Add(uint8(2), sampleComment)
 	f.Add(uint8(2), []byte(`{"$type":"org.tangled.feed.comment","subject":{"uri":"at://did:plc:abcdefghijklmnopqrstuvwx/org.tangled.track.ticket/3k2a4b5c6d7e8","cid":"`+makeCID("legacy")+`"},"body":{"$type":"org.tangled.markup.markdown","text":"hi"},"createdAt":"2026-01-01T00:00:00Z"}`))
+	// Open-union bodies with an unrecognized $type (including invalid UTF-8)
+	// validate and decode to an empty union.
+	f.Add(uint8(2), []byte(`{"$type":"org.tangled.feed.comment","subject":{"uri":"at://did:plc:abcdefghijklmnopqrstuvwx/org.tangled.track.ticket/3k2a4b5c6d7e8","cid":"`+makeCID("open-union")+`"},"body":{"$type":"`+"org.\x92angled.markup.markdown"+`","text":"hi"},"createdAt":"2026-01-01T00:00:00Z"}`))
+	f.Add(uint8(2), []byte(`{"$type":"org.tangled.feed.comment","subject":{"uri":"at://did:plc:abcdefghijklmnopqrstuvwx/org.tangled.track.ticket/3k2a4b5c6d7e8","cid":"`+makeCID("open-union")+`"},"body":{"$type":"com.example.unknown","text":"hi"},"createdAt":"2026-01-01T00:00:00Z"}`))
 	f.Add(uint8(0), []byte(`{}`))
 	f.Add(uint8(5), []byte(`{}`))
 	f.Add(uint8(0), []byte(`not json`))
@@ -104,6 +108,13 @@ func assertDecodedMatchesValidated(t *testing.T, col string, raw []byte, dec any
 	}
 	decodedJSON, err := json.Marshal(dec)
 	if err != nil {
+		// Open unions accept an unrecognized $type and decode it to an all-nil
+		// union struct, which the generated MarshalJSON refuses to encode.
+		// That is a valid record (consumers see no known variant), so only an
+		// encode failure without such a union is a decoding bug.
+		if hasEmptyUnion(reflect.ValueOf(dec)) {
+			return
+		}
 		t.Fatalf("marshal decoded %T: %v", dec, err)
 	}
 	decoded, err := atdata.UnmarshalJSON(decodedJSON)
@@ -111,6 +122,36 @@ func assertDecodedMatchesValidated(t *testing.T, col string, raw []byte, dec any
 		t.Fatalf("decoded %T JSON does not parse: %v", dec, err)
 	}
 	assertSubset(t, "", decoded, normalizeLegacyRecord(col, validated))
+}
+
+// hasEmptyUnion reports whether v reaches a non-nil union struct (a struct
+// made only of pointer variants) whose variants are all nil.
+func hasEmptyUnion(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && hasEmptyUnion(v.Elem())
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			if hasEmptyUnion(v.Index(i)) {
+				return true
+			}
+		}
+		return false
+	case reflect.Struct:
+		allNilPointers := v.NumField() > 0
+		for i := range v.NumField() {
+			f := v.Field(i)
+			if f.Kind() != reflect.Pointer || !f.IsNil() {
+				allNilPointers = false
+			}
+			if v.Type().Field(i).IsExported() && hasEmptyUnion(f) {
+				return true
+			}
+		}
+		return allNilPointers
+	default:
+		return false
+	}
 }
 
 func assertSubset(t *testing.T, path string, got, want any) {

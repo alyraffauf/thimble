@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -19,6 +20,10 @@ type queuedJob struct {
 	batchEntry *cursorBatch
 }
 
+// prQueue is one PR's FIFO. len(items) counts only jobs still waiting in the
+// queue: the job its worker has already dequeued (and may be waiting on the PR
+// lock or a review slot) is excluded here but still counted by
+// scheduler.outstanding until it starts or exits.
 type prQueue struct {
 	items   []queuedJob
 	running bool
@@ -38,10 +43,19 @@ type scheduler struct {
 	maxQueuedPerPR int
 	maxTotalQueued int
 
-	prQueueMu   sync.Mutex
-	prQueues    map[string]*prQueue
-	totalQueued int
-	wg          sync.WaitGroup
+	prQueueMu sync.Mutex
+	prQueues  map[string]*prQueue
+	// outstanding counts admitted jobs that have not yet acquired a review
+	// slot (sem) or exited early. It includes jobs a PR worker has dequeued
+	// and is holding while it waits for the PR lock or sem, so the global
+	// queue bound also bounds PR worker goroutines and held PR file locks.
+	outstanding int
+	// capacityFreed is closed (and replaced) whenever a queue slot frees up
+	// so a dispatcher deferred by a full queue can wait for capacity instead
+	// of sleeping blindly.
+	capacityFreed chan struct{}
+	wg            sync.WaitGroup
+	workers       atomic.Int64
 
 	cursorMu        sync.Mutex
 	cursorStreamKey string
@@ -60,8 +74,50 @@ func newScheduler(concurrency int) *scheduler {
 		maxQueuedPerPR: defaultMaxQueuedPerPR,
 		maxTotalQueued: defaultMaxTotalQueued,
 		prQueues:       make(map[string]*prQueue),
+		capacityFreed:  make(chan struct{}),
 		activeDirs:     make(map[string]int),
 	}
+}
+
+// capacityWait returns a channel that is closed the next time queue capacity
+// frees up. Callers must obtain it BEFORE attempting admission so a slot freed
+// between the failed attempt and the wait is never missed.
+func (s *scheduler) capacityWait() <-chan struct{} {
+	s.prQueueMu.Lock()
+	defer s.prQueueMu.Unlock()
+	return s.capacityFreed
+}
+
+// signalCapacityLocked wakes every capacityWait waiter. Callers hold prQueueMu.
+func (s *scheduler) signalCapacityLocked() {
+	close(s.capacityFreed)
+	s.capacityFreed = make(chan struct{})
+}
+
+// startTracker returns a single-use markStarted func that releases one
+// outstanding slot. It is safe to call more than once (and from a deferred
+// call during a panic); only the first call decrements.
+func (s *scheduler) startTracker(d *Daemon) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.prQueueMu.Lock()
+			s.outstanding--
+			depth := s.outstanding
+			s.signalCapacityLocked()
+			s.prQueueMu.Unlock()
+			if d != nil {
+				d.metrics.SetReviewQueueDepth(depth)
+			}
+		})
+	}
+}
+
+// queueDepth reports the number of admitted jobs that have not started yet.
+func (s *scheduler) queueDepth() int {
+	s.prQueueMu.Lock()
+	defer s.prQueueMu.Unlock()
+	return s.outstanding
 }
 
 func (s *scheduler) resetStream(streamKey string) {
@@ -126,7 +182,7 @@ func (s *scheduler) finishBatchUnit(d *Daemon, entry *cursorBatch, aborted bool)
 	)
 	for len(s.cursorQueue) > 0 {
 		head := s.cursorQueue[0]
-		if head.pending > 0 || head.aborted {
+		if !head.completed() {
 			break
 		}
 		commitCursor = head.cursor
@@ -134,13 +190,17 @@ func (s *scheduler) finishBatchUnit(d *Daemon, entry *cursorBatch, aborted bool)
 		s.cursorQueue[0] = nil
 		s.cursorQueue = s.cursorQueue[1:]
 	}
+	s.coalesceCompletedLocked()
 	if len(s.cursorQueue) == 0 {
 		s.cursorQueue = nil
 	}
 	s.cursorMu.Unlock()
 
 	if commitCursor > 0 && streamKey != "" && d != nil && d.store != nil {
-		if err := d.store.SaveCursor(context.Background(), streamKey, commitCursor, commitWitnessed); err != nil {
+		saveCtx, cancel := d.cleanupContext(cleanupTimeout)
+		err := d.store.SaveCursor(saveCtx, streamKey, commitCursor, commitWitnessed)
+		cancel()
+		if err != nil {
 			if d.logger != nil {
 				d.logger.Warn("failed to save jetstream cursor", "stream_key", streamKey, "cursor", commitCursor, "err", err)
 			}
@@ -150,10 +210,38 @@ func (s *scheduler) finishBatchUnit(d *Daemon, entry *cursorBatch, aborted bool)
 	}
 }
 
+func (b *cursorBatch) completed() bool {
+	return b.pending == 0 && !b.aborted
+}
+
+// coalesceCompletedLocked collapses each run of adjacent completed entries
+// behind a stalled head into its newest entry (keeping the later cursor and
+// witness time). The head itself is incomplete here, so the durable watermark
+// is unchanged, and the queue holds at most one completed entry between any
+// two incomplete ones: len(cursorQueue) <= 2*incomplete + 1. Callers hold cursorMu.
+func (s *scheduler) coalesceCompletedLocked() {
+	if len(s.cursorQueue) < 3 {
+		return
+	}
+	out := s.cursorQueue[:1]
+	for _, entry := range s.cursorQueue[1:] {
+		last := out[len(out)-1]
+		if len(out) > 1 && last.completed() && entry.completed() {
+			out[len(out)-1] = entry
+			continue
+		}
+		out = append(out, entry)
+	}
+	for i := len(out); i < len(s.cursorQueue); i++ {
+		s.cursorQueue[i] = nil
+	}
+	s.cursorQueue = out
+}
+
 func (s *scheduler) canAdmit(ticketURI string) bool {
 	s.prQueueMu.Lock()
 	defer s.prQueueMu.Unlock()
-	if s.totalQueued >= s.maxTotalQueued {
+	if s.outstanding >= s.maxTotalQueued {
 		return false
 	}
 	if q, ok := s.prQueues[ticketURI]; ok && len(q.items) >= s.maxQueuedPerPR {
@@ -164,7 +252,7 @@ func (s *scheduler) canAdmit(ticketURI string) bool {
 
 func (s *scheduler) admit(ctx context.Context, d *Daemon, job reviewJob, batch *cursorBatch) bool {
 	s.prQueueMu.Lock()
-	if s.totalQueued >= s.maxTotalQueued {
+	if s.outstanding >= s.maxTotalQueued {
 		s.prQueueMu.Unlock()
 		return false
 	}
@@ -178,9 +266,9 @@ func (s *scheduler) admit(ctx context.Context, d *Daemon, job reviewJob, batch *
 		s.prQueues[job.TicketURI] = q
 	}
 	batchEntry := s.retainBatchJob(batch)
-	s.wg.Add(1)
-	s.totalQueued++
-	depth := s.totalQueued
+	s.addWorker()
+	s.outstanding++
+	depth := s.outstanding
 	q.items = append(q.items, queuedJob{
 		ctx:        ctx,
 		job:        job,
@@ -213,19 +301,32 @@ func (s *scheduler) runPRQueue(d *Daemon, ticketURI string, q *prQueue) {
 		item := q.items[0]
 		q.items[0] = queuedJob{}
 		q.items = q.items[1:]
-		s.totalQueued--
-		depth := s.totalQueued
+		// Dequeuing frees per-PR capacity (but not global capacity; the job
+		// stays outstanding until processQueuedJob calls markStarted).
+		s.signalCapacityLocked()
 		s.prQueueMu.Unlock()
 
-		if d != nil {
-			d.metrics.SetReviewQueueDepth(depth)
-		}
-		d.processQueuedJob(item)
+		d.processQueuedJob(item, s.startTracker(d))
 	}
 }
 
 func (s *scheduler) wait() {
 	s.wg.Wait()
+}
+
+func (s *scheduler) addWorker() {
+	s.wg.Add(1)
+	s.workers.Add(1)
+}
+
+func (s *scheduler) workerDone() {
+	s.workers.Add(-1)
+	s.wg.Done()
+}
+
+// activeWorkers reports admitted jobs that have not finished processing.
+func (s *scheduler) activeWorkers() int64 {
+	return s.workers.Load()
 }
 
 func (s *scheduler) markActiveDir(dir string) func() {

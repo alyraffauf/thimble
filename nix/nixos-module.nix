@@ -34,6 +34,36 @@
     ++ lib.optional (cfg.codexAuthFile != null) "THIMBLE_CODEX_AUTH_FILE=%S/thimble/auth/codex.json"
     ++ lib.optional (cfg.jetstreamApiKeyFile != null) "THIMBLE_JETSTREAM_API_KEY_FILE=%d/jetstream-api-key";
 
+  # Parse a Go duration string into whole seconds. Supports integer h/m/s
+  # components in canonical order ("45s", "2m", "1m30s", "1h", "0"); anything
+  # else Go accepts (fractions like "1.5m", sub-second units like "500ms",
+  # signs, reordered units) throws, because a silently wrong stop timeout lets
+  # systemd SIGKILL reviews the daemon is still draining.
+  goDurationSeconds = field: value: let
+    parts = builtins.match "(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?" value;
+    part = i: let
+      digits = builtins.elemAt parts i;
+    in
+      if digits == null
+      then 0
+      else lib.toIntBase10 digits;
+  in
+    if !builtins.isString value
+    then throw "services.thimble: ${field} must be a Go duration string such as \"45s\", got ${builtins.typeOf value}"
+    else if value == "0"
+    then 0
+    else if value == "" || parts == null
+    then throw "services.thimble: ${field} = \"${value}\" is not supported; use integer h/m/s components such as \"45s\", \"2m\" or \"1m30s\""
+    else 3600 * part 1 + 60 * part 3 + part 5;
+
+  # systemd must outlast the daemon's whole shutdown sequence before it
+  # escalates to SIGKILL: the in-flight review drain (daemon.shutdown_timeout,
+  # default 45s, matching internal/config), up to 10s for cancelled reviews to
+  # unwind, 5s for the health server to shut down, plus 15s of margin.
+  # With the default this is 45 + 10 + 5 + 15 = 75 seconds.
+  shutdownTimeoutSec = goDurationSeconds "settings.daemon.shutdown_timeout" (cfg.settings.daemon.shutdown_timeout or "45s");
+  timeoutStopSec = shutdownTimeoutSec + 10 + 5 + 15;
+
   serviceEnv = lib.optionalAttrs (cfg.account != null) {
     THIMBLE_ACCOUNT = cfg.account;
   };
@@ -191,7 +221,14 @@ in {
         );
         Restart = "on-failure";
         RestartSec = "5s";
-        TimeoutStopSec = "60s";
+        # SIGTERM only the main daemon so it can drain; review subprocesses
+        # (git, ripgrep) keep running until it cancels them, and anything left
+        # at TimeoutStopSec gets SIGKILL.
+        KillMode = "mixed";
+        # Derived from settings.daemon.shutdown_timeout; see timeoutStopSec.
+        # A THIMBLE_DAEMON_SHUTDOWN_TIMEOUT set via environmentFile is not
+        # seen here, so set the value in settings instead.
+        TimeoutStopSec = timeoutStopSec;
 
         StateDirectory = "thimble";
         StateDirectoryMode = "0750";
