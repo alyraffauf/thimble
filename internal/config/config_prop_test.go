@@ -198,8 +198,9 @@ func genValidConfig(t *rapid.T) Config {
 			IgnoreAuthors: genDIDSlice(t, "ignore_authors", 0),
 		},
 		Triggers: TriggersConfig{
-			OnNewPR:    rapid.Bool().Draw(t, "on_new_pr"),
-			OnNewPatch: rapid.Bool().Draw(t, "on_new_patch"),
+			OnNewPR:            rapid.Bool().Draw(t, "on_new_pr"),
+			OnNewPatch:         rapid.Bool().Draw(t, "on_new_patch"),
+			PlaceholderComment: rapid.Bool().Draw(t, "placeholder_comment"),
 		},
 		Mentions: MentionsConfig{
 			Enabled:        mentionsEnabled,
@@ -707,6 +708,7 @@ func renderConfigTOML(c Config) string {
 	fmt.Fprintf(&b, "\n[triggers]\n")
 	fmt.Fprintf(&b, "on_new_pr = %t\n", c.Triggers.OnNewPR)
 	fmt.Fprintf(&b, "on_new_patch = %t\n", c.Triggers.OnNewPatch)
+	fmt.Fprintf(&b, "placeholder_comment = %t\n", c.Triggers.PlaceholderComment)
 
 	fmt.Fprintf(&b, "\n[mentions]\n")
 	fmt.Fprintf(&b, "enabled = %t\n", c.Mentions.Enabled)

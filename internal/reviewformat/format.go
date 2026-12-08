@@ -80,6 +80,44 @@ func FormatStructured(renderedBody string, meta Meta) string {
 	return formatWithHeader(strings.TrimSpace(renderedBody), meta, meta.Verdict)
 }
 
+// FormatPlaceholder renders the initial in-progress comment posted before a
+// review or walkthrough completes, using the same provenance header that the
+// final in-place edit will carry.
+func FormatPlaceholder(meta Meta, walkthrough bool) string {
+	shortHead := shortSHA(meta.HeadOID)
+	var body string
+	switch {
+	case walkthrough && shortHead != "":
+		body = fmt.Sprintf("_Generating walkthrough for commit %s... This comment will update in place when finished._", inlineCode(shortHead))
+	case walkthrough:
+		body = "_Generating walkthrough... This comment will update in place when finished._"
+	case shortHead != "":
+		body = fmt.Sprintf("_Reviewing commit %s... This comment will update in place when finished._", inlineCode(shortHead))
+	default:
+		body = "_Reviewing pull request... This comment will update in place when finished._"
+	}
+	return buildHeader(meta) + "\n\n" + body
+}
+
+// FormatFailure renders the terminal comment body written in place when a job
+// that posted a placeholder fails before submitting its review or walkthrough.
+func FormatFailure(meta Meta, walkthrough bool, reason string) string {
+	subject := "Review"
+	command := "review"
+	if walkthrough {
+		subject = "Walkthrough"
+		command = "walkthrough"
+	}
+	cleanReason := sanitizeInline(reason)
+	var body string
+	if cleanReason != "" {
+		body = fmt.Sprintf("_%s did not complete (%s). Mention me with %s to retry._", subject, cleanReason, inlineCode(command))
+	} else {
+		body = fmt.Sprintf("_%s did not complete. Mention me with %s to retry._", subject, inlineCode(command))
+	}
+	return buildHeader(meta) + "\n\n" + body
+}
+
 func formatWithHeader(body string, meta Meta, verdict Verdict) string {
 	if body == "" {
 		body = "_No review findings reported._"

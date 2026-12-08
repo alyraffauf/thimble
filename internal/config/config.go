@@ -111,10 +111,12 @@ type ScopeConfig struct {
 	IgnoreAuthors []string `mapstructure:"ignore_authors" toml:"ignore_authors"`
 }
 
-// TriggersConfig controls which automatic PR lifecycle events start a review.
+// TriggersConfig controls which automatic PR lifecycle events start a review
+// and whether thimble posts an in-progress placeholder comment while working.
 type TriggersConfig struct {
-	OnNewPR    bool `mapstructure:"on_new_pr" toml:"on_new_pr"`
-	OnNewPatch bool `mapstructure:"on_new_patch" toml:"on_new_patch"`
+	OnNewPR            bool `mapstructure:"on_new_pr" toml:"on_new_pr"`
+	OnNewPatch         bool `mapstructure:"on_new_patch" toml:"on_new_patch"`
+	PlaceholderComment bool `mapstructure:"placeholder_comment" toml:"placeholder_comment"`
 }
 
 // MentionsConfig controls @mention invocation in PR bodies and comments.
@@ -185,8 +187,9 @@ func DefaultConfig() Config {
 			Timeout:    30 * time.Second,
 		},
 		Triggers: TriggersConfig{
-			OnNewPR:    true,
-			OnNewPatch: false,
+			OnNewPR:            true,
+			OnNewPatch:         false,
+			PlaceholderComment: true,
 		},
 		Mentions: MentionsConfig{
 			Enabled:        true,

@@ -146,7 +146,7 @@ func New(version string) *Metrics {
 		commentsPosted: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "thimble",
 			Name:      "comments_posted_total",
-			Help:      "Total PR comments written to Tangled by action (created, updated, pause_confirmation).",
+			Help:      "Total PR comments written to Tangled by action (created, updated, placeholder, placeholder_failed, pause_confirmation).",
 		}, []string{"action"}),
 		llmTokens: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "thimble",
@@ -430,7 +430,7 @@ func (m *Metrics) IncReviewSessionResumed(provider, model string) {
 }
 
 // IncCommentPosted increments the counter of Tangled comments posted by action
-// ("created", "updated", or "pause_confirmation").
+// ("created", "updated", "placeholder", "placeholder_failed", or "pause_confirmation").
 func (m *Metrics) IncCommentPosted(action string) {
 	if m == nil {
 		return

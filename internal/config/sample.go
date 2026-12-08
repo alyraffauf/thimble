@@ -49,6 +49,7 @@ ignore_authors = []
 [triggers]
 on_new_pr = true
 on_new_patch = false
+placeholder_comment = true
 
 [mentions]
 enabled = true

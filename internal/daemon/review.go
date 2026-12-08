@@ -169,7 +169,7 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 	start := time.Now()
 	trigger := jobTriggerLabel(job)
 
-	res, err := d.executeJob(ctx, job)
+	res, err := d.executeJob(ctx, job, persistEvent)
 	if err != nil {
 		if persistEvent {
 			d.failEvent(ctx, job.EventKey, err)
@@ -287,7 +287,7 @@ func (d *Daemon) deliverPauseConfirmation(ctx context.Context, p *pauseAction) {
 	}
 }
 
-func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, error) {
+func (d *Daemon) executeJob(ctx context.Context, job reviewJob, persistEvent bool) (jobResult, error) {
 	view, skip, err := d.fetchAndValidateTicketForJob(ctx, job)
 	if err != nil {
 		return jobResult{}, err
@@ -341,6 +341,8 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 	}
 	defer cleanupWorkspace()
 
+	placeholder := d.postPlaceholderComment(ctx, job, view, repoTarget, prepared.HeadOID, persistEvent)
+
 	runnerKey := d.reviewRunnerKey()
 	resumeID := resolveResumeSessionID(d.cfg.Agent.ResumeSessions, job, prevSession, runnerKey, prepared.Dir)
 	triggerActor := d.resolveTriggerActorHandle(ctx, job.TriggerActor)
@@ -351,36 +353,46 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 	failingCI := d.collectFailingCI(ctx, repoTarget, prepared.HeadOID, wsReq.SourceBranch, wsReq.TargetBranch)
 	staticAnalysis := d.runStaticAnalysis(ctx, job, prepared)
 
-	reviewReq := buildReviewRequest(job, view, prepared, prevSession, repoTarget, resumeID, diffBaseURL)
+	placeholderRkey, placeholderURI := "", ""
+	if placeholder != nil {
+		placeholderRkey = placeholder.rkey
+		placeholderURI = placeholder.uri
+	}
+
+	reviewReq := buildReviewRequest(job, view, prepared, repoTarget, resumeID, diffBaseURL, placeholderRkey)
 	reviewReq.CleanupContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
 		return d.cleanupContext(ctx, timeout)
 	}
 	reviewReq.BuildPrompt = d.makeReviewPromptBuilder(ctx, promptBuildContext{
-		job:             job,
-		view:            view,
-		wsReq:           wsReq,
-		patchInfo:       patchInfo,
-		prepared:        prepared,
-		prevSession:     prevSession,
-		repoTarget:      repoTarget,
-		diffBaseURL:     diffBaseURL,
-		title:           title,
-		body:            body,
-		triggerActor:    triggerActor,
-		linkedIssues:    linkedIssues,
-		failingCI:       failingCI,
-		staticAnalysis:  staticAnalysis,
-		skipWalkthrough: reviewReq.SkipWalkthrough,
-		updatingSummary: reviewReq.UpdateSummaryRkey != "",
+		job:                job,
+		view:               view,
+		wsReq:              wsReq,
+		patchInfo:          patchInfo,
+		prepared:           prepared,
+		prevSession:        prevSession,
+		repoTarget:         repoTarget,
+		diffBaseURL:        diffBaseURL,
+		title:              title,
+		body:               body,
+		triggerActor:       triggerActor,
+		linkedIssues:       linkedIssues,
+		failingCI:          failingCI,
+		staticAnalysis:     staticAnalysis,
+		skipWalkthrough:    reviewReq.SkipWalkthrough,
+		excludeCommentURI:  placeholderURI,
+		excludeCommentRkey: placeholderRkey,
 	})
 
 	res, err := d.runner.RunReview(ctx, reviewReq)
 	d.recordReviewSessionMetrics(res)
 	if err != nil {
+		d.updatePlaceholderOnFailure(ctx, job, view, repoTarget, placeholder, err)
 		return jobResult{}, fmt.Errorf("run review: %w", err)
 	}
 	if len(res.PostedComments) == 0 {
-		return jobResult{}, fmt.Errorf("review finished without posting a comment: %w", agent.ErrNoSubmission)
+		noSubErr := fmt.Errorf("review finished without posting a comment: %w", agent.ErrNoSubmission)
+		d.updatePlaceholderOnFailure(ctx, job, view, repoTarget, placeholder, noSubErr)
+		return jobResult{}, noSubErr
 	}
 
 	d.recordPostedComments(job, staticAnalysis, res)
@@ -600,22 +612,23 @@ func (d *Daemon) resolveTriggerActorHandle(ctx context.Context, triggerActor str
 }
 
 type promptBuildContext struct {
-	job             reviewJob
-	view            *tangled.TrackDefs_TicketViewDetailed
-	wsReq           workspace.Request
-	patchInfo       tangledclient.PatchInfo
-	prepared        workspace.Prepared
-	prevSession     store.PRSession
-	repoTarget      string
-	diffBaseURL     string
-	title           string
-	body            string
-	triggerActor    string
-	linkedIssues    []prompt.LinkedIssueContext
-	failingCI       []prompt.FailingWorkflowContext
-	staticAnalysis  checks.Report
-	skipWalkthrough bool
-	updatingSummary bool
+	job                reviewJob
+	view               *tangled.TrackDefs_TicketViewDetailed
+	wsReq              workspace.Request
+	patchInfo          tangledclient.PatchInfo
+	prepared           workspace.Prepared
+	prevSession        store.PRSession
+	repoTarget         string
+	diffBaseURL        string
+	title              string
+	body               string
+	triggerActor       string
+	linkedIssues       []prompt.LinkedIssueContext
+	failingCI          []prompt.FailingWorkflowContext
+	staticAnalysis     checks.Report
+	skipWalkthrough    bool
+	excludeCommentURI  string
+	excludeCommentRkey string
 }
 
 func (d *Daemon) makeReviewPromptBuilder(ctx context.Context, p promptBuildContext) func(bool) string {
@@ -625,6 +638,9 @@ func (d *Daemon) makeReviewPromptBuilder(ctx context.Context, p promptBuildConte
 			if priorComments, cerr := d.tangled.ListComments(ctx, p.job.TicketURI, 50); cerr == nil {
 				promptComments = make([]prompt.Comment, 0, len(priorComments))
 				for _, c := range priorComments {
+					if matchesExcludedComment(c, p.excludeCommentURI, p.excludeCommentRkey) {
+						continue
+					}
 					promptComments = append(promptComments, prompt.Comment{
 						EditorDID: c.EditorDID,
 						Body:      c.Body,
@@ -668,7 +684,6 @@ func (d *Daemon) makeReviewPromptBuilder(ctx context.Context, p promptBuildConte
 			FailingCI:            p.failingCI,
 			StaticAnalysis:       p.staticAnalysis,
 			SkipWalkthrough:      p.skipWalkthrough,
-			UpdatingSummary:      p.updatingSummary,
 			TriggerActor:         p.triggerActor,
 			PriorComments:        promptComments,
 			ResumedSession:       resumed,

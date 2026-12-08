@@ -57,6 +57,7 @@ func registerDefaults(v *viper.Viper) {
 
 	v.SetDefault("triggers.on_new_pr", def.Triggers.OnNewPR)
 	v.SetDefault("triggers.on_new_patch", def.Triggers.OnNewPatch)
+	v.SetDefault("triggers.placeholder_comment", def.Triggers.PlaceholderComment)
 
 	v.SetDefault("mentions.enabled", def.Mentions.Enabled)
 	v.SetDefault("mentions.accounts", []string{})

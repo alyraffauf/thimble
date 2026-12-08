@@ -43,6 +43,8 @@ When reviewing a patch round, `thimble` passes the pull request's Tangled diff U
 
 Every review comment starts with a blockquote header showing the model, reasoning effort (when set), and short commit SHA, and ends with one of four verdicts: `Mergeable as-is`, `Mergeable with fixes`, `Needs changes`, or `Do not merge`.
 
+When `triggers.placeholder_comment` is enabled (the default) and the active auth session can call `com.atproto.repo.putRecord`, `thimble` posts an in-progress placeholder comment once a job passes its skip checks, then edits that comment in place with the finished review or walkthrough (or a short failure notice if the run does not complete). Each review run posts its own comment and leaves earlier review comments untouched.
+
 ## Static analysis
 
 Before each full review, `thimble` runs a fixed set of static analyzers on the files the pull request changed and includes their findings in the agent prompt. The agent treats those findings as leads to verify and cites the tool and rule for any finding it keeps.

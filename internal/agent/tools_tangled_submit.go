@@ -319,21 +319,21 @@ func (tb *tangledSubmitToolbox) buildCommentOptions() (tangledclient.CommentOpti
 	if (replyURI != "" || replyCID != "") && (replyURI == "" || replyCID == "") {
 		return tangledclient.CommentOptions{}, errors.New("session context has incomplete replyTo reference")
 	}
-	if replyURI != "" && updateRkey != "" {
-		return tangledclient.CommentOptions{}, errors.New("session context cannot specify both ReplyToURI and UpdateSummaryRkey")
-	}
 
 	opts := tangledclient.CommentOptions{
 		ExpectedRepoDID: tb.sessionCtx.AllowedRepoDID,
 		TicketURI:       tb.sessionCtx.TicketURI,
 		TicketCID:       tb.sessionCtx.TicketCID,
-		ReplyToURI:      replyURI,
-		ReplyToCID:      replyCID,
-		UpdateRkey:      updateRkey,
 	}
-	if updateRkey == "" {
-		opts.CreateRkey = tb.sub.createRkey
+	if updateRkey != "" {
+		// putRecord preserves replyTo from the existing comment record;
+		// ReplyToURI/ReplyToCID stay on SessionContext for fallback creation.
+		opts.UpdateRkey = updateRkey
+		return opts, nil
 	}
+	opts.ReplyToURI = replyURI
+	opts.ReplyToCID = replyCID
+	opts.CreateRkey = tb.sub.createRkey
 	return opts, nil
 }
 
@@ -345,15 +345,21 @@ func (tb *tangledSubmitToolbox) postCommentWithFallback(
 	created, err := tb.writer.CommentOnPullRequest(ctx, repo, rkey, formatted, opts)
 	if err != nil && opts.UpdateRkey != "" && errors.Is(err, tangledclient.ErrSummaryUpdateUnavailable) {
 		// Only fall back to creating a new comment on a definite non-committed
-		// rejection (missing putRecord OAuth scope, deleted summary record, or
+		// rejection (missing putRecord OAuth scope, deleted target record, or
 		// 4xx knot rejection), never on an ambiguous network/timeout error.
 		fallbackOpts := opts
 		fallbackOpts.UpdateRkey = ""
-		fallbackOpts.CreateRkey = tb.sub.createRkey
+		fallbackOpts.ReplyToURI = strings.TrimSpace(tb.sessionCtx.ReplyToURI)
+		fallbackOpts.ReplyToCID = strings.TrimSpace(tb.sessionCtx.ReplyToCID)
+		if tb.sub.createRkey != opts.UpdateRkey {
+			fallbackOpts.CreateRkey = tb.sub.createRkey
+		} else {
+			fallbackOpts.CreateRkey = ""
+		}
 		var fallbackErr error
 		created, fallbackErr = tb.writer.CommentOnPullRequest(ctx, repo, rkey, formatted, fallbackOpts)
 		if fallbackErr == nil {
-			created.Warnings = append(created.Warnings, fmt.Sprintf("in-place summary update unavailable (%v); posted new comment instead", err))
+			created.Warnings = append(created.Warnings, fmt.Sprintf("in-place comment update unavailable (%v); posted new comment instead", err))
 			return created, nil
 		}
 		return nil, fallbackErr

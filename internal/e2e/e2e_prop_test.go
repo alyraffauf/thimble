@@ -1048,6 +1048,7 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		nonTrivialDiff := rapid.Bool().Draw(rt, "non_trivial_diff")
 		pdsOutageRound1 := rapid.Bool().Draw(rt, "pds_outage_r1")
 		hasRound2Patch := rapid.Bool().Draw(rt, "has_round2")
+		placeholderEnabled := rapid.Bool().Draw(rt, "placeholder_comment")
 
 		ticketRkey := fmt.Sprintf("3lf4e2e%05d", iter)
 		ticketURI := fmt.Sprintf("at://%s/%s/%s", e2eRepoDID, lex.CollectionTicket, ticketRkey)
@@ -1093,6 +1094,7 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 				Validator:     val,
 				Provider:      llm.NewAnthropicProvider("test-anthropic-key", anthropic.srv.URL, httpClient),
 				Configure: func(cfg *config.Config) {
+					cfg.Triggers.PlaceholderComment = placeholderEnabled
 					cfg.Agent.Provider = config.ProviderAnthropic
 					cfg.Agent.Model = "claude-e2e-test"
 					cfg.Agent.MaxTurns = 6
@@ -1142,10 +1144,18 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			return getErr == nil && sess.LastReviewedHeadOID == head1OID
 		})
 
-		creates, puts, comments := knot.stats()
-		if creates != 1 || puts != 0 || len(comments) != 1 {
-			rt.Fatalf("after round 1: creates=%d puts=%d len=%d, want 1/0/1", creates, puts, len(comments))
+		wantPutsR1 := 0
+		wantAttestR1 := 1
+		if placeholderEnabled {
+			wantPutsR1 = 1
+			wantAttestR1 = 2
 		}
+		creates, puts, comments := knot.stats()
+		if creates != 1 || puts != wantPutsR1 || len(comments) != 1 {
+			rt.Fatalf("after round 1 (placeholder=%v): creates=%d puts=%d len=%d, want 1/%d/1", placeholderEnabled, creates, puts, len(comments), wantPutsR1)
+		}
+		round1CommentRkey := comments[0].Rkey
+		round1CommentBody := extractCommentBody(comments[0].Value)
 		// Verify the review ran inside the worktree at checkoutDir.
 		if present, missing := anthropic.checkoutObservations(); present == 0 || len(missing) != 0 {
 			rt.Fatalf("round 1: checkout %s present on %d LLM requests, missing on %v; want present on all", checkoutDir, present, missing)
@@ -1174,20 +1184,20 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			if pendErr != nil {
 				rt.Fatalf("attQ1.Pending: %v", pendErr)
 			}
-			if len(pending) != 1 {
-				rt.Fatalf("expected 1 queued attestation during PDS outage, got %d", len(pending))
+			if len(pending) != wantAttestR1 {
+				rt.Fatalf("expected %d queued attestations during PDS outage, got %d", wantAttestR1, len(pending))
 			}
 			if got := pds.attestationCount(); got != 0 {
 				rt.Fatalf("expected 0 PDS attestations during outage, got %d", got)
 			}
-			// Recover PDS and drain queued attestation.
+			// Recover PDS and drain queued attestations.
 			pds.outage.Store(false)
 			retried, remaining, _, retryErr := tc1.RetryPendingAttestations(context.Background())
 			if retryErr != nil {
 				rt.Fatalf("RetryPendingAttestations: %v", retryErr)
 			}
-			if retried != 1 || remaining != 0 {
-				rt.Fatalf("RetryPendingAttestations retried=%d remaining=%d, want 1/0", retried, remaining)
+			if retried != wantAttestR1 || remaining != 0 {
+				rt.Fatalf("RetryPendingAttestations retried=%d remaining=%d, want %d/0", retried, remaining, wantAttestR1)
 			}
 			pendingAfter, _, afterErr := attQ1.Pending(e2eBotDID)
 			if afterErr != nil {
@@ -1196,12 +1206,12 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			if len(pendingAfter) != 0 {
 				rt.Fatalf("expected 0 pending attestations after retry, got %d", len(pendingAfter))
 			}
-			if got := pds.attestationCount(); got != 1 {
-				rt.Fatalf("expected 1 PDS attestation after retry, got %d", got)
+			if got := pds.attestationCount(); got != wantAttestR1 {
+				rt.Fatalf("expected %d PDS attestations after retry, got %d", wantAttestR1, got)
 			}
 		} else {
-			if got := pds.attestationCount(); got != 1 {
-				rt.Fatalf("expected 1 PDS attestation when healthy, got %d", got)
+			if got := pds.attestationCount(); got != wantAttestR1 {
+				rt.Fatalf("expected %d PDS attestations when healthy, got %d", wantAttestR1, got)
 			}
 		}
 
@@ -1230,14 +1240,27 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			}
 			publishPatch(lastSeq)
 
-			waitUntil(rt, 8*time.Second, "round-2 in-place update completion", func() bool {
+			waitUntil(rt, 8*time.Second, "round-2 review completion", func() bool {
 				sess, getErr := st1.GetPRSession(context.Background(), ticketURI)
 				return getErr == nil && sess.LastReviewedHeadOID == head2OID
 			})
 
+			wantPutsR2 := 0
+			if placeholderEnabled {
+				wantPutsR2 = 2
+			}
 			creates2, puts2, comments2 := knot.stats()
-			if creates2 != 1 || puts2 != 1 || len(comments2) != 1 {
-				rt.Fatalf("after round 2: creates=%d puts=%d len=%d, want 1/1/1 (in-place update)", creates2, puts2, len(comments2))
+			if creates2 != 2 || puts2 != wantPutsR2 || len(comments2) != 2 {
+				rt.Fatalf("after round 2 (placeholder=%v): creates=%d puts=%d len=%d, want 2/%d/2", placeholderEnabled, creates2, puts2, len(comments2), wantPutsR2)
+			}
+			foundR1Unchanged := false
+			for _, c := range comments2 {
+				if c.Rkey == round1CommentRkey && extractCommentBody(c.Value) == round1CommentBody {
+					foundR1Unchanged = true
+				}
+			}
+			if !foundR1Unchanged {
+				rt.Fatalf("round 1 comment %q was modified or missing after round 2", round1CommentRkey)
 			}
 			reads2 := anthropic.readOutputs()
 			if len(reads2) < 2 || !strings.Contains(reads2[len(reads2)-1], token2) {
@@ -1314,12 +1337,17 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		}
 		// Replay after restart MUST NOT create duplicate comments.
 		finalCreates, finalPuts, finalComments := knot.stats()
-		wantPuts := 0
+		wantFinalCreates := 1
 		if hasRound2Patch {
-			wantPuts = 1
+			wantFinalCreates = 2
 		}
-		if finalCreates != 1 || finalPuts != wantPuts || len(finalComments) != 1 {
-			rt.Fatalf("after restart replay: creates=%d puts=%d len=%d, want 1/%d/1", finalCreates, finalPuts, len(finalComments), wantPuts)
+		wantFinalPuts := 0
+		if placeholderEnabled {
+			wantFinalPuts = wantFinalCreates
+		}
+		if finalCreates != wantFinalCreates || finalPuts != wantFinalPuts || len(finalComments) != wantFinalCreates {
+			rt.Fatalf("after restart replay (placeholder=%v): creates=%d puts=%d len=%d, want %d/%d/%d",
+				placeholderEnabled, finalCreates, finalPuts, len(finalComments), wantFinalCreates, wantFinalPuts, wantFinalCreates)
 		}
 		if got := anthropic.requests(); got != llmRequestsBefore {
 			rt.Fatalf("replayed commits triggered %d new LLM requests, want 0", got-llmRequestsBefore)

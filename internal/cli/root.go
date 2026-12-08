@@ -117,12 +117,14 @@ func newDaemonCmd(v *viper.Viper, loadCfg func() (*config.Config, error), opts O
 	cmd.Flags().StringVar(&modelOverride, "model", "", "Review model override")
 	cmd.Flags().Bool("on-new-pr", true, "Trigger automatic reviews on newly opened PRs")
 	cmd.Flags().Bool("on-new-patch", false, "Trigger automatic reviews on new patch rounds")
+	cmd.Flags().Bool("placeholder-comment", true, "Post an in-progress placeholder comment and edit it in place when finished")
 
 	_ = v.BindPFlag("daemon.concurrency", cmd.Flags().Lookup("concurrency"))
 	_ = v.BindPFlag("daemon.health_addr", cmd.Flags().Lookup("health-addr"))
 	_ = v.BindPFlag("jetstream.host", cmd.Flags().Lookup("jetstream-host"))
 	_ = v.BindPFlag("triggers.on_new_pr", cmd.Flags().Lookup("on-new-pr"))
 	_ = v.BindPFlag("triggers.on_new_patch", cmd.Flags().Lookup("on-new-patch"))
+	_ = v.BindPFlag("triggers.placeholder_comment", cmd.Flags().Lookup("placeholder-comment"))
 
 	return cmd
 }

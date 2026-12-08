@@ -66,10 +66,11 @@ Every field in `[scope]` requires immutable ATProto DIDs (`did:plc:...` or `did:
 
 ### `[triggers]`
 
-| Key            | Default | Description                                                |
-| -------------- | ------- | ---------------------------------------------------------- |
-| `on_new_pr`    | `true`  | Start a review automatically when a matching PR is opened. |
-| `on_new_patch` | `false` | Start a review automatically on each new patch round.      |
+| Key                   | Default | Description                                                                                                                |
+| --------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `on_new_pr`           | `true`  | Start a review automatically when a matching PR is opened.                                                                 |
+| `on_new_patch`        | `false` | Start a review automatically on each new patch round.                                                                      |
+| `placeholder_comment` | `true`  | Post an in-progress placeholder comment when a job starts and edit it in place with the final review (requires putRecord). |
 
 ### `[mentions]`
 

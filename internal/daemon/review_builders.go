@@ -98,7 +98,9 @@ func isWalkthroughJob(job reviewJob) bool {
 // buildReviewRequest assembles the runner request from already-fetched inputs.
 // The caller sets BuildPrompt, which stays a lazily invoked callback because
 // it fetches prior comments only for fresh (non-resumed) sessions.
-func buildReviewRequest(job reviewJob, view *tangled.TrackDefs_TicketViewDetailed, prepared workspace.Prepared, prevSession store.PRSession, repoTarget, resumeID, diffBaseURL string) agent.ReviewRequest {
+// When placeholderRkey is non-empty, the agent's submission updates that
+// placeholder comment in place via putRecord.
+func buildReviewRequest(job reviewJob, view *tangled.TrackDefs_TicketViewDetailed, prepared workspace.Prepared, repoTarget, resumeID, diffBaseURL, placeholderRkey string) agent.ReviewRequest {
 	repoDID := ""
 	if view.Repo != nil {
 		repoDID = view.Repo.Did
@@ -114,11 +116,6 @@ func buildReviewRequest(job reviewJob, view *tangled.TrackDefs_TicketViewDetaile
 		strings.TrimSpace(job.TriggerCommentCID) != "" {
 		replyToURI = strings.TrimSpace(job.TriggerCommentURI)
 		replyToCID = strings.TrimSpace(job.TriggerCommentCID)
-	}
-
-	updateSummaryRkey := ""
-	if job.Trigger == scope.TriggerNewPatch {
-		updateSummaryRkey = strings.TrimSpace(prevSession.SummaryCommentRkey)
 	}
 
 	walkthrough := isWalkthroughJob(job)
@@ -143,7 +140,7 @@ func buildReviewRequest(job reviewJob, view *tangled.TrackDefs_TicketViewDetaile
 		ReplyToURI:           replyToURI,
 		ReplyToCID:           replyToCID,
 		CreateRkey:           job.CreateRkey,
-		UpdateSummaryRkey:    updateSummaryRkey,
+		UpdateSummaryRkey:    strings.TrimSpace(placeholderRkey),
 		ReviewMeta: reviewformat.Meta{
 			HeadOID: prepared.HeadOID,
 		},

@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const headSchemaVersion = 5
+const headSchemaVersion = 6
 
 func schemaVersion(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
@@ -171,9 +171,20 @@ func TestMigrationUpgradePreservesLegacyData(t *testing.T) {
 				t.Fatalf("UpsertAgentConversation on upgraded store: %v", err)
 			}
 
+			// New columns on processed_events default to empty and survive fail+reclaim.
+			if rk, uri, gerr := s.GetEventPlaceholder(ctx, "ev-pending"); gerr != nil || rk != "" || uri != "" {
+				t.Fatalf("upgraded ev-pending placeholder = (%q, %q, %v), want empty", rk, uri, gerr)
+			}
+			if err = s.SetEventPlaceholder(ctx, "ev-pending", "3lf4ph001", "at://did:plc:repo1/org.tangled.feed.comment/3lf4ph001"); err != nil {
+				t.Fatalf("SetEventPlaceholder on upgraded store: %v", err)
+			}
+
 			// Maintenance operations on legacy rows.
 			if n, reqErr := s.RequeuePendingEvents(ctx); reqErr != nil || n != 1 {
 				t.Fatalf("RequeuePendingEvents = (%d, %v), want (1, nil)", n, reqErr)
+			}
+			if rk, uri, gerr := s.GetEventPlaceholder(ctx, "ev-pending"); gerr != nil || rk != "3lf4ph001" || uri != "at://did:plc:repo1/org.tangled.feed.comment/3lf4ph001" {
+				t.Fatalf("placeholder lost after RequeuePendingEvents = (%q, %q, %v)", rk, uri, gerr)
 			}
 			cutoff := mustParseRFC3339(t, legacyOffset).Add(time.Nanosecond)
 			stats, err := s.PruneRetention(ctx, cutoff)

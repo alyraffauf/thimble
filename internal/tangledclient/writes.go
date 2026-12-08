@@ -109,6 +109,21 @@ func (c *Client) RetryPendingAttestationsBatch(ctx context.Context, maxItems int
 	return c.attestations.RetryPendingBatch(ctx, c.auth, did.String(), maxItems)
 }
 
+// CanUpdateComments reports whether the active auth session can edit comments
+// in place via com.atproto.repo.putRecord. Pre-upgrade OAuth sessions lacking
+// ScopePutRecord return false so callers can skip posting placeholder comments
+// they would be unable to edit.
+func (c *Client) CanUpdateComments(ctx context.Context) bool {
+	if c.auth == nil {
+		return false
+	}
+	hasScope, isOAuth, err := c.auth.OAuthSessionHasScope(ctx, atpauth.ScopePutRecord)
+	if err == nil && isOAuth && !hasScope {
+		return false
+	}
+	return true
+}
+
 type storedCommentValue struct {
 	Subject *comatproto.RepoStrongRef `json:"subject"`
 	ReplyTo *comatproto.RepoStrongRef `json:"replyTo"`

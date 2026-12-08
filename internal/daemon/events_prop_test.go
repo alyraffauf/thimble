@@ -334,7 +334,13 @@ func (m *daemonEventSM) OpenNewPR(t *rapid.T) {
 	m.expectedRuns++
 	m.lastReviewedOID = m.currentHeadOID
 	m.lastSessionID = fmt.Sprintf("thimble-sess-%d", m.expectedRuns)
-	m.lastSummaryRkey = fmt.Sprintf("3lf4sum%06d", m.expectedRuns)
+	m.mu.Lock()
+	openRun := m.runs[len(m.runs)-1]
+	m.mu.Unlock()
+	if openRun.updateSummaryRkey == "" {
+		t.Fatalf("OpenNewPR review did not receive placeholder UpdateSummaryRkey")
+	}
+	m.lastSummaryRkey = openRun.updateSummaryRkey
 }
 
 func (m *daemonEventSM) CompanionRound1Patch(t *rapid.T) {
@@ -353,12 +359,16 @@ func (m *daemonEventSM) CompanionRound1Patch(t *rapid.T) {
 	if !m.paused && m.lastReviewedOID != m.currentHeadOID {
 		m.expectedRuns++
 		m.lastReviewedOID = m.currentHeadOID
+		m.mu.Lock()
+		lastRun := m.runs[len(m.runs)-1]
+		m.mu.Unlock()
+		if lastRun.updateSummaryRkey == "" {
+			t.Fatalf("new PR review did not receive placeholder UpdateSummaryRkey")
+		}
 		if m.lastSessionID == "" {
 			m.lastSessionID = fmt.Sprintf("thimble-sess-%d", m.expectedRuns)
 		}
-		if m.lastSummaryRkey == "" {
-			m.lastSummaryRkey = fmt.Sprintf("3lf4sum%06d", m.expectedRuns)
-		}
+		m.lastSummaryRkey = lastRun.updateSummaryRkey
 	}
 }
 
@@ -389,22 +399,24 @@ func (m *daemonEventSM) PushNewPatchRound(t *rapid.T) {
 	if !m.paused && m.lastReviewedOID != nextHead {
 		m.expectedRuns++
 		m.lastReviewedOID = nextHead
-		// Verify round-2 patch resumed prior session and passed UpdateSummaryRkey.
+		// Verify round-2 patch resumed prior session and received a fresh
+		// placeholder rkey without overwriting round 1's comment.
 		m.mu.Lock()
 		lastRun := m.runs[len(m.runs)-1]
 		m.mu.Unlock()
 		if prevSess != "" && lastRun.resumeSessionID != prevSess {
 			t.Fatalf("new patch did not resume session: got %q want %q", lastRun.resumeSessionID, prevSess)
 		}
-		if prevSum != "" && lastRun.updateSummaryRkey != prevSum {
-			t.Fatalf("new patch did not set UpdateSummaryRkey: got %q want %q", lastRun.updateSummaryRkey, prevSum)
+		if lastRun.updateSummaryRkey == "" {
+			t.Fatalf("new patch did not receive placeholder UpdateSummaryRkey")
+		}
+		if prevSum != "" && lastRun.updateSummaryRkey == prevSum {
+			t.Fatalf("new patch reused previous round comment rkey %q; want a fresh placeholder comment", prevSum)
 		}
 		if m.lastSessionID == "" {
 			m.lastSessionID = fmt.Sprintf("thimble-sess-%d", m.expectedRuns)
 		}
-		if m.lastSummaryRkey == "" {
-			m.lastSummaryRkey = fmt.Sprintf("3lf4sum%06d", m.expectedRuns)
-		}
+		m.lastSummaryRkey = lastRun.updateSummaryRkey
 	}
 }
 
@@ -557,10 +569,20 @@ func (m *daemonEventSM) Check(t *rapid.T) {
 	}
 
 	m.api.mu.Lock()
-	gotPauses := len(m.api.posted)
+	var gotPauses, gotPlaceholders int
+	for _, p := range m.api.posted {
+		if strings.Contains(p.body, "This comment will update in place when finished.") {
+			gotPlaceholders++
+		} else {
+			gotPauses++
+		}
+	}
 	m.api.mu.Unlock()
 	if gotPauses != m.expectedPauses {
 		t.Fatalf("pause/resume confirmation comments=%d want %d", gotPauses, m.expectedPauses)
+	}
+	if gotPlaceholders != m.expectedRuns {
+		t.Fatalf("placeholder comments=%d want %d", gotPlaceholders, m.expectedRuns)
 	}
 
 	// Worktree cleanup must have run once for every completed review.

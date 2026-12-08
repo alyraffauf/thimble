@@ -440,6 +440,50 @@ func (s *Store) FailEvent(ctx context.Context, eventKey string, cause error) err
 	return nil
 }
 
+// GetEventPlaceholder returns the stored placeholder comment rkey and URI for
+// eventKey, or ErrNotFound if no row exists. Empty strings indicate that no
+// placeholder comment has been recorded for this event.
+func (s *Store) GetEventPlaceholder(ctx context.Context, eventKey string) (rkey, uri string, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT placeholder_rkey, placeholder_uri
+		FROM processed_events
+		WHERE event_key = ?
+	`, eventKey).Scan(&rkey, &uri)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("get event placeholder %q: %w", eventKey, err)
+	}
+	return rkey, uri, nil
+}
+
+// SetEventPlaceholder records the placeholder comment rkey and URI for a
+// pending event so an interrupted job can edit the same comment on replay.
+func (s *Store) SetEventPlaceholder(ctx context.Context, eventKey, rkey, uri string) error {
+	rkey = strings.TrimSpace(rkey)
+	uri = strings.TrimSpace(uri)
+	if rkey == "" {
+		uri = ""
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE processed_events
+		SET placeholder_rkey = ?, placeholder_uri = ?, updated_at = ?
+		WHERE event_key = ? AND status = ?
+	`, rkey, uri, s.timestamp(), eventKey, EventStatusPending)
+	if err != nil {
+		return fmt.Errorf("set event placeholder %q: %w", eventKey, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("set event placeholder %q rows affected: %w", eventKey, err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("set event placeholder %q: %w", eventKey, ErrEventNotPending)
+	}
+	return nil
+}
+
 // RequeuePendingEvents transitions any stale pending events left behind by an
 // unclean shutdown to failed so they can be reclaimed on replay.
 func (s *Store) RequeuePendingEvents(ctx context.Context) (int64, error) {

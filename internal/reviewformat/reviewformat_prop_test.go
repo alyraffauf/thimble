@@ -756,3 +756,47 @@ func TestFormatStripsEmphasizedAndHeadingVerdictRegression(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatPlaceholderAndFailure(t *testing.T) {
+	meta := Meta{
+		ModelID:      "claude-sonnet-4-5",
+		ThoughtLevel: "high",
+		HeadOID:      "a1b2c3d4e5f60708",
+		Verdict:      VerdictDoNotMerge, // must be ignored on placeholder/failure comments
+	}
+
+	phReview := FormatPlaceholder(meta, false)
+	if !strings.Contains(phReview, "> Model: `claude-sonnet-4-5` (`high` effort).") {
+		t.Fatalf("placeholder missing model header:\n%s", phReview)
+	}
+	if !strings.Contains(phReview, "> Commit: `a1b2c3d`.") {
+		t.Fatalf("placeholder missing commit header:\n%s", phReview)
+	}
+	if !strings.Contains(phReview, "Reviewing commit `a1b2c3d`") {
+		t.Fatalf("placeholder missing review notice:\n%s", phReview)
+	}
+	if strings.Contains(strings.ToLower(phReview), "verdict") {
+		t.Fatalf("placeholder must not render a verdict:\n%s", phReview)
+	}
+
+	phWalkthrough := FormatPlaceholder(Meta{ModelID: "claude-sonnet-4-5"}, true)
+	if !strings.Contains(phWalkthrough, "Generating walkthrough...") {
+		t.Fatalf("walkthrough placeholder without commit mismatch:\n%s", phWalkthrough)
+	}
+
+	failReview := FormatFailure(meta, false, "timed out\nwith newline")
+	if !strings.Contains(failReview, "Review did not complete (timed out with newline).") {
+		t.Fatalf("failure review mismatch:\n%s", failReview)
+	}
+	if !strings.Contains(failReview, "Mention me with `review` to retry.") {
+		t.Fatalf("failure review missing retry hint:\n%s", failReview)
+	}
+	if strings.Contains(strings.ToLower(failReview), "verdict") {
+		t.Fatalf("failure must not render a verdict:\n%s", failReview)
+	}
+
+	failWalkthrough := FormatFailure(meta, true, "")
+	if !strings.Contains(failWalkthrough, "Walkthrough did not complete. Mention me with `walkthrough` to retry.") {
+		t.Fatalf("failure walkthrough mismatch:\n%s", failWalkthrough)
+	}
+}
