@@ -13,5 +13,7 @@ dependencies:
 steps:
   - name: "Check formatting"
     command: "nix --extra-experimental-features 'nix-command flakes' fmt -- --ci"
+  - name: "Run flake checks"
+    command: "nix --extra-experimental-features 'nix-command flakes' flake check"
   - name: "Build thimble"
     command: "nix --extra-experimental-features 'nix-command flakes' build .#thimble"

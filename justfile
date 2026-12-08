@@ -57,3 +57,17 @@ generate:
 # Run go vet across all packages
 vet:
     go vet ./...
+
+# Run golangci-lint across all packages
+lint:
+    golangci-lint run ./...
+
+# Check for unreachable Go functions
+deadcode:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    findings=$(deadcode -test ./...)
+    if [ -n "$findings" ]; then
+        printf '%s\n' "$findings" >&2
+        exit 1
+    fi

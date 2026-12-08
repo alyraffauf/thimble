@@ -27,15 +27,29 @@
           projectRootFile = "flake.nix";
           programs = {
             alejandra.enable = true;
-            gofmt.enable = true;
+            gofumpt = {
+              enable = true;
+              extra = true;
+              priority = 2;
+            };
+            goimports = {
+              enable = true;
+              priority = 1;
+            };
             prettier.enable = true;
           };
-          settings.global.excludes = [
-            "flake.lock"
-            "lexicons/com/**"
-            "lexicons/org/**"
-            "internal/lex/tangled/**"
-          ];
+          settings = {
+            formatter.goimports.options = [
+              "-local"
+              "github.com/alyraffauf/thimble"
+            ];
+            global.excludes = [
+              "flake.lock"
+              "lexicons/com/**"
+              "lexicons/org/**"
+              "internal/lex/tangled/**"
+            ];
+          };
         }
     );
   in {
@@ -115,9 +129,56 @@
         }
       ];
       moduleFailures = builtins.filter (e: e.got != e.want) moduleExpectations;
+      goLintSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset =
+          lib.fileset.fileFilter (
+            file:
+              file.hasExt "go"
+              || file.hasExt "sql"
+              || file.hasExt "json"
+              || builtins.elem file.name ["go.mod" "go.sum" ".golangci.yml"]
+          )
+          ./.;
+      };
+      goModules = self.packages.${system}.thimble.goModules;
     in
       {
         formatting = treefmtEval.${system}.config.build.check self;
+        go-lint =
+          pkgs.runCommand "thimble-go-lint" {
+            nativeBuildInputs = [pkgs.go pkgs.golangci-lint];
+          } ''
+            export HOME=$(mktemp -d)
+            export GOCACHE="$HOME/go-build"
+            export GOLANGCI_LINT_CACHE="$HOME/golangci-lint"
+            export CGO_ENABLED=0
+            cp -r ${goLintSrc} src
+            chmod -R u+w src
+            ln -s ${goModules} src/vendor
+            cd src
+            golangci-lint run ./...
+            go vet ./...
+            touch "$out"
+          '';
+        go-deadcode =
+          pkgs.runCommand "thimble-go-deadcode" {
+            nativeBuildInputs = [pkgs.go pkgs.gotools];
+          } ''
+            export HOME=$(mktemp -d)
+            export GOCACHE="$HOME/go-build"
+            export CGO_ENABLED=0
+            cp -r ${goLintSrc} src
+            chmod -R u+w src
+            ln -s ${goModules} src/vendor
+            cd src
+            findings=$(deadcode -test ./...)
+            if [ -n "$findings" ]; then
+              printf '%s\n' "$findings" >&2
+              exit 1
+            fi
+            touch "$out"
+          '';
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         nixos-module = assert lib.assertMsg (moduleFailures == []) ''
@@ -257,6 +318,9 @@
       default = pkgs.mkShell {
         packages = with pkgs; [
           go
+          gotools
+          golangci-lint
+          govulncheck
           git
           ripgrep
           just

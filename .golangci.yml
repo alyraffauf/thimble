@@ -1,0 +1,252 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - canonicalheader
+    - contextcheck
+    - copyloopvar
+    - depguard
+    - dupword
+    - embeddedstructfieldcheck
+    - errchkjson
+    - errname
+    - errorlint
+    - exhaustive
+    - exhaustruct_v5
+    - fatcontext
+    - forbidigo
+    - forcetypeassert
+    - gocritic
+    - gocyclo
+    - gomoddirectives
+    - gosec
+    - intrange
+    - iotamixing
+    - mirror
+    - misspell
+    - modernize
+    - musttag
+    - nakedret
+    - nilerr
+    - nilnesserr
+    - nilnil
+    - noctx
+    - nolintlint
+    - perfsprint
+    - predeclared
+    - reassign
+    - recvcheck
+    - revive
+    - thelper
+    - tparallel
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - usetesting
+    - wastedassign
+    - whitespace
+  settings:
+    depguard:
+      rules:
+        leaf-layers:
+          files:
+            - "**/internal/atomicfile/**"
+            - "**/internal/atpref/**"
+            - "**/internal/filelock/**"
+            - "**/internal/gitcmd/**"
+            - "**/internal/markdown/**"
+            - "**/internal/metrics/**"
+            - "**/internal/netpolicy/**"
+            - "**/internal/secretstore/**"
+            - "**/internal/xrpcclient/**"
+          deny:
+            - pkg: github.com/alyraffauf/thimble/internal/
+              desc: "leaf packages must not import other internal packages"
+        config-layer:
+          files:
+            - "**/internal/config/**"
+          deny:
+            - pkg: github.com/alyraffauf/thimble/internal/agent
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/atpauth
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/checks
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/cli
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/codexauth
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/daemon
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/knot
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/lex
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/llm
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/prompt
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/repoconfig
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/reviewformat
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/scope
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/spindle
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/store
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/tangledclient
+              desc: "config must not import higher internal layers"
+            - pkg: github.com/alyraffauf/thimble/internal/workspace
+              desc: "config must not import higher internal layers"
+        foundation-layers:
+          files:
+            - "**/internal/atpauth/**"
+            - "**/internal/checks/**"
+            - "**/internal/codexauth/**"
+            - "**/internal/knot/**"
+            - "**/internal/lex/**"
+            - "**/internal/llm/**"
+            - "**/internal/prompt/**"
+            - "**/internal/repoconfig/**"
+            - "**/internal/reviewformat/**"
+            - "**/internal/scope/**"
+            - "**/internal/spindle/**"
+            - "**/internal/store/**"
+            - "**/internal/tangledclient/**"
+            - "**/internal/workspace/**"
+          deny:
+            - pkg: github.com/alyraffauf/thimble/internal/agent
+              desc: "lower layers must not import agent"
+            - pkg: github.com/alyraffauf/thimble/internal/daemon
+              desc: "lower layers must not import daemon"
+            - pkg: github.com/alyraffauf/thimble/internal/cli
+              desc: "lower layers must not import cli"
+        agent-layer:
+          files:
+            - "**/internal/agent/**"
+          deny:
+            - pkg: github.com/alyraffauf/thimble/internal/daemon
+              desc: "agent must not import daemon"
+            - pkg: github.com/alyraffauf/thimble/internal/cli
+              desc: "agent must not import cli"
+        daemon-layer:
+          files:
+            - "**/internal/daemon/**"
+          deny:
+            - pkg: github.com/alyraffauf/thimble/internal/cli
+              desc: "daemon must not import cli"
+    exhaustive:
+      default-signifies-exhaustive: false
+    exhaustruct_v5:
+      explicit-mode: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: "^any$"
+          msg: "avoid untyped any outside documented JSON payload boundaries"
+    gocritic:
+      enabled-checks:
+        - boolExprSimplify
+        - deferInLoop
+        - emptyFallthrough
+        - emptyStringTest
+        - equalFold
+        - httpNoBody
+        - nestingReduce
+        - nilValReturn
+        - paramTypeCombine
+        - sliceClear
+        - unnecessaryBlock
+        - unnecessaryDefer
+        - yodaStyleExpr
+    gocyclo:
+      min-complexity: 25
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    nakedret:
+      max-func-lines: 0
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    perfsprint:
+      strconcat: false
+    revive:
+      rules:
+        - name: blank-imports
+        - name: bool-literal-in-expr
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: defer
+        - name: dot-imports
+        - name: early-return
+        - name: empty-block
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: identical-branches
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: range
+        - name: receiver-naming
+        - name: superfluous-else
+        - name: time-equal
+        - name: unnecessary-stmt
+        - name: unreachable-code
+        - name: use-any
+        - name: useless-break
+        - name: var-declaration
+        - name: var-naming
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1020
+        - -ST1021
+        - -ST1022
+  exclusions:
+    generated: lax
+    paths:
+      - "^internal/lex/tangled/"
+    rules:
+      - path: '.*_test\.go$'
+        linters:
+          - forbidigo
+          - gocyclo
+      - path: "^internal/lex/cmd/"
+        linters:
+          - forbidigo
+      - path: '^internal/agent/tools_.*\.go$'
+        linters:
+          - forbidigo
+      - path-except: "(^|/)internal/(agent|checks|cli|config|daemon|prompt|repoconfig|reviewformat|scope|store|workspace)/"
+        linters:
+          - forbidigo
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    gofumpt:
+      module-path: github.com/alyraffauf/thimble
+      extra:
+        group-params: true
+        clothe-returns: true
+    goimports:
+      local-prefixes:
+        - github.com/alyraffauf/thimble
+  exclusions:
+    generated: lax
+    paths:
+      - "^internal/lex/tangled/"
