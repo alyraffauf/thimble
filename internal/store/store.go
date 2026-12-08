@@ -13,10 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/filelock"
 	"github.com/pressly/goose/v3"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/alyraffauf/thimble/internal/filelock"
 )
 
 //go:embed migrations/*.sql
@@ -205,8 +206,7 @@ func initializeLocked(ctx context.Context, db *sql.DB, dbFile string, inMemory b
 // isSQLiteBusy reports whether err is SQLITE_BUSY or SQLITE_LOCKED
 // (including extended result codes).
 func isSQLiteBusy(err error) bool {
-	var sqliteErr *sqlite.Error
-	if errors.As(err, &sqliteErr) {
+	if sqliteErr, ok := errors.AsType[*sqlite.Error](err); ok {
 		switch sqliteErr.Code() & 0xff {
 		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
 			return true
@@ -321,7 +321,7 @@ func normalizeTimestampColumn(ctx context.Context, tx *sql.Tx, table, column str
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read %s.%s: %w", table, column, err)
 	}
-	update := fmt.Sprintf(`UPDATE %s SET %s = ? WHERE rowid = ?`, table, column)
+	update := fmt.Sprintf(`UPDATE %s SET %s = ? WHERE rowid = ?`, table, column) //nolint:gosec // table and column come from fixed internal schema list
 	for _, rw := range rewrites {
 		if _, err := tx.ExecContext(ctx, update, rw.value, rw.rowid); err != nil {
 			return fmt.Errorf("normalize %s.%s: %w", table, column, err)
@@ -502,7 +502,7 @@ func (s *Store) UpsertPRSession(ctx context.Context, sess PRSession) error {
 }
 
 type sqlExecer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) //nolint:forbidigo // database/sql variadic query arguments
 }
 
 func (s *Store) upsertPRSessionExec(ctx context.Context, execer sqlExecer, sess PRSession) error {
@@ -549,7 +549,7 @@ func (s *Store) setPRPausedExec(ctx context.Context, execer sqlExecer, ticketURI
 
 type sqlQueryExecer interface {
 	sqlExecer
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row //nolint:forbidigo // database/sql variadic query arguments
 }
 
 // completePendingEventExec marks a pending event completed. When ticketURI is
@@ -648,7 +648,7 @@ func (s *Store) SetPRPaused(ctx context.Context, ticketURI, repoDID, ticketRkey 
 // GetTicketBodyCommand returns the last observed normalized command signature
 // and ticket CID seen in ticketURI's PR body, or ("", "") if none has been
 // recorded.
-func (s *Store) GetTicketBodyCommand(ctx context.Context, ticketURI string) (commandSig string, lastCID string, err error) {
+func (s *Store) GetTicketBodyCommand(ctx context.Context, ticketURI string) (commandSig, lastCID string, err error) {
 	err = s.db.QueryRowContext(ctx,
 		`SELECT last_command, last_cid FROM ticket_body_commands WHERE ticket_uri = ?`,
 		ticketURI,
@@ -821,10 +821,10 @@ func (s *Store) PruneRetention(ctx context.Context, cutoff time.Time) (PruneStat
 	defer func() { _ = tx.Rollback() }()
 
 	var stats PruneStats
-	execCount := func(query string, args ...any) (int64, error) {
-		res, err := tx.ExecContext(ctx, query, args...)
-		if err != nil {
-			return 0, err
+	execCount := func(query, arg string) (int64, error) {
+		res, execErr := tx.ExecContext(ctx, query, arg)
+		if execErr != nil {
+			return 0, execErr
 		}
 		return res.RowsAffected()
 	}

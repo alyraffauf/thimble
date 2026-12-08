@@ -483,7 +483,7 @@ func (m *SessionManager) createSessionLocked(ctx context.Context, pdsHost string
 		"identifier": m.did.String(),
 		"password":   password,
 	}
-	if err := rawClient.Post(ctx, syntax.NSID("com.atproto.server.createSession"), body, &out); err != nil {
+	if err = rawClient.Post(ctx, syntax.NSID("com.atproto.server.createSession"), body, &out); err != nil {
 		return atclient.PasswordSessionData{}, fmt.Errorf("create PDS session on %s: %w", pdsHost, err)
 	}
 	accountDID, err := syntax.ParseDID(out.DID)

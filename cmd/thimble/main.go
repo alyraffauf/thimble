@@ -20,6 +20,13 @@ func main() {
 		checks.SandboxExecMain(os.Args[2:])
 	}
 
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "thimble: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -29,9 +36,9 @@ func main() {
 
 	if err := cli.NewRootCmd().ExecuteContext(ctx); err != nil {
 		if errors.Is(err, atpauth.ErrNotAuthenticated) {
-			err = fmt.Errorf("not logged in; run \"thimble auth login\" first")
+			return errors.New("not logged in; run \"thimble auth login\" first")
 		}
-		fmt.Fprintf(os.Stderr, "thimble: %v\n", err)
-		os.Exit(1)
+		return err
 	}
+	return nil
 }

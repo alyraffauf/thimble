@@ -54,7 +54,7 @@ func Env() []string {
 // occurred.
 func ClipUTF8(s string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 {
-		if len(s) == 0 {
+		if s == "" {
 			return "", false
 		}
 		return "", true
@@ -80,7 +80,7 @@ func ClipUTF8(s string, maxBytes int) (string, bool) {
 // ClipUTF8WithNotice clips s so the returned string (including notice when
 // truncated) does not exceed maxBytes and never splits a UTF-8 rune.
 func ClipUTF8WithNotice(s string, maxBytes int, notice string) (string, bool) {
-	if len(s) == 0 {
+	if s == "" {
 		return "", false
 	}
 	if maxBytes <= 0 {
@@ -127,6 +127,7 @@ func RunCapped(ctx context.Context, dir string, env []string, maxStdout int, arg
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	//nolint:gosec // executes fixed git binary with caller-provided arguments
 	cmd := exec.CommandContext(cmdCtx, "git", args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = waitDelay

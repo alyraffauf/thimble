@@ -126,15 +126,15 @@ func TestRefreshRefusesRealSingleFileBindMount(t *testing.T) {
 	if err != nil {
 		t.Skip("unshare not available")
 	}
-	if out, err := exec.Command(unshare, "-rm", "true").CombinedOutput(); err != nil {
-		t.Skipf("unprivileged user namespaces unavailable: %v %s", err, out)
+	if out, cmdErr := exec.CommandContext(t.Context(), unshare, "-rm", "true").CombinedOutput(); cmdErr != nil { //nolint:gosec // test probes unshare located via exec.LookPath
+		t.Skipf("unprivileged user namespaces unavailable: %v %s", cmdErr, out)
 	}
 	dataDir := t.TempDir()
 	authFile := filepath.Join(dataDir, "auth", "codex.json")
-	if err := os.MkdirAll(filepath.Dir(authFile), 0o700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(authFile), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(authFile, []byte("{}"), 0o600); err != nil {
+	if err = os.WriteFile(authFile, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	src := filepath.Join(t.TempDir(), "mounted.json")
@@ -145,11 +145,11 @@ func TestRefreshRefusesRealSingleFileBindMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(src, creds, 0o600); err != nil {
+	if err = os.WriteFile(src, creds, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(unshare, "-rm", "sh", "-c", `mount --bind "$1" "$2" && exec "$3" -test.run '^TestBindMountHelper$' -test.v`,
+	cmd := exec.CommandContext(t.Context(), unshare, "-rm", "sh", "-c", `mount --bind "$1" "$2" && exec "$3" -test.run '^TestBindMountHelper$' -test.v`, //nolint:gosec // test re-execs current test binary in isolated mount namespace
 		"sh", src, authFile, os.Args[0])
 	cmd.Env = append(os.Environ(), bindMountHelperEnv+"="+dataDir)
 	out, err := cmd.CombinedOutput()

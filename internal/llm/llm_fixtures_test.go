@@ -111,6 +111,7 @@ func TestAnthropicLiteralWireFixtures(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			p := NewAnthropicProvider("k", "https://api.anthropic.example", fixtureClient(http.StatusOK, tc.body, nil, nil))
 			got, err := p.Chat(context.Background(), ChatRequest{Model: "m"})
 			if tc.wantErr != nil {
@@ -158,7 +159,7 @@ func TestAnthropicRequestLiteralKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Chat: %v", err)
 	}
-	if req.URL.Path != "/v1/messages" || req.Header.Get("x-api-key") != "sk-ant-test" || req.Header.Get("anthropic-version") != "2023-06-01" {
+	if req.URL.Path != "/v1/messages" || req.Header.Get("X-Api-Key") != "sk-ant-test" || req.Header.Get("Anthropic-Version") != "2023-06-01" {
 		t.Fatalf("unexpected request line/headers: %s %v", req.URL, req.Header)
 	}
 
@@ -167,31 +168,49 @@ func TestAnthropicRequestLiteralKeys(t *testing.T) {
 		t.Fatalf("request body is not JSON: %v", err)
 	}
 	ephemeral := map[string]any{"type": "ephemeral"}
-	system := wire["system"].([]any)
+	system := mustJSONSlice(t, wire["system"])
 	if len(system) != 1 || !reflect.DeepEqual(system[0], map[string]any{"type": "text", "text": "review carefully", "cache_control": ephemeral}) {
 		t.Fatalf("system = %v", system)
 	}
-	tools := wire["tools"].([]any)
-	if _, has := tools[0].(map[string]any)["cache_control"]; has {
+	tools := mustJSONSlice(t, wire["tools"])
+	if _, has := mustJSONMap(t, tools[0])["cache_control"]; has {
 		t.Fatalf("only the last tool carries cache_control: %v", tools)
 	}
-	if !reflect.DeepEqual(tools[1].(map[string]any)["cache_control"], ephemeral) {
+	if !reflect.DeepEqual(mustJSONMap(t, tools[1])["cache_control"], ephemeral) {
 		t.Fatalf("last tool missing cache_control: %v", tools)
 	}
-	msgs := wire["messages"].([]any)
-	toolUse := msgs[1].(map[string]any)["content"].([]any)[0].(map[string]any)
+	msgs := mustJSONSlice(t, wire["messages"])
+	toolUse := mustJSONMap(t, mustJSONSlice(t, mustJSONMap(t, msgs[1])["content"])[0])
 	if !reflect.DeepEqual(toolUse, map[string]any{"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": map[string]any{"path": "a.go"}}) {
 		t.Fatalf("tool_use block = %v", toolUse)
 	}
-	result := msgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)
+	result := mustJSONMap(t, mustJSONSlice(t, mustJSONMap(t, msgs[2])["content"])[0])
 	want := map[string]any{"type": "tool_result", "tool_use_id": "toolu_1", "content": "no such file", "is_error": true, "cache_control": ephemeral}
 	if !reflect.DeepEqual(result, want) {
 		t.Fatalf("tool_result block = %v, want %v", result, want)
 	}
-	first := msgs[0].(map[string]any)["content"].([]any)[0].(map[string]any)
+	first := mustJSONMap(t, mustJSONSlice(t, mustJSONMap(t, msgs[0])["content"])[0])
 	if _, has := first["cache_control"]; has {
 		t.Fatalf("only the last user block carries cache_control: %v", first)
 	}
+}
+
+func mustJSONSlice(tb testing.TB, v any) []any {
+	tb.Helper()
+	out, ok := v.([]any)
+	if !ok {
+		tb.Fatalf("expected []any, got %T (%v)", v, v)
+	}
+	return out
+}
+
+func mustJSONMap(tb testing.TB, v any) map[string]any {
+	tb.Helper()
+	out, ok := v.(map[string]any)
+	if !ok {
+		tb.Fatalf("expected map[string]any, got %T (%v)", v, v)
+	}
+	return out
 }
 
 // TestCodexSSECapBoundary checks that hitting the byte cap is reported as a

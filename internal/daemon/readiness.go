@@ -110,7 +110,10 @@ func (c *trackedConn) Close() error {
 // jetstreamHTTPClient returns the HTTP client used for Jetstream XRPC requests
 // and websocket upgrades, instrumented for connection-based readiness.
 func (d *Daemon) jetstreamHTTPClient() *http.Client {
-	base := http.DefaultTransport.(*http.Transport).Clone()
+	base := http.DefaultTransport
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		base = tr.Clone()
+	}
 	return &http.Client{
 		Transport: &trackingTransport{base: base, tracker: d.jsConns},
 		Timeout:   jetstreamHTTPTimeout,

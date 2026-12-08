@@ -12,6 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
+
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/atomicfile"
 	"github.com/alyraffauf/thimble/internal/checks"
@@ -24,9 +28,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
-	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 )
 
 // Version is overridden via ldflags at build time.
@@ -172,7 +173,7 @@ func openRuntime(
 		return nil, err
 	}
 	applyAgentOverrides(cmd, cfg, providerOverride, modelOverride)
-	if err := cfg.Validate(); err != nil {
+	if err = cfg.Validate(); err != nil {
 		return nil, err
 	}
 
@@ -300,7 +301,7 @@ func newConfigCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.C
 			if target == "" {
 				target = config.DefaultConfigPath()
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 				return fmt.Errorf("create config directory: %w", err)
 			}
 			sample := []byte(config.SampleTOML())
@@ -454,6 +455,7 @@ func newTangledClient(tangledCfg config.TangledConfig, dataDir, account string, 
 
 func resolveEnvOrFile(envVar, fileEnvVar string) (string, error) {
 	if path := strings.TrimSpace(os.Getenv(fileEnvVar)); path != "" {
+		//nolint:gosec // reads secret file path explicitly configured via *_FILE environment variable
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return "", fmt.Errorf("read %s %q: %w", fileEnvVar, path, err)

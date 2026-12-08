@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,8 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/spf13/cobra"
+
+	"github.com/alyraffauf/thimble/internal/config"
 )
 
 const defaultHealthcheckTimeout = 5 * time.Second
@@ -54,7 +56,7 @@ func newHealthcheckCmd(loadCfg func() (*config.Config, error), opts Options) *co
 				client = &http.Client{Timeout: timeout}
 			}
 
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 			if err != nil {
 				return fmt.Errorf("build healthcheck request: %w", err)
 			}
@@ -108,7 +110,7 @@ func healthcheckTarget(addr string, loadCfg func() (*config.Config, error)) (str
 	}
 	target := strings.TrimSpace(cfg.Daemon.HealthAddr)
 	if target == "" {
-		return "", fmt.Errorf("health server disabled: daemon.health_addr (THIMBLE_DAEMON_HEALTH_ADDR) is not set; configure it or pass --addr")
+		return "", errors.New("health server disabled: daemon.health_addr (THIMBLE_DAEMON_HEALTH_ADDR) is not set; configure it or pass --addr")
 	}
 	return target, nil
 }
@@ -121,7 +123,7 @@ func buildHealthcheckURL(rawAddr string, ready bool) (string, error) {
 
 	trimmed := strings.TrimSpace(rawAddr)
 	if trimmed == "" {
-		return "", fmt.Errorf("healthcheck address must not be empty")
+		return "", errors.New("healthcheck address must not be empty")
 	}
 
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {

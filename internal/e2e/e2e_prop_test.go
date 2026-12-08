@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/coder/websocket"
+	"pgregory.net/rapid"
+
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/config"
@@ -31,10 +37,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
-	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/coder/websocket"
-	"pgregory.net/rapid"
 )
 
 const (
@@ -135,33 +137,33 @@ type localGitRepo struct {
 	httpSrv *httptest.Server
 }
 
-func newLocalGitRepo(t testing.TB, baseDir string) *localGitRepo {
-	t.Helper()
+func newLocalGitRepo(tb testing.TB, baseDir string) *localGitRepo {
+	tb.Helper()
 	gitRoot := filepath.Join(baseDir, "git-http")
 	bareDir := filepath.Join(gitRoot, e2eOwnerHdl, e2eRepoSlug)
 	workDir := filepath.Join(baseDir, "git-work")
-	if err := os.MkdirAll(bareDir, 0o755); err != nil {
-		t.Fatalf("mkdir bare: %v", err)
+	if err := os.MkdirAll(bareDir, 0o750); err != nil {
+		tb.Fatalf("mkdir bare: %v", err)
 	}
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		t.Fatalf("mkdir work: %v", err)
+	if err := os.MkdirAll(workDir, 0o750); err != nil {
+		tb.Fatalf("mkdir work: %v", err)
 	}
-	runGit(t, bareDir, "init", "--bare", "--initial-branch=main")
-	runGit(t, workDir, "init", "--initial-branch=main")
-	runGit(t, workDir, "config", "user.name", "Alice")
-	runGit(t, workDir, "config", "user.email", "alice@e2e.test")
-	runGit(t, workDir, "remote", "add", "origin", bareDir)
+	runGit(tb, bareDir, "init", "--bare", "--initial-branch=main")
+	runGit(tb, workDir, "init", "--initial-branch=main")
+	runGit(tb, workDir, "config", "user.name", "Alice")
+	runGit(tb, workDir, "config", "user.email", "alice@e2e.test")
+	runGit(tb, workDir, "remote", "add", "origin", bareDir)
 
-	if err := os.WriteFile(filepath.Join(workDir, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644); err != nil {
-		t.Fatalf("write go.mod: %v", err)
+	if err := os.WriteFile(filepath.Join(workDir, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o600); err != nil {
+		tb.Fatalf("write go.mod: %v", err)
 	}
-	runGit(t, workDir, "add", "go.mod")
-	runGit(t, workDir, "commit", "-m", "initial commit")
-	runGit(t, workDir, "push", "origin", "main")
-	runGit(t, bareDir, "update-server-info")
+	runGit(tb, workDir, "add", "go.mod")
+	runGit(tb, workDir, "commit", "-m", "initial commit")
+	runGit(tb, workDir, "push", "origin", "main")
+	runGit(tb, bareDir, "update-server-info")
 
 	srv := httptest.NewServer(http.FileServer(http.Dir(gitRoot)))
-	t.Cleanup(srv.Close)
+	tb.Cleanup(srv.Close)
 
 	return &localGitRepo{
 		bareDir: bareDir,
@@ -170,40 +172,42 @@ func newLocalGitRepo(t testing.TB, baseDir string) *localGitRepo {
 	}
 }
 
-func (g *localGitRepo) headOID(t testing.TB) string {
-	t.Helper()
-	return strings.TrimSpace(runGit(t, g.workDir, "rev-parse", "HEAD"))
+func (g *localGitRepo) headOID(tb testing.TB) string {
+	tb.Helper()
+	return strings.TrimSpace(runGit(tb, g.workDir, "rev-parse", "HEAD"))
 }
 
-func (g *localGitRepo) commitFilesOnBranch(t testing.TB, branch string, files map[string]string, msg string) string {
-	t.Helper()
+func (g *localGitRepo) commitFilesOnBranch(tb testing.TB, branch string, files map[string]string, msg string) string {
+	tb.Helper()
 	// Create or switch to branch.
-	cmd := exec.Command("git", "rev-parse", "--verify", branch)
+	//nolint:gosec // test helper runs fixed git binary
+	cmd := exec.CommandContext(tb.Context(), "git", "rev-parse", "--verify", branch)
 	cmd.Dir = g.workDir
 	if cmd.Run() != nil {
-		runGit(t, g.workDir, "checkout", "-b", branch)
+		runGit(tb, g.workDir, "checkout", "-b", branch)
 	} else {
-		runGit(t, g.workDir, "checkout", branch)
+		runGit(tb, g.workDir, "checkout", branch)
 	}
 	for rel, content := range files {
 		full := filepath.Join(g.workDir, rel)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatalf("mkdir file parent: %v", err)
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			tb.Fatalf("mkdir file parent: %v", err)
 		}
-		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-			t.Fatalf("write %s: %v", rel, err)
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			tb.Fatalf("write %s: %v", rel, err)
 		}
-		runGit(t, g.workDir, "add", rel)
+		runGit(tb, g.workDir, "add", rel)
 	}
-	runGit(t, g.workDir, "commit", "-m", msg)
-	runGit(t, g.workDir, "push", "origin", branch)
-	runGit(t, g.bareDir, "update-server-info")
-	return g.headOID(t)
+	runGit(tb, g.workDir, "commit", "-m", msg)
+	runGit(tb, g.workDir, "push", "origin", branch)
+	runGit(tb, g.bareDir, "update-server-info")
+	return g.headOID(tb)
 }
 
-func runGit(t testing.TB, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
+func runGit(tb testing.TB, dir string, args ...string) string {
+	tb.Helper()
+	//nolint:gosec // test helper runs fixed git binary
+	cmd := exec.CommandContext(tb.Context(), "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
@@ -212,7 +216,7 @@ func runGit(t testing.TB, dir string, args ...string) string {
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		tb.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
 	}
 	return string(out)
 }
@@ -227,8 +231,8 @@ type localPDS struct {
 	attestations map[string]map[string]any
 }
 
-func newLocalPDS(t testing.TB) *localPDS {
-	t.Helper()
+func newLocalPDS(tb testing.TB) *localPDS {
+	tb.Helper()
 	p := &localPDS{attestations: make(map[string]map[string]any)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/xrpc/com.atproto.server.createSession", func(w http.ResponseWriter, r *http.Request) {
@@ -240,6 +244,7 @@ func newLocalPDS(t testing.TB) *localPDS {
 		})
 	})
 	mux.HandleFunc("/xrpc/com.atproto.server.getServiceAuth", func(w http.ResponseWriter, r *http.Request) {
+		//nolint:gosec // synthetic test fixture service-auth JWT
 		writeJSON(w, http.StatusOK, map[string]any{
 			"token": "e2e-service-auth-jwt",
 		})
@@ -287,7 +292,7 @@ func newLocalPDS(t testing.TB) *localPDS {
 		})
 	})
 	p.srv = httptest.NewServer(mux)
-	t.Cleanup(p.srv.Close)
+	tb.Cleanup(p.srv.Close)
 	return p
 }
 
@@ -314,8 +319,8 @@ type localKnot struct {
 	putCount    int
 }
 
-func newLocalKnot(t testing.TB) *localKnot {
-	t.Helper()
+func newLocalKnot(tb testing.TB) *localKnot {
+	tb.Helper()
 	k := &localKnot{comments: make(map[string]storedKnotComment)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/xrpc/org.tangled.knot.describeKnot", func(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +392,7 @@ func newLocalKnot(t testing.TB) *localKnot {
 		})
 	})
 	k.srv = httptest.NewServer(mux)
-	t.Cleanup(k.srv.Close)
+	tb.Cleanup(k.srv.Close)
 	return k
 }
 
@@ -412,8 +417,8 @@ type localBobbin struct {
 	patches    []map[string]any // newest-first
 }
 
-func newLocalBobbin(t testing.TB, knotURL, ticketRkey string) *localBobbin {
-	t.Helper()
+func newLocalBobbin(tb testing.TB, knotURL, ticketRkey string) *localBobbin {
+	tb.Helper()
 	b := &localBobbin{
 		knotURL:    knotURL,
 		ticketRkey: ticketRkey,
@@ -497,7 +502,7 @@ func newLocalBobbin(t testing.TB, knotURL, ticketRkey string) *localBobbin {
 		})
 	})
 	b.srv = httptest.NewServer(mux)
-	t.Cleanup(b.srv.Close)
+	tb.Cleanup(b.srv.Close)
 	return b
 }
 
@@ -537,8 +542,8 @@ type localAnthropic struct {
 	checkoutMissing []string
 }
 
-func newLocalAnthropic(t testing.TB, targetFile, ticketRkey string) *localAnthropic {
-	t.Helper()
+func newLocalAnthropic(tb testing.TB, targetFile, ticketRkey string) *localAnthropic {
+	tb.Helper()
 	a := &localAnthropic{targetFile: targetFile, ticketRkey: ticketRkey}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
@@ -683,7 +688,7 @@ func newLocalAnthropic(t testing.TB, targetFile, ticketRkey string) *localAnthro
 		writeJSON(w, http.StatusOK, resp)
 	})
 	a.srv = httptest.NewServer(mux)
-	t.Cleanup(a.srv.Close)
+	tb.Cleanup(a.srv.Close)
 	return a
 }
 
@@ -730,8 +735,8 @@ type jsStoredEvent struct {
 	frame []byte
 }
 
-func newLocalJetstream(t testing.TB) *localJetstream {
-	t.Helper()
+func newLocalJetstream(tb testing.TB) *localJetstream {
+	tb.Helper()
 	j := &localJetstream{
 		subs: make(map[chan jsStoredEvent]struct{}),
 	}
@@ -802,12 +807,16 @@ func newLocalJetstream(t testing.TB) *localJetstream {
 		}
 	})
 	j.srv = httptest.NewServer(mux)
-	t.Cleanup(j.srv.Close)
+	tb.Cleanup(j.srv.Close)
 	return j
 }
 
 func (j *localJetstream) publishCommit(seq uint64, did, op, collection, rkey, rev, cid string, record map[string]any) {
-	ts := time.Unix(1735689600+int64(seq), 0).UTC().Format(time.RFC3339Nano)
+	const baseUnix = 1735689600
+	if seq > math.MaxInt64-baseUnix {
+		panic(fmt.Sprintf("seq %d overflows unix timestamp", seq))
+	}
+	ts := time.Unix(baseUnix+int64(seq), 0).UTC().Format(time.RFC3339Nano)
 	payload := map[string]any{
 		"$type": "message",
 		"payload": map[string]any{
@@ -849,9 +858,14 @@ func (j *localJetstream) cursors() []uint64 {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(raw)
 }
 
 // fatalfTB is the subset of testing.TB and *rapid.T used by shared builders.
@@ -1124,8 +1138,8 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 
 		// Wait until Round-1 comment lands on Knot and SQLite session updates.
 		waitUntil(rt, 8*time.Second, "round-1 review completion", func() bool {
-			sess, err := st1.GetPRSession(context.Background(), ticketURI)
-			return err == nil && sess.LastReviewedHeadOID == head1OID
+			sess, getErr := st1.GetPRSession(context.Background(), ticketURI)
+			return getErr == nil && sess.LastReviewedHeadOID == head1OID
 		})
 
 		creates, puts, comments := knot.stats()
@@ -1156,9 +1170,9 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 
 		// Verify PDS attestation queue behavior under outage & recovery.
 		if pdsOutageRound1 {
-			pending, _, err := attQ1.Pending(e2eBotDID)
-			if err != nil {
-				rt.Fatalf("attQ1.Pending: %v", err)
+			pending, _, pendErr := attQ1.Pending(e2eBotDID)
+			if pendErr != nil {
+				rt.Fatalf("attQ1.Pending: %v", pendErr)
 			}
 			if len(pending) != 1 {
 				rt.Fatalf("expected 1 queued attestation during PDS outage, got %d", len(pending))
@@ -1168,16 +1182,16 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			}
 			// Recover PDS and drain queued attestation.
 			pds.outage.Store(false)
-			retried, remaining, _, err := tc1.RetryPendingAttestations(context.Background())
-			if err != nil {
-				rt.Fatalf("RetryPendingAttestations: %v", err)
+			retried, remaining, _, retryErr := tc1.RetryPendingAttestations(context.Background())
+			if retryErr != nil {
+				rt.Fatalf("RetryPendingAttestations: %v", retryErr)
 			}
 			if retried != 1 || remaining != 0 {
 				rt.Fatalf("RetryPendingAttestations retried=%d remaining=%d, want 1/0", retried, remaining)
 			}
-			pendingAfter, _, err := attQ1.Pending(e2eBotDID)
-			if err != nil {
-				rt.Fatalf("attQ1.Pending after retry: %v", err)
+			pendingAfter, _, afterErr := attQ1.Pending(e2eBotDID)
+			if afterErr != nil {
+				rt.Fatalf("attQ1.Pending after retry: %v", afterErr)
 			}
 			if len(pendingAfter) != 0 {
 				rt.Fatalf("expected 0 pending attestations after retry, got %d", len(pendingAfter))
@@ -1217,8 +1231,8 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			publishPatch(lastSeq)
 
 			waitUntil(rt, 8*time.Second, "round-2 in-place update completion", func() bool {
-				sess, err := st1.GetPRSession(context.Background(), ticketURI)
-				return err == nil && sess.LastReviewedHeadOID == head2OID
+				sess, getErr := st1.GetPRSession(context.Background(), ticketURI)
+				return getErr == nil && sess.LastReviewedHeadOID == head2OID
 			})
 
 			creates2, puts2, comments2 := knot.stats()
@@ -1234,15 +1248,15 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 		// Wait until Jetstream cursor is persisted to SQLite, then stop Daemon #1.
 		streamKey := "jetstream-v2-seq:" + js.srv.URL
 		waitUntil(rt, 5*time.Second, "SQLite cursor persistence", func() bool {
-			cur, err := st1.GetCursor(context.Background(), streamKey)
-			return err == nil && cur.Seq >= lastSeq
+			cur, curErr := st1.GetCursor(context.Background(), streamKey)
+			return curErr == nil && cur.Seq >= lastSeq
 		})
 
 		run1Cancel()
 		select {
-		case err := <-run1Done:
-			if err != nil {
-				rt.Fatalf("daemon #1 Run exited with error: %v", err)
+		case runErr := <-run1Done:
+			if runErr != nil {
+				rt.Fatalf("daemon #1 Run exited with error: %v", runErr)
 			}
 		case <-time.After(5 * time.Second):
 			rt.Fatalf("timed out waiting for daemon #1 graceful shutdown")
@@ -1280,15 +1294,15 @@ func TestE2EPropertyReviewAndRestartInvariants(t *testing.T) {
 			publishPatch(replaySeq)
 		}
 		waitUntil(rt, 5*time.Second, "daemon #2 cursor past replayed commits", func() bool {
-			cur, err := st2.GetCursor(context.Background(), streamKey)
-			return err == nil && cur.Seq >= replaySeq
+			cur, curErr := st2.GetCursor(context.Background(), streamKey)
+			return curErr == nil && cur.Seq >= replaySeq
 		})
 
 		run2Cancel()
 		select {
-		case err := <-run2Done:
-			if err != nil {
-				rt.Fatalf("daemon #2 Run exited with error: %v", err)
+		case runErr := <-run2Done:
+			if runErr != nil {
+				rt.Fatalf("daemon #2 Run exited with error: %v", runErr)
 			}
 		case <-time.After(5 * time.Second):
 			rt.Fatalf("timed out waiting for daemon #2 graceful shutdown")

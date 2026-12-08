@@ -2,7 +2,6 @@ package e2e_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -15,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/bluesky-social/jetstream"
+
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/cli"
 	"github.com/alyraffauf/thimble/internal/codexauth"
@@ -24,8 +26,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/jetstream"
 )
 
 const (
@@ -128,7 +128,7 @@ func makeCodexTestJWT(t *testing.T, accountID string, exp time.Time) string {
 }
 
 func codexCompleted(output ...map[string]any) string {
-	raw, _ := json.Marshal(map[string]any{
+	raw, err := json.Marshal(map[string]any{
 		"type": "response.completed",
 		"response": map[string]any{
 			"model":  "gpt-e2e-codex",
@@ -136,11 +136,17 @@ func codexCompleted(output ...map[string]any) string {
 			"output": output,
 		},
 	})
+	if err != nil {
+		panic(err)
+	}
 	return "data: " + string(raw) + "\n\n"
 }
 
 func codexFunctionCall(callID, name string, args map[string]any) map[string]any {
-	raw, _ := json.Marshal(args)
+	raw, err := json.Marshal(args)
+	if err != nil {
+		panic(err)
+	}
 	return map[string]any{"type": "function_call", "call_id": callID, "name": name, "arguments": string(raw)}
 }
 
@@ -158,7 +164,7 @@ func codexMessage(text string) map[string]any {
 // persisted to THIMBLE_CODEX_AUTH_FILE, and a follow-up @mention walkthrough
 // resumes the SQLite-saved conversation.
 func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newE2EFixture(t)
 
 	const accountID = "acct-e2e-codex"
@@ -184,6 +190,7 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 		mu.Lock()
 		refreshCount++
 		mu.Unlock()
+		//nolint:gosec // synthetic test fixture OAuth refresh response
 		writeJSON(w, http.StatusOK, map[string]any{
 			"access_token":  freshJWT,
 			"refresh_token": "rt-e2e-new",
@@ -193,6 +200,7 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	t.Cleanup(tokenSrv.Close)
 
 	authFile := filepath.Join(t.TempDir(), "codex-auth.json")
+	//nolint:gosec // writes synthetic test credentials to temporary auth file
 	rawAuth, err := json.Marshal(codexauth.Credentials{
 		AccessToken:  expiredJWT,
 		RefreshToken: "rt-e2e-old",
@@ -201,7 +209,7 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(authFile, rawAuth, 0o600); err != nil {
+	if err = os.WriteFile(authFile, rawAuth, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(codexauth.EnvAuthFileVar, authFile)
@@ -216,15 +224,15 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 		var body struct {
 			Input []json.RawMessage `json:"input"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		if decErr := json.NewDecoder(r.Body).Decode(&body); decErr != nil {
+			http.Error(w, decErr.Error(), http.StatusBadRequest)
 			return
 		}
 		mu.Lock()
 		if got := r.Header.Get("Authorization"); got != "Bearer "+freshJWT {
 			codexAuthErrs = append(codexAuthErrs, "Authorization="+got)
 		}
-		if got := r.Header.Get("chatgpt-account-id"); got != accountID {
+		if got := r.Header.Get("Chatgpt-Account-Id"); got != accountID {
 			codexAuthErrs = append(codexAuthErrs, "chatgpt-account-id="+got)
 		}
 		codexInputs = append(codexInputs, body.Input)
@@ -316,7 +324,7 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	})
 
 	// 1. Manual review with an expired access token.
-	if err := d.ReviewOnce(ctx, e2eOwnerHdl+"/"+e2eRepoSlug, fixtureTicketRkey); err != nil {
+	if err = d.ReviewOnce(ctx, e2eOwnerHdl+"/"+e2eRepoSlug, fixtureTicketRkey); err != nil {
 		t.Fatalf("ReviewOnce(codex): %v", err)
 	}
 
@@ -327,11 +335,12 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 		t.Fatalf("OAuth refresh count = %d, want 1", gotRefreshes)
 	}
 	var persisted codexauth.Credentials
+	//nolint:gosec // reads temporary test auth file created in t.TempDir()
 	rawPersisted, err := os.ReadFile(authFile)
 	if err != nil {
 		t.Fatalf("read refreshed auth file: %v", err)
 	}
-	if err := json.Unmarshal(rawPersisted, &persisted); err != nil {
+	if err = json.Unmarshal(rawPersisted, &persisted); err != nil {
 		t.Fatalf("decode refreshed auth file: %v\n%s", err, rawPersisted)
 	}
 	if persisted.AccessToken != freshJWT || persisted.RefreshToken != "rt-e2e-new" || persisted.AccountID != accountID {
@@ -408,7 +417,10 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 	if len(resumed) <= len(codexInputs[2]) {
 		t.Fatalf("resumed turn carried %d input items, want more than the %d of the final review turn", len(resumed), len(codexInputs[2]))
 	}
-	resumedRaw, _ := json.Marshal(resumed)
+	resumedRaw, err := json.Marshal(resumed)
+	if err != nil {
+		t.Fatalf("marshal resumed input: %v", err)
+	}
 	for _, want := range []string{`"call_read"`, `"call_post"`, "Review posted.", "Command: `@thimble walkthrough`"} {
 		if !strings.Contains(string(resumedRaw), want) {
 			t.Fatalf("resumed codex input missing prior history %q:\n%s", want, resumedRaw)
@@ -420,7 +432,7 @@ func TestE2ECodexOAuthRefreshReviewAndSQLiteResume(t *testing.T) {
 // Cobra command against a keyless local OpenAI-compatible server selected via
 // agent.base_url.
 func TestE2ECLIReviewOpenAICompatibleLocal(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newE2EFixture(t)
 
 	var (

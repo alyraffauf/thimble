@@ -14,9 +14,10 @@ import (
 	"path"
 	"strings"
 
-	"github.com/alyraffauf/thimble/internal/gitcmd"
 	toml "github.com/pelletier/go-toml/v2"
 	yaml "go.yaml.in/yaml/v3"
+
+	"github.com/alyraffauf/thimble/internal/gitcmd"
 )
 
 // jsoncNames are JSON files whose tools accept comments or trailing commas,
@@ -91,27 +92,25 @@ func syntaxError(p string, content []byte) (Finding, bool) {
 			f.Message = err.Error()
 		}
 	case ".json":
-		var v any
+		var v json.RawMessage
 		err := json.Unmarshal(content, &v)
 		if err == nil {
 			return f, false
 		}
 		f.Rule = "json-syntax"
 		f.Message = err.Error()
-		var se *json.SyntaxError
-		if errors.As(err, &se) {
+		if se, ok := errors.AsType[*json.SyntaxError](err); ok {
 			f.Line = lineAt(content, se.Offset)
 		}
 	case ".toml":
-		var v map[string]any
+		var v map[string]any //nolint:forbidigo // arbitrary TOML document syntax validation
 		err := toml.Unmarshal(content, &v)
 		if err == nil {
 			return f, false
 		}
 		f.Rule = "toml-syntax"
 		f.Message = err.Error()
-		var de *toml.DecodeError
-		if errors.As(err, &de) {
+		if de, ok := errors.AsType[*toml.DecodeError](err); ok {
 			f.Line, f.Column = de.Position()
 		}
 	case ".yaml", ".yml":

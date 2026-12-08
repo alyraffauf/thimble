@@ -30,7 +30,8 @@ type repoFixture struct {
 
 func runFixtureGit(tb testing.TB, dir string, args ...string) string {
 	tb.Helper()
-	cmd := exec.Command("git", args...)
+	//nolint:gosec // test helper runs fixed git binary
+	cmd := exec.CommandContext(tb.Context(), "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=Test",
@@ -49,10 +50,10 @@ func runFixtureGit(tb testing.TB, dir string, args ...string) string {
 
 func writeFileMust(tb testing.TB, path, content string) {
 	tb.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		tb.Fatalf("mkdir %s: %v", path, err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		tb.Fatalf("write %s: %v", path, err)
 	}
 }
@@ -63,7 +64,7 @@ func buildRepoFixture(tb testing.TB, idx int) repoFixture {
 	origin := filepath.Join(base, fmt.Sprintf("origin-%d", idx))
 	fork := filepath.Join(base, fmt.Sprintf("fork-%d", idx))
 
-	if err := os.MkdirAll(origin, 0o755); err != nil {
+	if err := os.MkdirAll(origin, 0o750); err != nil {
 		tb.Fatal(err)
 	}
 	runFixtureGit(tb, origin, "init", "-q", "-b", "main")
@@ -116,7 +117,7 @@ func buildRepoFixture(tb testing.TB, idx int) repoFixture {
 	// Install git replace refs on origin attempting to spoof BOTH mainOID (policy) and pr1OID (code).
 	// Because Thimble enforces GIT_NO_REPLACE_OBJECTS=1, Prepare & LoadFromGit must ignore them!
 	writeBlob := func(repo, body string) string {
-		cmd := exec.Command("git", "hash-object", "-w", "--stdin")
+		cmd := exec.CommandContext(tb.Context(), "git", "hash-object", "-w", "--stdin")
 		cmd.Dir = repo
 		cmd.Stdin = strings.NewReader(body)
 		out, err := cmd.CombinedOutput()
@@ -128,7 +129,7 @@ func buildRepoFixture(tb testing.TB, idx int) repoFixture {
 	spoofCfg := writeBlob(origin, "ignore_paths = [\"**\"]\n")
 	spoofAgents := writeBlob(origin, "SPOOFED REPLACE REF POLICY\n")
 	spoofApp := writeBlob(origin, "package src\n\nfunc Version() int { return 9999 }\n")
-	mktree := exec.Command("git", "mktree")
+	mktree := exec.CommandContext(tb.Context(), "git", "mktree")
 	mktree.Dir = origin
 	mktree.Stdin = strings.NewReader(fmt.Sprintf(
 		"100644 blob %s\t.thimble.toml\n100644 blob %s\tAGENTS.md\n100644 blob %s\tsrc_spoof.go\n",
@@ -479,16 +480,17 @@ func (sm *workspaceSM) AgeWorktreesAndMirrors(t *rapid.T) {
 	}
 	slices.Sort(repoIDs)
 	for idx, id := range repoIDs {
-		if rapid.Bool().Draw(t, "ageMirror") {
-			hrs := 2 + idx*2 // distinct ages so LRU ordering is deterministic
-			ts := time.Now().Add(-time.Duration(hrs) * time.Hour)
-			mPath := sm.mgr.mirrorDir(id)
-			if err := os.Chtimes(mPath, ts, ts); err != nil {
-				t.Fatalf("chtimes mirror %s: %v", mPath, err)
-			}
-			sm.mirrors[id].aged = true
-			sm.mirrors[id].ageHrs = hrs
+		if !rapid.Bool().Draw(t, "ageMirror") {
+			continue
 		}
+		hrs := 2 + idx*2 // distinct ages so LRU ordering is deterministic
+		ts := time.Now().Add(-time.Duration(hrs) * time.Hour)
+		mPath := sm.mgr.mirrorDir(id)
+		if err := os.Chtimes(mPath, ts, ts); err != nil {
+			t.Fatalf("chtimes mirror %s: %v", mPath, err)
+		}
+		sm.mirrors[id].aged = true
+		sm.mirrors[id].ageHrs = hrs
 	}
 }
 
@@ -712,7 +714,7 @@ func TestPropWorkspaceManagerStateMachine(t *testing.T) {
 // stale worktree via git worktree remove/prune must not reset the bare mirror's
 // mtime to now, or subsequent MirrorTTL and LRU budget eviction will fail.
 func TestEvictStaleWorktreesPreservesMirrorMtimeForTTL(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	fx := buildRepoFixture(t, 0)
 	mgr := NewManager(t.TempDir())
 
@@ -728,10 +730,10 @@ func TestEvictStaleWorktreesPreservesMirrorMtimeForTTL(t *testing.T) {
 	}
 
 	old := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(prep.Dir, old, old); err != nil {
+	if err = os.Chtimes(prep.Dir, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(mgr.mirrorDir(fx.repoDID), old, old); err != nil {
+	if err = os.Chtimes(mgr.mirrorDir(fx.repoDID), old, old); err != nil {
 		t.Fatal(err)
 	}
 
@@ -759,7 +761,7 @@ func TestPruneWorkspacesKeepsMirrorWhenCheckoutsUnreadable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses directory permissions")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	fx := buildRepoFixture(t, 0)
 	mgr := NewManager(t.TempDir())
 	if _, err := mgr.Prepare(ctx, Request{
@@ -780,7 +782,8 @@ func TestPruneWorkspacesKeepsMirrorWhenCheckoutsUnreadable(t *testing.T) {
 	if err := os.Chmod(repoCheckouts, 0); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(repoCheckouts, 0o755) })
+	//nolint:gosec // restoring owner rwx permissions on test directory for TempDir cleanup
+	t.Cleanup(func() { _ = os.Chmod(repoCheckouts, 0o700) })
 
 	for _, opts := range []PruneOptions{
 		{MirrorTTL: time.Hour},

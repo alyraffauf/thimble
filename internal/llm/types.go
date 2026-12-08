@@ -208,7 +208,6 @@ func retryLoop[T any](
 			if err := sleepCtx(ctx, nextDelay); err != nil {
 				return zero, err
 			}
-			nextDelay = 0
 		}
 
 		res, decision, err := fn(ctx, attempt+1)

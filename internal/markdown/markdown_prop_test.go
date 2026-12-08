@@ -446,7 +446,11 @@ func assertStripCodeMatchesCommonMark(t *testing.T, md, got string) {
 			if !checkInline {
 				break
 			}
-			seg := n.(*ast.Text).Segment
+			txt, ok := n.(*ast.Text)
+			if !ok {
+				t.Fatalf("expected *ast.Text for KindText, got %T", n)
+			}
+			seg := txt.Segment
 			_, inSpan := n.Parent().(*ast.CodeSpan)
 			for off := seg.Start; off < seg.Stop; off++ {
 				if src[off] == '\r' || src[off] == '\n' {

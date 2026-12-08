@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
-	"github.com/alyraffauf/thimble/internal/lex/tangled"
-	"github.com/alyraffauf/thimble/lexicons"
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/lexicon"
 	cbg "github.com/whyrusleeping/cbor-gen"
+
+	"github.com/alyraffauf/thimble/internal/lex/tangled"
+	"github.com/alyraffauf/thimble/lexicons"
 )
 
 const (
@@ -196,13 +198,9 @@ func normalizeLegacyRecord(collection string, data map[string]any) map[string]an
 	}
 
 	cloned := make(map[string]any, len(data))
-	for k, val := range data {
-		cloned[k] = val
-	}
+	maps.Copy(cloned, data)
 	subCloned := make(map[string]any, len(sub)+1)
-	for k, val := range sub {
-		subCloned[k] = val
-	}
+	maps.Copy(subCloned, sub)
 	subCloned["$type"] = "com.atproto.repo.strongRef"
 	cloned["subject"] = subCloned
 	return cloned

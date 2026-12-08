@@ -13,10 +13,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 const (
@@ -196,8 +197,8 @@ func (s *KeyringStore) getSecretBytes(key string) ([]byte, error) {
 		return nil, err
 	}
 	decoded := []byte(data)
-	if strings.HasPrefix(data, compressedSecretPrefix) {
-		compressed, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(data, compressedSecretPrefix))
+	if after, ok := strings.CutPrefix(data, compressedSecretPrefix); ok {
+		compressed, err := base64.StdEncoding.DecodeString(after)
 		if err != nil {
 			return nil, fmt.Errorf("decode compressed secret %q: %w", key, err)
 		}
@@ -270,19 +271,20 @@ func (s *KeyringStore) saveIndexLocked(index accountIndex) error {
 
 func (s *KeyringStore) upsertAccountLocked(index *accountIndex, account Account) {
 	for i := range index.Accounts {
-		if index.Accounts[i].DID == account.DID {
-			if account.Handle == "" {
-				account.Handle = index.Accounts[i].Handle
-			}
-			if account.CallbackURL == "" {
-				account.CallbackURL = index.Accounts[i].CallbackURL
-			}
-			if account.ClientID == "" {
-				account.ClientID = index.Accounts[i].ClientID
-			}
-			index.Accounts[i] = account
-			return
+		if index.Accounts[i].DID != account.DID {
+			continue
 		}
+		if account.Handle == "" {
+			account.Handle = index.Accounts[i].Handle
+		}
+		if account.CallbackURL == "" {
+			account.CallbackURL = index.Accounts[i].CallbackURL
+		}
+		if account.ClientID == "" {
+			account.ClientID = index.Accounts[i].ClientID
+		}
+		index.Accounts[i] = account
+		return
 	}
 	index.Accounts = append(index.Accounts, account)
 	if index.ActiveDID == "" {

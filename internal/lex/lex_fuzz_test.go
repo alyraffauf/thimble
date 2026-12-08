@@ -7,9 +7,10 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
+
+	"github.com/alyraffauf/thimble/internal/lex/tangled"
 )
 
 func seedCollections() []string {
@@ -30,7 +31,7 @@ func FuzzValidateJSON(f *testing.F) {
 	}
 
 	state := "open"
-	sampleTicket, _ := json.Marshal(&tangled.TrackTicket{
+	sampleTicket, err := json.Marshal(&tangled.TrackTicket{
 		LexiconTypeID: CollectionTicket,
 		Title: &tangled.TrackTicket_Title{
 			MarkupMarkdown_Inline: &tangled.MarkupMarkdown_Inline{
@@ -41,14 +42,20 @@ func FuzzValidateJSON(f *testing.F) {
 		State:     &state,
 		CreatedAt: "2026-01-01T00:00:00Z",
 	})
-	samplePatch, _ := json.Marshal(&tangled.ReviewPatch{
+	if err != nil {
+		f.Fatalf("marshal sampleTicket: %v", err)
+	}
+	samplePatch, err := json.Marshal(&tangled.ReviewPatch{
 		LexiconTypeID: CollectionPatch,
 		Ticket:        "3k2a4b5c6d7e8",
 		Base:          &tangled.GitOid{Oid: "0123456789abcdef0123456789abcdef01234567"},
 		Head:          &tangled.GitOid{Oid: "abcdef0123456789abcdef0123456789abcdef01"},
 		CreatedAt:     "2026-01-01T00:00:00Z",
 	})
-	sampleComment, _ := json.Marshal(&tangled.FeedComment{
+	if err != nil {
+		f.Fatalf("marshal samplePatch: %v", err)
+	}
+	sampleComment, err := json.Marshal(&tangled.FeedComment{
 		LexiconTypeID: CollectionComment,
 		Subject: &tangled.FeedComment_Subject{
 			RepoStrongRef: &comatproto.RepoStrongRef{
@@ -65,6 +72,9 @@ func FuzzValidateJSON(f *testing.F) {
 		},
 		CreatedAt: "2026-01-01T00:00:00Z",
 	})
+	if err != nil {
+		f.Fatalf("marshal sampleComment: %v", err)
+	}
 
 	f.Add(uint8(0), sampleTicket)
 	f.Add(uint8(1), samplePatch)
@@ -127,31 +137,32 @@ func assertDecodedMatchesValidated(t *testing.T, col string, raw []byte, dec any
 // hasEmptyUnion reports whether v reaches a non-nil union struct (a struct
 // made only of pointer variants) whose variants are all nil.
 func hasEmptyUnion(v reflect.Value) bool {
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Interface:
+	kind := v.Kind()
+	if kind == reflect.Pointer || kind == reflect.Interface {
 		return !v.IsNil() && hasEmptyUnion(v.Elem())
-	case reflect.Slice, reflect.Array:
+	}
+	if kind == reflect.Slice || kind == reflect.Array {
 		for i := range v.Len() {
 			if hasEmptyUnion(v.Index(i)) {
 				return true
 			}
 		}
 		return false
-	case reflect.Struct:
-		allNilPointers := v.NumField() > 0
-		for i := range v.NumField() {
-			f := v.Field(i)
-			if f.Kind() != reflect.Pointer || !f.IsNil() {
-				allNilPointers = false
-			}
-			if v.Type().Field(i).IsExported() && hasEmptyUnion(f) {
-				return true
-			}
-		}
-		return allNilPointers
-	default:
+	}
+	if kind != reflect.Struct {
 		return false
 	}
+	allNilPointers := v.NumField() > 0
+	for i := range v.NumField() {
+		f := v.Field(i)
+		if f.Kind() != reflect.Pointer || !f.IsNil() {
+			allNilPointers = false
+		}
+		if v.Type().Field(i).IsExported() && hasEmptyUnion(f) {
+			return true
+		}
+	}
+	return allNilPointers
 }
 
 func assertSubset(t *testing.T, path string, got, want any) {

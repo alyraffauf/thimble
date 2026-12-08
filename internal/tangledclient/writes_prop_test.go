@@ -18,12 +18,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/atpauth"
-	"github.com/alyraffauf/thimble/internal/knot"
-	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/knot"
+	"github.com/alyraffauf/thimble/internal/lex"
 )
 
 // --- Fake Tangled world: bot/owner PDS, Bobbin AppView, origin knot, decoy knot ---
@@ -61,8 +62,8 @@ type writeWorld struct {
 	conflictStatus atomic.Int32 // 409, or 400 with RecordAlreadyExists
 	commitDelay    atomic.Int64 // nanoseconds
 	appViewGetRec  atomic.Int32 // HTTP status Bobbin returns for com.atproto.repo.getRecord
-	declRepo       atomic.Value // string
-	mintsRkey      atomic.Bool  // knot rejects caller rkeys on createRecord and mints its own
+	declRepo       atomic.Pointer[string]
+	mintsRkey      atomic.Bool // knot rejects caller rkeys on createRecord and mints its own
 
 	decoyHits, knotPosts, attestPuts, awaitCalls atomic.Int64
 
@@ -71,13 +72,20 @@ type writeWorld struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(raw)
 }
 
 func recordCID(v map[string]any) string {
-	raw, _ := json.Marshal(v)
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
 	return makeValidCID(raw)
 }
 
@@ -92,7 +100,8 @@ func newWriteWorld(t *testing.T, opts worldOpts) *writeWorld {
 		records:   make(map[string]fakeRecord),
 	}
 	w.ticketURI = fmt.Sprintf("at://%s/%s/3k2yihcrp6f2c", w.repoDID, lex.CollectionTicket)
-	w.declRepo.Store(w.repoDID)
+	initDeclRepo := w.repoDID
+	w.declRepo.Store(&initDeclRepo)
 	w.conflictStatus.Store(http.StatusConflict)
 	w.appViewGetRec.Store(http.StatusOK)
 
@@ -106,7 +115,7 @@ func newWriteWorld(t *testing.T, opts worldOpts) *writeWorld {
 			writeJSON(rw, 200, map[string]any{
 				"uri":   fmt.Sprintf("at://%s/%s/%s", w.ownerDID, lex.CollectionRepoDeclaration, w.slug),
 				"cid":   makeValidCID([]byte("decl")),
-				"value": map[string]any{"$type": lex.CollectionRepoDeclaration, "repo": w.declRepo.Load().(string)},
+				"value": map[string]any{"$type": lex.CollectionRepoDeclaration, "repo": *w.declRepo.Load()},
 			})
 		case strings.HasSuffix(r.URL.Path, "com.atproto.repo.putRecord"):
 			var in map[string]any
@@ -164,12 +173,18 @@ func newWriteWorld(t *testing.T, opts worldOpts) *writeWorld {
 		repoKnot = opts.repoKnotURL
 	}
 	dir := identity.NewMockDirectory()
-	dir.Insert(identity.Identity{DID: syntax.DID(w.botDID), Handle: "bot.example.com",
-		Services: map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: w.pds.URL}}})
-	dir.Insert(identity.Identity{DID: syntax.DID(w.ownerDID), Handle: "owner.example.com",
-		Services: map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: ownerPDS}}})
-	dir.Insert(identity.Identity{DID: syntax.DID(w.repoDID),
-		Services: map[string]identity.ServiceEndpoint{"tangled_knot": {Type: "TangledKnot", URL: repoKnot}}})
+	dir.Insert(identity.Identity{
+		DID: syntax.DID(w.botDID), Handle: "bot.example.com",
+		Services: map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: w.pds.URL}},
+	})
+	dir.Insert(identity.Identity{
+		DID: syntax.DID(w.ownerDID), Handle: "owner.example.com",
+		Services: map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: ownerPDS}},
+	})
+	dir.Insert(identity.Identity{
+		DID:      syntax.DID(w.repoDID),
+		Services: map[string]identity.ServiceEndpoint{"tangled_knot": {Type: "TangledKnot", URL: repoKnot}},
+	})
 
 	authMgr, err := atpauth.NewSessionManager(atpauth.Options{
 		Account:          w.botDID,
@@ -381,7 +396,7 @@ func TestDIDSelectedRedirectsRefused(t *testing.T) {
 	}))
 	defer target.Close()
 	redirector := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		http.Redirect(rw, r, target.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+		http.Redirect(rw, r, target.URL+"/redirected", http.StatusTemporaryRedirect)
 	}))
 	defer redirector.Close()
 	patchURI := "at://did:plc:repoworld000000000000000/" + lex.CollectionPatch + "/3k2yihcrp6f2c"
@@ -434,7 +449,8 @@ func TestWriteUsesAuthoritativeKnotNotAppViewDecoy(t *testing.T) {
 func TestWriteRejectsForgedOwnerDeclaration(t *testing.T) {
 	t.Parallel()
 	w := newWriteWorld(t, worldOpts{allowInsecureLoopback: true})
-	w.declRepo.Store("did:plc:someotherrepo00000000000")
+	otherRepo := "did:plc:someotherrepo00000000000"
+	w.declRepo.Store(&otherRepo)
 	_, err := w.comment(context.Background(), "review body", CommentOptions{})
 	if err == nil || !strings.Contains(err.Error(), "owner declaration points to") {
 		t.Fatalf("forged declaration: want verification error, got %v", err)
@@ -497,14 +513,18 @@ func TestUpdateCommentPreservesSubjectReplyAndSwapsPriorCID(t *testing.T) {
 	w.mu.Lock()
 	in := w.writes[len(w.writes)-1]
 	w.mu.Unlock()
-	rec := in["record"].(map[string]any)
+	rec, ok := in["record"].(map[string]any)
+	if !ok {
+		t.Fatalf("record = %T, want map[string]any", in["record"])
+	}
 	if in["swapRecord"] != prior {
 		t.Fatalf("swapRecord=%v want prior CID %s", in["swapRecord"], prior)
 	}
 	if fmt.Sprint(rec["subject"]) != fmt.Sprint(subject) || fmt.Sprint(rec["replyTo"]) != fmt.Sprint(reply) {
 		t.Fatalf("update dropped subject/replyTo: subject=%v replyTo=%v", rec["subject"], rec["replyTo"])
 	}
-	if rec["createdAt"] != "2026-01-01T00:00:00Z" || rec["body"].(map[string]any)["text"] != "new summary" {
+	bodyMap, ok := rec["body"].(map[string]any)
+	if !ok || rec["createdAt"] != "2026-01-01T00:00:00Z" || bodyMap["text"] != "new summary" {
 		t.Fatalf("update record = %v", rec)
 	}
 }
@@ -597,8 +617,14 @@ func TestInvalid2xxReceiptWithCommittedRecordIsAttestedOnce(t *testing.T) {
 	if res.CID != committed.cid || w.attestPuts.Load() != 1 || w.awaitCalls.Load() != 1 {
 		t.Fatalf("res=%+v committed=%s attest=%d await=%d", res, committed.cid, w.attestPuts.Load(), w.awaitCalls.Load())
 	}
-	rec := atts[0]["record"].(map[string]any)
-	subj := rec["subject"].(map[string]any)
+	rec, ok := atts[0]["record"].(map[string]any)
+	if !ok {
+		t.Fatalf("attestation record = %T, want map[string]any", atts[0]["record"])
+	}
+	subj, ok := rec["subject"].(map[string]any)
+	if !ok {
+		t.Fatalf("attestation subject = %T, want map[string]any", rec["subject"])
+	}
 	if subj["cid"] != committed.cid || subj["uri"] != w.commentURI(rkey) || rec["change"] != "rev-9" {
 		t.Fatalf("attestation must use the reconciled CID and keep the receipt's change: %v", rec)
 	}
@@ -610,7 +636,7 @@ func TestAppViewDecodeFailureDoesNotFallBackButTransportDoes(t *testing.T) {
 	t.Parallel()
 	const repoDID = "did:plc:repoappview00000000000000"
 	patchURI := fmt.Sprintf("at://%s/%s/3k2yihcrp6f2c", repoDID, lex.CollectionPatch)
-	patchJSON, _ := json.Marshal(map[string]any{
+	patchJSON, err := json.Marshal(map[string]any{
 		"uri": patchURI,
 		"cid": makeValidCID([]byte("p")),
 		"value": map[string]any{
@@ -618,6 +644,9 @@ func TestAppViewDecodeFailureDoesNotFallBackButTransportDoes(t *testing.T) {
 			"base": map[string]any{"oid": strings.Repeat("1", 40)}, "head": map[string]any{"oid": strings.Repeat("2", 40)},
 		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var mode atomic.Int32 // 0: honest length, truncated JSON; 1: Content-Length promises more than sent
 	var knotHits atomic.Int64
 	bobbin := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -628,12 +657,16 @@ func TestAppViewDecodeFailureDoesNotFallBackButTransportDoes(t *testing.T) {
 			_, _ = rw.Write(body)
 			return
 		}
-		conn, buf, err := rw.(http.Hijacker).Hijack()
-		if err != nil {
+		hijacker, ok := rw.(http.Hijacker)
+		if !ok {
 			return
 		}
-		defer conn.Close()
-		fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(patchJSON))
+		conn, buf, hijackErr := hijacker.Hijack()
+		if hijackErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(patchJSON))
 		_, _ = buf.Write(body)
 		_ = buf.Flush()
 	}))
@@ -652,8 +685,8 @@ func TestAppViewDecodeFailureDoesNotFallBackButTransportDoes(t *testing.T) {
 	}
 
 	mode.Store(0)
-	if _, err := client.GetPatch(context.Background(), patchURI); !errors.Is(err, ErrResponseDecode) || knotHits.Load() != 0 {
-		t.Fatalf("truncated JSON syntax: want ErrResponseDecode without fallback, got %v (knot hits %d)", err, knotHits.Load())
+	if _, getErr := client.GetPatch(context.Background(), patchURI); !errors.Is(getErr, ErrResponseDecode) || knotHits.Load() != 0 {
+		t.Fatalf("truncated JSON syntax: want ErrResponseDecode without fallback, got %v (knot hits %d)", getErr, knotHits.Load())
 	}
 	mode.Store(1)
 	patch, err := client.GetPatch(context.Background(), patchURI)
@@ -665,10 +698,13 @@ func TestAppViewDecodeFailureDoesNotFallBackButTransportDoes(t *testing.T) {
 func TestAppViewPaddedResponsesRejected(t *testing.T) {
 	t.Parallel()
 	ticketURI := "at://did:plc:repopadded000000000000000/" + lex.CollectionTicket + "/3k2yihcrp6f2c"
-	valid, _ := json.Marshal(map[string]any{
+	valid, err := json.Marshal(map[string]any{
 		"uri": ticketURI, "cid": makeValidCID([]byte("t")), "createdAt": "2026-06-01T12:00:00Z", "state": "open",
 		"title": map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": "PR"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	const limit = 4096
 	for _, chunked := range []bool{false, true} {
 		for _, padded := range []bool{false, true} {
@@ -686,7 +722,9 @@ func TestAppViewPaddedResponsesRejected(t *testing.T) {
 					return
 				}
 				_, _ = rw.Write(body[:len(body)/2])
-				rw.(http.Flusher).Flush()
+				if flusher, ok := rw.(http.Flusher); ok {
+					flusher.Flush()
+				}
 				_, _ = rw.Write(body[len(body)/2:])
 			}))
 			dir := identity.NewMockDirectory()

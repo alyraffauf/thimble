@@ -12,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/bluesky-social/jetstream"
+	"pgregory.net/rapid"
+
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex"
@@ -19,9 +23,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/metrics"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/jetstream"
-	"pgregory.net/rapid"
 )
 
 const (
@@ -189,7 +190,7 @@ func (m *daemonEventSM) nextRev() string {
 	return syntax.NewTID(m.nextRevTime, 1).String()
 }
 
-func (m *daemonEventSM) updateLiveTicket(title, body, cid, editorDID string) {
+func (m *daemonEventSM) updateLiveTicket(title, body, cid string) {
 	tb := "main"
 	st := "open"
 	m.api.mu.Lock()
@@ -207,11 +208,11 @@ func (m *daemonEventSM) updateLiveTicket(title, body, cid, editorDID string) {
 		},
 		Author: &tangled.ActorDefs_ProfileViewBasic{Did: testOwnerDID, Handle: "alice.test"},
 	}
-	m.api.editors[m.ticketURI] = editorInfo{did: editorDID, cid: cid}
+	m.api.editors[m.ticketURI] = editorInfo{did: testOwnerDID, cid: cid}
 	m.api.mu.Unlock()
 }
 
-func (m *daemonEventSM) setLivePatch(rkey, headOID string) string {
+func (m *daemonEventSM) setLivePatch(rkey, headOID string) {
 	patchURI := fmt.Sprintf("at://%s/%s/%s", testRepoDID, lex.CollectionPatch, rkey)
 	m.api.mu.Lock()
 	existing := m.api.patches[m.ticketURI]
@@ -235,16 +236,15 @@ func (m *daemonEventSM) setLivePatch(rkey, headOID string) string {
 	}
 	m.api.editors[patchURI] = editorInfo{did: testOwnerDID, cid: testValidCID1}
 	m.api.mu.Unlock()
-	return patchURI
 }
 
-func makeTicketCommitEvent(did, rkey, op, rev, cid, title, body string) *jetstream.Event {
-	var jetOp jetstream.Operation = jetstream.OpCreate
+func makeTicketCommitEvent(rkey, op, rev, cid, title, body string) *jetstream.Event {
+	jetOp := jetstream.OpCreate
 	if op == "update" {
 		jetOp = jetstream.OpUpdate
 	}
 	return &jetstream.Event{
-		DID:           did,
+		DID:           testRepoDID,
 		Kind:          jetstream.KindCommit,
 		TimeUS:        1735689600_000000,
 		WitnessedAtUS: 1735689600_000000,
@@ -323,11 +323,11 @@ func (m *daemonEventSM) OpenNewPR(t *rapid.T) {
 	m.currentBody = "Implements feature"
 	m.currentBodyCID = testValidCID1
 	m.currentHeadOID = testHeadOID1
-	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID, testOwnerDID)
+	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID)
 	m.nextPatchID++
 	m.setLivePatch(fmt.Sprintf("3lf4p%s%04d", m.iterPrefix, m.nextPatchID), m.currentHeadOID)
 
-	ev := makeTicketCommitEvent(testRepoDID, m.ticketRkey, "create", m.nextRev(), m.currentBodyCID, m.currentTitle, m.currentBody)
+	ev := makeTicketCommitEvent(m.ticketRkey, "create", m.nextRev(), m.currentBodyCID, m.currentTitle, m.currentBody)
 	m.d.HandleEvent(m.ctx, ev)
 	m.d.Wait()
 
@@ -422,9 +422,9 @@ func (m *daemonEventSM) PauseViaTicketEdit(t *rapid.T) {
 	}
 	m.currentBody = "@bot.test pause"
 	m.currentBodyCID = m.pauseCID
-	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID, testOwnerDID)
+	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID)
 
-	ev := makeTicketCommitEvent(testRepoDID, m.ticketRkey, "update", rev, m.currentBodyCID, m.currentTitle, m.currentBody)
+	ev := makeTicketCommitEvent(m.ticketRkey, "update", rev, m.currentBodyCID, m.currentTitle, m.currentBody)
 	m.d.HandleEvent(m.ctx, ev)
 	m.d.Wait()
 
@@ -446,9 +446,9 @@ func (m *daemonEventSM) TitleEditWhilePaused(t *rapid.T) {
 		newCID = testValidCID1
 	}
 	m.currentBodyCID = newCID
-	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID, testOwnerDID)
+	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID)
 
-	ev := makeTicketCommitEvent(testRepoDID, m.ticketRkey, "update", m.nextRev(), m.currentBodyCID, m.currentTitle, m.currentBody)
+	ev := makeTicketCommitEvent(m.ticketRkey, "update", m.nextRev(), m.currentBodyCID, m.currentTitle, m.currentBody)
 	m.d.HandleEvent(m.ctx, ev)
 	m.d.Wait()
 	// Unchanged directive across adjacent edit -> MUST be ignored (no new pause confirmation).
@@ -467,9 +467,9 @@ func (m *daemonEventSM) UnpauseViaTicketEdit(t *rapid.T) {
 	}
 	m.currentBody = "@bot.test resume"
 	m.currentBodyCID = testValidCID1
-	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID, testOwnerDID)
+	m.updateLiveTicket(m.currentTitle, m.currentBody, m.currentBodyCID)
 
-	ev := makeTicketCommitEvent(testRepoDID, m.ticketRkey, "update", rev, m.currentBodyCID, m.currentTitle, m.currentBody)
+	ev := makeTicketCommitEvent(m.ticketRkey, "update", rev, m.currentBodyCID, m.currentTitle, m.currentBody)
 	m.d.HandleEvent(m.ctx, ev)
 	m.d.Wait()
 
@@ -501,7 +501,7 @@ func (m *daemonEventSM) IgnoredAuthorPR(t *rapid.T) {
 	}
 	m.api.mu.Unlock()
 
-	ev := makeTicketCommitEvent(testRepoDID, ignRkey, "create", m.nextRev(), testValidCID1, "Ignored PR", "body")
+	ev := makeTicketCommitEvent(ignRkey, "create", m.nextRev(), testValidCID1, "Ignored PR", "body")
 	m.d.HandleEvent(m.ctx, ev)
 	m.d.Wait()
 	// Ignored author must NEVER trigger a review.
@@ -657,13 +657,13 @@ func TestHealthEndpointsAndGracefulDrainProperty(t *testing.T) {
 			d.setReady(wantReady)
 
 			hz := httptest.NewRecorder()
-			h.ServeHTTP(hz, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			h.ServeHTTP(hz, httptest.NewRequestWithContext(ctx, http.MethodGet, "/healthz", http.NoBody))
 			if hz.Code != http.StatusOK || !strings.Contains(hz.Body.String(), `"ok"`) {
 				rt.Fatalf("/healthz unexpected: code=%d body=%q", hz.Code, hz.Body.String())
 			}
 
 			rz := httptest.NewRecorder()
-			h.ServeHTTP(rz, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			h.ServeHTTP(rz, httptest.NewRequestWithContext(ctx, http.MethodGet, "/readyz", http.NoBody))
 			if wantReady && rz.Code != http.StatusOK {
 				rt.Fatalf("/readyz ready=true got %d", rz.Code)
 			}
@@ -672,7 +672,7 @@ func TestHealthEndpointsAndGracefulDrainProperty(t *testing.T) {
 			}
 
 			mz := httptest.NewRecorder()
-			h.ServeHTTP(mz, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			h.ServeHTTP(mz, httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", http.NoBody))
 			if mz.Code != http.StatusOK {
 				rt.Fatalf("/metrics got %d", mz.Code)
 			}
@@ -686,13 +686,11 @@ func TestHealthEndpointsAndGracefulDrainProperty(t *testing.T) {
 		}
 
 		// Verify drainInFlight two-phase behavior.
-		jobCtx, cancelJobs := context.WithCancel(context.Background())
+		jobCtx, cancelJobs := context.WithCancel(ctx)
 		defer cancelJobs()
 
 		var jobSawCancel bool
-		d.sched.wg.Add(1)
-		go func() {
-			defer d.sched.wg.Done()
+		d.sched.wg.Go(func() {
 			switch mode {
 			case "completes_in_time":
 				select {
@@ -705,7 +703,7 @@ func TestHealthEndpointsAndGracefulDrainProperty(t *testing.T) {
 				<-jobCtx.Done()
 				jobSawCancel = true
 			}
-		}()
+		})
 
 		d.drainInFlight(cancelJobs)
 		if !d.draining.Load() {
@@ -800,7 +798,7 @@ func TestTicketTitleRevertWhilePausedDoesNotRetriggerCommand(t *testing.T) {
 	// 1. Pause PR at rev1, testValidCID2.
 	rev1 := syntax.NewTID(1735689600_001000, 1).String()
 	setTicket("Initial PR", "@bot.test pause", testValidCID2)
-	d.HandleEvent(ctx, makeTicketCommitEvent(testRepoDID, ticketRkey, "update", rev1, testValidCID2, "Initial PR", "@bot.test pause"))
+	d.HandleEvent(ctx, makeTicketCommitEvent(ticketRkey, "update", rev1, testValidCID2, "Initial PR", "@bot.test pause"))
 	d.Wait()
 	if got := len(api.posted); got != 1 {
 		t.Fatalf("after initial pause: posted=%d want 1", got)
@@ -809,7 +807,7 @@ func TestTicketTitleRevertWhilePausedDoesNotRetriggerCommand(t *testing.T) {
 	// 2. Edit title while paused -> new CID3, rev2 -> must be ignored.
 	rev2 := syntax.NewTID(1735689600_002000, 1).String()
 	setTicket("Edited title", "@bot.test pause", testValidCID3)
-	d.HandleEvent(ctx, makeTicketCommitEvent(testRepoDID, ticketRkey, "update", rev2, testValidCID3, "Edited title", "@bot.test pause"))
+	d.HandleEvent(ctx, makeTicketCommitEvent(ticketRkey, "update", rev2, testValidCID3, "Edited title", "@bot.test pause"))
 	d.Wait()
 	if got := len(api.posted); got != 1 {
 		t.Fatalf("after title edit while paused: posted=%d want 1", got)
@@ -818,7 +816,7 @@ func TestTicketTitleRevertWhilePausedDoesNotRetriggerCommand(t *testing.T) {
 	// 3. Revert title back to "Initial PR" -> same content CID2, new rev3 -> MUST be ignored!
 	rev3 := syntax.NewTID(1735689600_003000, 1).String()
 	setTicket("Initial PR", "@bot.test pause", testValidCID2)
-	d.HandleEvent(ctx, makeTicketCommitEvent(testRepoDID, ticketRkey, "update", rev3, testValidCID2, "Initial PR", "@bot.test pause"))
+	d.HandleEvent(ctx, makeTicketCommitEvent(ticketRkey, "update", rev3, testValidCID2, "Initial PR", "@bot.test pause"))
 	d.Wait()
 	if got := len(api.posted); got != 1 {
 		t.Fatalf("after title revert back to original CID while paused: posted=%d want 1", got)
@@ -827,7 +825,7 @@ func TestTicketTitleRevertWhilePausedDoesNotRetriggerCommand(t *testing.T) {
 	// 4. Resume PR -> rev4, CID1 -> must execute.
 	rev4 := syntax.NewTID(1735689600_004000, 1).String()
 	setTicket("Initial PR", "@bot.test resume", testValidCID1)
-	d.HandleEvent(ctx, makeTicketCommitEvent(testRepoDID, ticketRkey, "update", rev4, testValidCID1, "Initial PR", "@bot.test resume"))
+	d.HandleEvent(ctx, makeTicketCommitEvent(ticketRkey, "update", rev4, testValidCID1, "Initial PR", "@bot.test resume"))
 	d.Wait()
 	if got := len(api.posted); got != 2 {
 		t.Fatalf("after resume: posted=%d want 2", got)
@@ -841,21 +839,21 @@ func TestTicketTitleRevertWhilePausedDoesNotRetriggerCommand(t *testing.T) {
 	api.mu.Lock()
 	api.failTicketViewOnCall = 2
 	api.mu.Unlock()
-	d.HandleEvent(ctx, makeTicketCommitEvent(testRepoDID, ticketRkey, "update", rev5, testValidCID2, "Initial PR", "@bot.test pause"))
+	d.HandleEvent(ctx, makeTicketCommitEvent(ticketRkey, "update", rev5, testValidCID2, "Initial PR", "@bot.test pause"))
 	d.Wait()
 	if got := len(api.posted); got != 2 {
 		t.Fatalf("after failed re-pause attempt: posted=%d want 2", got)
 	}
 
 	// 6. Replay the exact same (rev5, CID2) commit once healthy -> MUST retry and succeed!
-	d.HandleEvent(ctx, makeTicketCommitEvent(testRepoDID, ticketRkey, "update", rev5, testValidCID2, "Initial PR", "@bot.test pause"))
+	d.HandleEvent(ctx, makeTicketCommitEvent(ticketRkey, "update", rev5, testValidCID2, "Initial PR", "@bot.test pause"))
 	d.Wait()
 	if got := len(api.posted); got != 3 {
 		t.Fatalf("after transient-failure stream replay of identical (rev, CID): posted=%d want 3", got)
 	}
 
 	// 7. Replaying (rev5, CID2) a second time after it already succeeded MUST be deduped!
-	d.HandleEvent(ctx, makeTicketCommitEvent(testRepoDID, ticketRkey, "update", rev5, testValidCID2, "Initial PR", "@bot.test pause"))
+	d.HandleEvent(ctx, makeTicketCommitEvent(ticketRkey, "update", rev5, testValidCID2, "Initial PR", "@bot.test pause"))
 	d.Wait()
 	if got := len(api.posted); got != 3 {
 		t.Fatalf("after duplicate replay of already-succeeded (rev, CID): posted=%d want 3", got)

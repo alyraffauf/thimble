@@ -101,7 +101,7 @@ func (sm *atomicFileSM) Read(t *rapid.T) {
 	key := rapid.SampledFrom(sm.keys).Draw(t, "key")
 	path := filepath.Join(sm.root, key)
 
-	got, err := os.ReadFile(path)
+	got, err := os.ReadFile(path) //nolint:gosec // test reads generated path under test root
 	want, ok := sm.files[key]
 	if ok {
 		if err != nil {
@@ -110,9 +110,9 @@ func (sm *atomicFileSM) Read(t *rapid.T) {
 		if !bytes.Equal(got, want.data) {
 			t.Fatalf("ReadFile(%q) content mismatch: got %d bytes, want %d bytes", key, len(got), len(want.data))
 		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			t.Fatalf("Lstat(%q): %v", key, err)
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			t.Fatalf("Lstat(%q): %v", key, statErr)
 		}
 		if info.Mode().Perm() != want.perm {
 			t.Fatalf("mode(%q) = %#o, want %#o", key, info.Mode().Perm(), want.perm)
@@ -217,7 +217,7 @@ func (sm *atomicFileSM) Check(t *rapid.T) {
 			if info.Mode().Perm() != want.perm {
 				t.Fatalf("perm(%q) = %#o, want %#o", name, info.Mode().Perm(), want.perm)
 			}
-			got, err := os.ReadFile(path)
+			got, err := os.ReadFile(path) //nolint:gosec // test reads generated path under test root
 			if err != nil {
 				t.Fatalf("ReadFile(%q): %v", name, err)
 			}
@@ -245,12 +245,8 @@ func (sm *atomicFileSM) Check(t *rapid.T) {
 
 func TestPropAtomicFile_StateMachine(t *testing.T) {
 	t.Parallel()
-	baseDir := t.TempDir()
 	rapid.Check(t, func(rt *rapid.T) {
-		root, err := os.MkdirTemp(baseDir, "sm-*")
-		if err != nil {
-			rt.Fatalf("MkdirTemp: %v", err)
-		}
+		root := t.TempDir()
 		defer func() { _ = os.RemoveAll(root) }()
 		sm := newAtomicFileSM(root)
 		rt.Repeat(rapid.StateMachineActions(sm))
@@ -268,7 +264,7 @@ func makeTaggedPayload(version uint32, size int) []byte {
 	buf := make([]byte, size)
 	binary.LittleEndian.PutUint32(buf[0:4], version)
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(size))
-	fill := byte(version*31 + 7)
+	fill := byte((version*31 + 7) & 0xff)
 	for i := 8; i < size; i++ {
 		buf[i] = fill ^ byte(i)
 	}
@@ -288,7 +284,7 @@ func verifyTaggedPayload(data []byte, valid map[uint32]int) error {
 	if len(data) != wantSize || len(data) != expectedSize {
 		return fmt.Errorf("torn length for version %d: got %d, header %d, expected %d", ver, len(data), wantSize, expectedSize)
 	}
-	fill := byte(ver*31 + 7)
+	fill := byte((ver*31 + 7) & 0xff)
 	for i := 8; i < len(data); i++ {
 		if data[i] != fill^byte(i) {
 			return fmt.Errorf("corrupted/torn byte at offset %d for version %d", i, ver)
@@ -299,16 +295,12 @@ func verifyTaggedPayload(data []byte, valid map[uint32]int) error {
 
 func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 	t.Parallel()
-	baseDir := t.TempDir()
 	rapid.Check(t, func(rt *rapid.T) {
 		numWriters := rapid.IntRange(2, 4).Draw(rt, "num_writers")
 		numReaders := rapid.IntRange(2, 4).Draw(rt, "num_readers")
 		writesPerWriter := rapid.IntRange(2, 4).Draw(rt, "writes_per_writer")
 
-		dir, err := os.MkdirTemp(baseDir, "lin-*")
-		if err != nil {
-			rt.Fatalf("MkdirTemp: %v", err)
-		}
+		dir := t.TempDir()
 		defer func() { _ = os.RemoveAll(dir) }()
 		target := filepath.Join(dir, "state.bin")
 
@@ -322,9 +314,9 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 
 		writerPayloads := make([][][]byte, numWriters)
 		var nextVer uint32 = 1
-		for w := 0; w < numWriters; w++ {
+		for w := range numWriters {
 			writerPayloads[w] = make([][]byte, writesPerWriter)
-			for i := 0; i < writesPerWriter; i++ {
+			for i := range writesPerWriter {
 				sz := rapid.IntRange(16, 4096).Draw(rt, fmt.Sprintf("sz_%d_%d", w, i))
 				v := nextVer
 				nextVer++
@@ -341,13 +333,11 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 
 		// Writers start only once every reader is reading.
 		var readersReady, readerWG sync.WaitGroup
-		for r := 0; r < numReaders; r++ {
+		for range numReaders {
 			readersReady.Add(1)
-			readerWG.Add(1)
-			go func() {
-				defer readerWG.Done()
+			readerWG.Go(func() {
 				for first := true; first || !stopReaders.Load(); first = false {
-					data, err := os.ReadFile(target)
+					data, err := os.ReadFile(target) //nolint:gosec // test reads temp file under t.TempDir()
 					if first {
 						readersReady.Done()
 					}
@@ -364,12 +354,12 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 						observedOnce.Do(func() { close(observed) })
 					}
 				}
-			}()
+			})
 		}
 		readersReady.Wait()
 
 		var writerWG sync.WaitGroup
-		for w := 0; w < numWriters; w++ {
+		for w := range numWriters {
 			writerWG.Add(1)
 			go func(w int) {
 				defer writerWG.Done()
@@ -402,11 +392,11 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 		}
 
 		// Final state must be intact and directory must have zero leftover temp files.
-		finalData, err := os.ReadFile(target)
+		finalData, err := os.ReadFile(target) //nolint:gosec // test reads temp file under t.TempDir()
 		if err != nil {
 			rt.Fatalf("final ReadFile: %v", err)
 		}
-		if err := verifyTaggedPayload(finalData, validSizes); err != nil {
+		if err = verifyTaggedPayload(finalData, validSizes); err != nil {
 			rt.Fatalf("final payload invalid: %v", err)
 		}
 		// The last rename overall is some writer's final write, never the seed.
@@ -432,26 +422,22 @@ func TestPropAtomicFile_ConcurrentWriterReaderLinearizability(t *testing.T) {
 
 func TestPropAtomicFile_ConcurrentCreateExclusiveSingleWinner(t *testing.T) {
 	t.Parallel()
-	baseDir := t.TempDir()
 	rapid.Check(t, func(rt *rapid.T) {
 		n := rapid.IntRange(2, 6).Draw(rt, "competitors")
 		perm := genPerm().Draw(rt, "perm")
-		dir, err := os.MkdirTemp(baseDir, "excl-*")
-		if err != nil {
-			rt.Fatalf("MkdirTemp: %v", err)
-		}
+		dir := t.TempDir()
 		defer func() { _ = os.RemoveAll(dir) }()
 		target := filepath.Join(dir, "exclusive.dat")
 
 		payloads := make([][]byte, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			payloads[i] = []byte(fmt.Sprintf("winner-%d-%s", i, rapid.StringN(4, 32, -1).Draw(rt, fmt.Sprintf("p_%d", i))))
 		}
 
 		start := make(chan struct{})
 		errs := make([]error, n)
 		var wg sync.WaitGroup
-		for i := 0; i < n; i++ {
+		for i := range n {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
@@ -476,7 +462,7 @@ func TestPropAtomicFile_ConcurrentCreateExclusiveSingleWinner(t *testing.T) {
 			rt.Fatalf("CreateExclusive had %d winners out of %d, want exactly 1", winners, n)
 		}
 
-		got, err := os.ReadFile(target)
+		got, err := os.ReadFile(target) //nolint:gosec // test reads temp file under t.TempDir()
 		if err != nil {
 			rt.Fatalf("ReadFile winner: %v", err)
 		}

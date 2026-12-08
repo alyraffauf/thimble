@@ -12,11 +12,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/atomicfile"
-	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+
+	"github.com/alyraffauf/thimble/internal/atomicfile"
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 var (
@@ -75,7 +76,7 @@ func (s *insecureFileStore) loadLocked() (*credentialRecord, error) {
 		}
 		return nil, fmt.Errorf("read credentials file %q: %w", s.path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxCredentialsFileBytes+1))
 	if err != nil {

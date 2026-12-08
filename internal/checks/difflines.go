@@ -66,13 +66,14 @@ func changedLines(ctx context.Context, dir, base, head string) changedLineSet {
 
 type parsedDiff struct {
 	changedLineSet
+
 	last string
 }
 
 // parseUnifiedZeroDiff extracts head-side added line ranges per file from
 // `git diff --unified=0` output.
 func parseUnifiedZeroDiff(out []byte) parsedDiff {
-	res := parsedDiff{changedLineSet: changedLineSet{files: map[string][]lineRange{}, complete: true}}
+	res := parsedDiff{files: map[string][]lineRange{}, complete: true}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	current := ""

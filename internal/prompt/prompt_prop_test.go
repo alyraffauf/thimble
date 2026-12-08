@@ -7,10 +7,11 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"pgregory.net/rapid"
+
 	"github.com/alyraffauf/thimble/internal/markdown"
 	"github.com/alyraffauf/thimble/internal/repoconfig"
 	"github.com/alyraffauf/thimble/internal/scope"
-	"pgregory.net/rapid"
 )
 
 func genUTF8Text(t *rapid.T, label string, maxRepeats int) string {
@@ -70,7 +71,7 @@ func genReviewInput(t *rapid.T) ReviewInput {
 
 	nRepoInst := rapid.IntRange(0, 2).Draw(t, "n_repo_inst")
 	var repoInst []repoconfig.InstructionDoc
-	for i := 0; i < nRepoInst; i++ {
+	for i := range nRepoInst {
 		repoInst = append(repoInst, repoconfig.InstructionDoc{
 			Path:      fmt.Sprintf("dir%d/AGENTS.md", i),
 			Content:   genUTF8Text(t, fmt.Sprintf("ri_%d", i), 3),
@@ -80,7 +81,7 @@ func genReviewInput(t *rapid.T) ReviewInput {
 
 	nPathInst := rapid.IntRange(0, 2).Draw(t, "n_path_inst")
 	var pathInst []repoconfig.MatchedPathInstruction
-	for i := 0; i < nPathInst; i++ {
+	for i := range nPathInst {
 		nMatched := rapid.IntRange(1, 12).Draw(t, fmt.Sprintf("pi_n_%d", i))
 		files := make([]string, nMatched)
 		for j := range files {
@@ -95,7 +96,7 @@ func genReviewInput(t *rapid.T) ReviewInput {
 
 	nIssues := rapid.IntRange(0, 2).Draw(t, "n_issues")
 	var issues []LinkedIssueContext
-	for i := 0; i < nIssues; i++ {
+	for i := range nIssues {
 		issues = append(issues, LinkedIssueContext{
 			Repo:  "aly.codes/thimble",
 			Rkey:  fmt.Sprintf("iss%d", i),
@@ -108,7 +109,7 @@ func genReviewInput(t *rapid.T) ReviewInput {
 
 	nCI := rapid.IntRange(0, 2).Draw(t, "n_ci")
 	var failingCI []FailingWorkflowContext
-	for i := 0; i < nCI; i++ {
+	for i := range nCI {
 		failingCI = append(failingCI, FailingWorkflowContext{
 			PipelineID:   fmt.Sprintf("pipe-%d", i),
 			WorkflowName: fmt.Sprintf("ci-%d", i),
@@ -121,7 +122,7 @@ func genReviewInput(t *rapid.T) ReviewInput {
 
 	nComments := rapid.IntRange(0, 20).Draw(t, "n_comments")
 	var comments []Comment
-	for i := 0; i < nComments; i++ {
+	for i := range nComments {
 		comments = append(comments, Comment{
 			EditorDID: rapid.SampledFrom([]string{"", "did:plc:user1"}).Draw(t, fmt.Sprintf("c_ed_%d", i)),
 			Body:      fmt.Sprintf("comment-%02d: %s", i, genUTF8Text(t, fmt.Sprintf("c_b_%d", i), 2)),
@@ -247,7 +248,7 @@ func TestPropBuildStructureDeterminismAndUTF8(t *testing.T) {
 			if !strings.Contains(out, "Trigger: A new patch round was submitted") {
 				t.Fatalf("TriggerNewPatch missing new patch trigger line")
 			}
-		default:
+		case scope.TriggerNone, scope.TriggerNewPR:
 			if !strings.Contains(out, "Trigger: New pull request opened.\n") {
 				t.Fatalf("default trigger missing new PR trigger line")
 			}
@@ -361,7 +362,7 @@ func TestPropPriorCommentsWindowAndBudget(t *testing.T) {
 		// Determine which tags appear and their offsets.
 		var shown []int
 		lastIdx := -1
-		for i := 0; i < n; i++ {
+		for i := range n {
 			tag := fmt.Sprintf("CMT_TAG_%03d", i)
 			pos := strings.Index(out, tag)
 			if pos >= 0 {
@@ -569,11 +570,11 @@ func TestPropPromptSectionCaps(t *testing.T) {
 		}
 
 		const discussionHeader = "Recent PR discussion (oldest first):\n"
-		start := strings.Index(out, discussionHeader)
-		if start < 0 {
+		_, after, ok := strings.Cut(out, discussionHeader)
+		if !ok {
 			t.Fatal("prompt missing discussion section")
 		}
-		discussion, _, _ := strings.Cut(out[start+len(discussionHeader):], "\n\n")
+		discussion, _, _ := strings.Cut(after, "\n\n")
 		discussion += "\n"
 		if strings.HasPrefix(discussion, "(showing latest ") {
 			_, discussion, _ = strings.Cut(discussion, "\n")

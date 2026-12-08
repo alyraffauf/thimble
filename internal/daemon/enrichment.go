@@ -203,6 +203,11 @@ func (d *Daemon) collectLinkedIssues(ctx context.Context, title, body, repoTarge
 	return out
 }
 
+type failedWorkflowTarget struct {
+	wfID string
+	ctx  prompt.FailingWorkflowContext
+}
+
 // collectFailingCI inspects Spindle CI pipelines for headOID and returns any
 // failed workflows with verified `/pipelines/<id>/workflow/<id>` URLs and
 // rolling-tail log excerpts fetched concurrently within the enrichment budget.
@@ -215,28 +220,7 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 	ciCtx, cancel := context.WithTimeout(ctx, enrichmentTimeout)
 	defer cancel()
 
-	var (
-		rs   *tangledclient.RepoSpindle
-		list *tangledclient.PipelineListView
-		err  error
-	)
-	if d.spindleOpener != nil {
-		rs, err = d.spindleOpener.OpenRepoSpindle(ciCtx, repoTarget)
-		if err != nil {
-			d.logger.Debug("open repo spindle failed during CI enrichment", "repo", repoTarget, "err", err)
-			return nil
-		}
-		if rs == nil {
-			return nil
-		}
-		list, err = rs.ListPipelinesForCommit(ciCtx, headOID)
-	} else {
-		list, err = d.tangled.ListPipelinesForCommit(ciCtx, repoTarget, headOID)
-	}
-	if err != nil {
-		d.logger.Debug("list CI pipelines failed during enrichment", "repo", repoTarget, "commit", headOID, "err", err)
-		return nil
-	}
+	rs, list := d.fetchPipelinesForCommit(ciCtx, repoTarget, headOID)
 	if list == nil || len(list.Pipelines) == 0 {
 		return nil
 	}
@@ -247,11 +231,48 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 	}
 
 	gitHost := strings.TrimRight(strings.TrimSpace(d.cfg.Tangled.GitHost), "/")
-	type failedTarget struct {
-		wfID string
-		ctx  prompt.FailingWorkflowContext
+	targets := collectFailedWorkflowTargets(matched, gitHost, repoTarget)
+	if len(targets) == 0 {
+		return nil
 	}
-	targets := make([]failedTarget, 0, maxFailingWorkflows)
+
+	d.populateFailedWorkflowLogs(ciCtx, rs, repoTarget, matched.ID, targets)
+
+	failing := make([]prompt.FailingWorkflowContext, len(targets))
+	for i := range targets {
+		failing[i] = targets[i].ctx
+	}
+	return failing
+}
+
+func (d *Daemon) fetchPipelinesForCommit(ctx context.Context, repoTarget, headOID string) (*tangledclient.RepoSpindle, *tangledclient.PipelineListView) {
+	var (
+		rs   *tangledclient.RepoSpindle
+		list *tangledclient.PipelineListView
+		err  error
+	)
+	if d.spindleOpener != nil {
+		rs, err = d.spindleOpener.OpenRepoSpindle(ctx, repoTarget)
+		if err != nil {
+			d.logger.Debug("open repo spindle failed during CI enrichment", "repo", repoTarget, "err", err)
+			return nil, nil
+		}
+		if rs == nil {
+			return nil, nil
+		}
+		list, err = rs.ListPipelinesForCommit(ctx, headOID)
+	} else {
+		list, err = d.tangled.ListPipelinesForCommit(ctx, repoTarget, headOID)
+	}
+	if err != nil {
+		d.logger.Debug("list CI pipelines failed during enrichment", "repo", repoTarget, "commit", headOID, "err", err)
+		return nil, nil
+	}
+	return rs, list
+}
+
+func collectFailedWorkflowTargets(matched *spindle.Pipeline, gitHost, repoTarget string) []failedWorkflowTarget {
+	targets := make([]failedWorkflowTarget, 0, maxFailingWorkflows)
 	for _, wf := range matched.Workflows {
 		if !isFailedWorkflowStatus(wf.Status) {
 			continue
@@ -273,7 +294,7 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 				url.PathEscape(wfID),
 			)
 		}
-		targets = append(targets, failedTarget{
+		targets = append(targets, failedWorkflowTarget{
 			wfID: wfID,
 			ctx: prompt.FailingWorkflowContext{
 				PipelineID:   matched.ID,
@@ -287,10 +308,15 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 			break
 		}
 	}
-	if len(targets) == 0 {
-		return nil
-	}
+	return targets
+}
 
+func (d *Daemon) populateFailedWorkflowLogs(
+	ctx context.Context,
+	rs *tangledclient.RepoSpindle,
+	repoTarget, pipelineID string,
+	targets []failedWorkflowTarget,
+) {
 	var wg sync.WaitGroup
 	for i := range targets {
 		wfID := targets[i].wfID
@@ -314,24 +340,18 @@ func (d *Daemon) collectFailingCI(ctx context.Context, repoTarget, headOID, sour
 				lerr error
 			)
 			if rs != nil {
-				logs, lerr = rs.CollectLogs(ciCtx, matched.ID, opts)
+				logs, lerr = rs.CollectLogs(ctx, pipelineID, opts)
 			} else {
-				logs, lerr = d.tangled.CollectPipelineLogs(ciCtx, repoTarget, matched.ID, opts)
+				logs, lerr = d.tangled.CollectPipelineLogs(ctx, repoTarget, pipelineID, opts)
 			}
 			if lerr != nil {
-				d.logger.Debug("collect CI workflow logs failed", "repo", repoTarget, "pipeline_id", matched.ID, "workflow", id, "err", lerr)
+				d.logger.Debug("collect CI workflow logs failed", "repo", repoTarget, "pipeline_id", pipelineID, "workflow", id, "err", lerr)
 			} else if logs != nil {
 				targets[idx].ctx.LogTail = formatLogTail(logs, maxWorkflowLogTailLen)
 			}
 		}(i, wfID)
 	}
 	wg.Wait()
-
-	failing := make([]prompt.FailingWorkflowContext, len(targets))
-	for i := range targets {
-		failing[i] = targets[i].ctx
-	}
-	return failing
 }
 
 // selectMatchingPipeline picks the most relevant pipeline for headOID, preferring
@@ -373,6 +393,7 @@ func selectMatchingPipeline(pipelines []spindle.Pipeline, headOID, sourceBranch,
 	return best
 }
 
+//nolint:forbidigo // spindle.Pipeline.Trigger is a schema-less JSON payload map
 func pipelineTriggerScore(trigger map[string]any, sourceBranch, targetBranch string) int {
 	if len(trigger) == 0 {
 		return 1

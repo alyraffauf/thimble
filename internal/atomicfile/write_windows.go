@@ -18,7 +18,7 @@ func Write(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err = os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
@@ -34,7 +34,7 @@ func CreateExclusive(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := moveNoReplace(tmpName, path); err != nil {
+	if err = moveNoReplace(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
@@ -52,7 +52,7 @@ func moveNoReplace(from, to string) error {
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
 	}
-	if err := windows.MoveFileEx(fromPtr, toPtr, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+	if err = windows.MoveFileEx(fromPtr, toPtr, windows.MOVEFILE_WRITE_THROUGH); err != nil {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
 	}
 	return nil
@@ -71,13 +71,13 @@ func stageTemp(dir string, data []byte, perm os.FileMode) (name string, err erro
 			_ = os.Remove(tmp.Name())
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
+	if _, err = tmp.Write(data); err != nil {
 		return "", err
 	}
-	if err := syncFile(tmp); err != nil {
+	if err = syncFile(tmp); err != nil {
 		return "", err
 	}
-	if err := tmp.Close(); err != nil {
+	if err = tmp.Close(); err != nil {
 		return "", err
 	}
 	_ = os.Chmod(tmp.Name(), perm)

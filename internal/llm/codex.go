@@ -25,8 +25,8 @@ const (
 // CodexTokenSource provides ChatGPT OAuth access tokens and account IDs for
 // the Codex backend. *codexauth.TokenManager implements this interface.
 type CodexTokenSource interface {
-	AccessToken(ctx context.Context) (accessToken string, accountID string, err error)
-	ForceRefresh(ctx context.Context, rejectedAccessToken, rejectedAccountID string) (accessToken string, accountID string, err error)
+	AccessToken(ctx context.Context) (accessToken, accountID string, err error)
+	ForceRefresh(ctx context.Context, rejectedAccessToken, rejectedAccountID string) (accessToken, accountID string, err error)
 }
 
 type codexAPIError struct {
@@ -169,13 +169,13 @@ func (p *CodexProvider) Chat(ctx context.Context, req ChatRequest) (ChatResponse
 			return ChatResponse{}, retryDecision{}, fmt.Errorf("build codex request: %w", err)
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+token)
-		httpReq.Header.Set("chatgpt-account-id", accountID)
-		httpReq.Header.Set("originator", "thimble")
-		httpReq.Header.Set("user-agent", "thimble")
-		httpReq.Header.Set("openai-beta", "responses=experimental")
-		httpReq.Header.Set("x-codex-routing-hint", "model="+req.Model)
-		httpReq.Header.Set("session_id", sessionID)
-		httpReq.Header.Set("x-client-request-id", newRandomHex(16))
+		httpReq.Header.Set("Chatgpt-Account-Id", accountID)
+		httpReq.Header.Set("Originator", "thimble")
+		httpReq.Header.Set("User-Agent", "thimble")
+		httpReq.Header.Set("Openai-Beta", "responses=experimental")
+		httpReq.Header.Set("X-Codex-Routing-Hint", "model="+req.Model)
+		httpReq.Header.Set("Session_id", sessionID)
+		httpReq.Header.Set("X-Client-Request-Id", newRandomHex(16))
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 
@@ -358,78 +358,80 @@ func parseCodexSSE(r io.Reader) (ChatResponse, error) {
 	return parseCodexSSELimited(r, maxCodexSSEBytes)
 }
 
+type codexSSEParser struct {
+	dataLines   []string
+	fallbackOut []json.RawMessage
+	completed   *codexResponsePayload
+	terminal    bool
+}
+
+func (p *codexSSEParser) flush() error {
+	if len(p.dataLines) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(strings.Join(p.dataLines, "\n"))
+	p.dataLines = p.dataLines[:0]
+	if raw == "" || raw == "[DONE]" {
+		return nil
+	}
+
+	var ev struct {
+		Type     string                `json:"type"`
+		Response *codexResponsePayload `json:"response"`
+		Item     json.RawMessage       `json:"item"`
+		Error    *codexStreamError     `json:"error"`
+		Code     string                `json:"code"`
+		Message  string                `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		return fmt.Errorf("codex SSE protocol error: invalid JSON event: %w", err)
+	}
+
+	switch ev.Type {
+	case "response.output_item.done":
+		if len(bytes.TrimSpace(ev.Item)) == 0 {
+			return errors.New("codex SSE protocol error: response.output_item.done missing item")
+		}
+		p.fallbackOut = append(p.fallbackOut, ev.Item)
+	case "response.completed":
+		if ev.Response == nil {
+			return errors.New("codex SSE protocol error: response.completed missing response payload")
+		}
+		p.completed = ev.Response
+		p.terminal = true
+	case "response.incomplete":
+		reason := "unknown"
+		if ev.Response != nil && ev.Response.IncompleteDetails != nil && strings.TrimSpace(ev.Response.IncompleteDetails.Reason) != "" {
+			reason = strings.TrimSpace(ev.Response.IncompleteDetails.Reason)
+		}
+		return &codexAPIError{
+			Retryable: false,
+			Message:   fmt.Sprintf("codex response incomplete (%s)", reason),
+		}
+	case "response.failed":
+		if ev.Response != nil && ev.Response.Error != nil {
+			return classifyCodexStreamError(ev.Response.Error)
+		}
+		return &codexAPIError{Retryable: false, Message: "codex response failed"}
+	case "error":
+		if ev.Error != nil {
+			return classifyCodexStreamError(ev.Error)
+		}
+		return classifyCodexStreamError(&codexStreamError{
+			Code:    ev.Code,
+			Message: ev.Message,
+		})
+	}
+	return nil
+}
+
 // parseCodexSSELimited parses a Codex Responses SSE stream, reading at most
 // limit bytes. Lines may end in "\n", "\r\n", or a bare "\r" (WHATWG SSE).
 // An event that is not terminated by a blank line before EOF is discarded,
 // so a truncated stream never reports a completed turn.
 func parseCodexSSELimited(r io.Reader, limit int64) (ChatResponse, error) {
 	lines := sseLineReader{br: bufio.NewReaderSize(&capReader{r: r, remaining: limit}, 64*1024)}
-	var (
-		dataLines   []string
-		fallbackOut []json.RawMessage
-		completed   *codexResponsePayload
-		terminal    bool
-	)
-
-	flush := func() error {
-		if len(dataLines) == 0 {
-			return nil
-		}
-		raw := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
-		if raw == "" || raw == "[DONE]" {
-			return nil
-		}
-
-		var ev struct {
-			Type     string                `json:"type"`
-			Response *codexResponsePayload `json:"response"`
-			Item     json.RawMessage       `json:"item"`
-			Error    *codexStreamError     `json:"error"`
-			Code     string                `json:"code"`
-			Message  string                `json:"message"`
-		}
-		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
-			return fmt.Errorf("codex SSE protocol error: invalid JSON event: %w", err)
-		}
-
-		switch ev.Type {
-		case "response.output_item.done":
-			if len(bytes.TrimSpace(ev.Item)) == 0 {
-				return errors.New("codex SSE protocol error: response.output_item.done missing item")
-			}
-			fallbackOut = append(fallbackOut, ev.Item)
-		case "response.completed":
-			if ev.Response == nil {
-				return errors.New("codex SSE protocol error: response.completed missing response payload")
-			}
-			completed = ev.Response
-			terminal = true
-		case "response.incomplete":
-			reason := "unknown"
-			if ev.Response != nil && ev.Response.IncompleteDetails != nil && strings.TrimSpace(ev.Response.IncompleteDetails.Reason) != "" {
-				reason = strings.TrimSpace(ev.Response.IncompleteDetails.Reason)
-			}
-			return &codexAPIError{
-				Retryable: false,
-				Message:   fmt.Sprintf("codex response incomplete (%s)", reason),
-			}
-		case "response.failed":
-			if ev.Response != nil && ev.Response.Error != nil {
-				return classifyCodexStreamError(ev.Response.Error)
-			}
-			return &codexAPIError{Retryable: false, Message: "codex response failed"}
-		case "error":
-			if ev.Error != nil {
-				return classifyCodexStreamError(ev.Error)
-			}
-			return classifyCodexStreamError(&codexStreamError{
-				Code:    ev.Code,
-				Message: ev.Message,
-			})
-		}
-		return nil
-	}
+	var parser codexSSEParser
 
 	for {
 		line, err := lines.next()
@@ -452,10 +454,10 @@ func parseCodexSSELimited(r io.Reader, limit int64) (ChatResponse, error) {
 			}
 		}
 		if len(line) == 0 {
-			if ferr := flush(); ferr != nil {
+			if ferr := parser.flush(); ferr != nil {
 				return ChatResponse{}, ferr
 			}
-			if terminal {
+			if parser.terminal {
 				break
 			}
 			continue
@@ -468,20 +470,20 @@ func parseCodexSSELimited(r io.Reader, limit int64) (ChatResponse, error) {
 			value = strings.TrimPrefix(value, " ")
 		}
 		if field == "data" {
-			dataLines = append(dataLines, value)
+			parser.dataLines = append(parser.dataLines, value)
 		}
 	}
 
-	if !terminal || completed == nil {
+	if !parser.terminal || parser.completed == nil {
 		return ChatResponse{}, &codexAPIError{
 			Retryable: true,
 			Message:   "codex stream ended without response.completed event",
 		}
 	}
 
-	outputItems := completed.Output
-	if len(outputItems) == 0 && len(fallbackOut) > 0 {
-		outputItems = fallbackOut
+	outputItems := parser.completed.Output
+	if len(outputItems) == 0 && len(parser.fallbackOut) > 0 {
+		outputItems = parser.fallbackOut
 	}
 
 	blocks, hasToolCall, err := decodeCodexOutputItems(outputItems)
@@ -497,11 +499,11 @@ func parseCodexSSELimited(r io.Reader, limit int64) (ChatResponse, error) {
 	return ChatResponse{
 		Content:    blocks,
 		StopReason: stopReason,
-		Model:      completed.Model,
+		Model:      parser.completed.Model,
 		Usage: Usage{
-			InputTokens:     completed.Usage.InputTokens,
-			OutputTokens:    completed.Usage.OutputTokens,
-			CacheReadTokens: completed.Usage.InputTokensDetails.CachedTokens,
+			InputTokens:     parser.completed.Usage.InputTokens,
+			OutputTokens:    parser.completed.Usage.OutputTokens,
+			CacheReadTokens: parser.completed.Usage.InputTokensDetails.CachedTokens,
 		},
 	}, nil
 }

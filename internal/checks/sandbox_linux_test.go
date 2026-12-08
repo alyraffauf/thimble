@@ -40,18 +40,19 @@ func TestSandboxConfinesAnalyzer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		for {
-			c, err := ln.Accept()
-			if err != nil {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
 				return
 			}
-			c.Close()
+			_ = c.Close()
 		}
 	}()
 
@@ -75,7 +76,7 @@ func TestSandboxConfinesAnalyzer(t *testing.T) {
 		t.Fatalf("runSandboxed: %v (stderr: %s)", err, out.Stderr)
 	}
 	got := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSpace(string(out.Stdout)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out.Stdout)), "\n") {
 		k, v, _ := strings.Cut(line, "=")
 		got[k] = v
 	}

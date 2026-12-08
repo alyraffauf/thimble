@@ -73,9 +73,16 @@ type LogCollectionResult struct {
 	Description string             `json:"description,omitempty"`
 }
 
-// CollectLogs streams CBOR pipeline log events over WebSocket until the stream
-// finishes, the timeout elapses, or output / read limits are reached.
-func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, opts LogCollectionOptions) (*LogCollectionResult, error) {
+type logBudgets struct {
+	maxEvents     int
+	maxBytes      int
+	maxReadEvents int
+	maxReadBytes  int
+	timeout       time.Duration
+	tail          bool
+}
+
+func resolveLogBudgets(opts LogCollectionOptions) logBudgets {
 	maxEvents := opts.MaxEvents
 	if maxEvents <= 0 {
 		maxEvents = 500
@@ -96,6 +103,117 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
+	return logBudgets{
+		maxEvents:     maxEvents,
+		maxBytes:      maxBytes,
+		maxReadEvents: maxReadEvents,
+		maxReadBytes:  maxReadBytes,
+		timeout:       timeout,
+		tail:          opts.Tail,
+	}
+}
+
+type logCollector struct {
+	budgets        logBudgets
+	result         *LogCollectionResult
+	retainedSizes  []int
+	retainedBytes  int
+	totalFrames    int
+	totalWireBytes int
+}
+
+func (lc *logCollector) handleReadError(ctx, streamCtx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(streamCtx.Err(), context.DeadlineExceeded) {
+		lc.result.Truncated = true
+		lc.result.StopReason = "timeout"
+		return nil
+	}
+	closeStatus := websocket.CloseStatus(err)
+	if closeStatus == websocket.StatusNormalClosure {
+		lc.result.StopReason = "eof"
+		return nil
+	}
+	if closeStatus == websocket.StatusGoingAway {
+		lc.result.Truncated = true
+		lc.result.StopReason = "closed"
+		return nil
+	}
+	return fmt.Errorf("read pipeline log stream: %w", err)
+}
+
+func (lc *logCollector) recordWireFrame(size int, conn *websocket.Conn) bool {
+	lc.totalFrames++
+	lc.totalWireBytes += size
+	lc.result.BytesRead = lc.totalWireBytes
+	if lc.totalWireBytes > lc.budgets.maxReadBytes {
+		lc.result.Truncated = true
+		lc.result.StopReason = "max_read_bytes"
+		_ = conn.CloseNow()
+		return true
+	}
+	if lc.totalFrames > lc.budgets.maxReadEvents {
+		lc.result.Truncated = true
+		lc.result.StopReason = "max_read_events"
+		return true
+	}
+	return false
+}
+
+func (lc *logCollector) readBudgetExhausted() bool {
+	if lc.totalWireBytes >= lc.budgets.maxReadBytes {
+		lc.result.Truncated = true
+		lc.result.StopReason = "max_read_bytes"
+		return true
+	}
+	if lc.totalFrames >= lc.budgets.maxReadEvents {
+		lc.result.Truncated = true
+		lc.result.StopReason = "max_read_events"
+		return true
+	}
+	return false
+}
+
+func (lc *logCollector) retainEvent(event PipelineLogEvent, evBytes int) bool {
+	if lc.budgets.tail {
+		if evBytes <= lc.budgets.maxBytes {
+			for len(lc.result.Events) > 0 && (len(lc.result.Events) >= lc.budgets.maxEvents || lc.retainedBytes+evBytes > lc.budgets.maxBytes) {
+				lc.result.Events[0] = PipelineLogEvent{}
+				lc.result.Events = lc.result.Events[1:]
+				lc.retainedBytes -= lc.retainedSizes[0]
+				lc.retainedSizes = lc.retainedSizes[1:]
+				lc.result.Truncated = true
+			}
+			lc.result.Events = append(lc.result.Events, event)
+			lc.retainedSizes = append(lc.retainedSizes, evBytes)
+			lc.retainedBytes += evBytes
+		} else {
+			lc.result.Truncated = true
+		}
+		return lc.readBudgetExhausted()
+	}
+
+	if lc.retainedBytes+evBytes > lc.budgets.maxBytes {
+		lc.result.Truncated = true
+		lc.result.StopReason = "max_bytes"
+		return true
+	}
+	lc.result.Events = append(lc.result.Events, event)
+	lc.retainedBytes += evBytes
+	if len(lc.result.Events) >= lc.budgets.maxEvents {
+		lc.result.Truncated = true
+		lc.result.StopReason = "max_events"
+		return true
+	}
+	return lc.readBudgetExhausted()
+}
+
+// CollectLogs streams CBOR pipeline log events over WebSocket until the stream
+// finishes, the timeout elapses, or output / read limits are reached.
+func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, opts LogCollectionOptions) (*LogCollectionResult, error) {
+	budgets := resolveLogBudgets(opts)
 
 	wsURL, err := c.logsWebSocketURL(repoDID, pipelineID, opts.Workflows)
 	if err != nil {
@@ -104,58 +222,42 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 
 	// The handshake gets its own bound so a slow upgrade cannot consume the
 	// streaming budget; Timeout applies only once the subscription is open.
-	dialCtx, cancelDial := context.WithTimeout(ctx, max(timeout, minLogDialTimeout))
-	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+	dialCtx, cancelDial := context.WithTimeout(ctx, max(budgets.timeout, minLogDialTimeout))
+	conn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPClient: c.httpClient,
 	})
 	cancelDial()
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("connect pipeline log subscription: %w", err)
 	}
-	defer conn.CloseNow()
+	defer func() { _ = conn.CloseNow() }()
 	conn.SetReadLimit(maxPipelineLogMessageBytes)
 
-	streamCtx, cancel := context.WithTimeout(ctx, timeout)
+	streamCtx, cancel := context.WithTimeout(ctx, budgets.timeout)
 	defer cancel()
 
-	result := &LogCollectionResult{
-		Events:     make([]PipelineLogEvent, 0),
-		StopReason: "eof",
-		PipelineID: pipelineID,
+	lc := &logCollector{
+		budgets: budgets,
+		result: &LogCollectionResult{
+			Events:     make([]PipelineLogEvent, 0),
+			StopReason: "eof",
+			PipelineID: pipelineID,
+		},
 	}
-
-	var (
-		retainedSizes  []int
-		retainedBytes  int
-		totalFrames    int
-		totalWireBytes int
-	)
 
 	for {
 		// Read at most one byte past the remaining budget so an oversized
 		// message cannot pull a full maxPipelineLogMessageBytes off the wire.
-		remaining := maxReadBytes - totalWireBytes
-		msgType, data, err := readLogMessage(streamCtx, conn, min(int64(maxPipelineLogMessageBytes), int64(remaining)+1))
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		remaining := budgets.maxReadBytes - lc.totalWireBytes
+		msgType, data, readErr := readLogMessage(streamCtx, conn, min(int64(maxPipelineLogMessageBytes), int64(remaining)+1))
+		if readErr != nil {
+			if retErr := lc.handleReadError(ctx, streamCtx, readErr); retErr != nil {
+				return nil, retErr
 			}
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(streamCtx.Err(), context.DeadlineExceeded) {
-				result.Truncated = true
-				result.StopReason = "timeout"
-				break
-			}
-			closeStatus := websocket.CloseStatus(err)
-			if closeStatus == websocket.StatusNormalClosure {
-				result.StopReason = "eof"
-				break
-			}
-			if closeStatus == websocket.StatusGoingAway {
-				result.Truncated = true
-				result.StopReason = "closed"
-				break
-			}
-			return nil, fmt.Errorf("read pipeline log stream: %w", err)
+			break
 		}
 		if msgType != websocket.MessageBinary {
 			return nil, fmt.Errorf("read pipeline log stream: expected binary frame, got %s", msgType.String())
@@ -163,99 +265,33 @@ func (c *Client) CollectLogs(ctx context.Context, repoDID, pipelineID string, op
 
 		// Account for every raw frame and wire byte before decoding so unknown
 		// frames and both head/tail modes honor the stream read budgets.
-		totalFrames++
-		totalWireBytes += len(data)
-		result.BytesRead = totalWireBytes
-		if totalWireBytes > maxReadBytes {
-			result.Truncated = true
-			result.StopReason = "max_read_bytes"
-			conn.CloseNow()
-			break
-		}
-		if totalFrames > maxReadEvents {
-			result.Truncated = true
-			result.StopReason = "max_read_events"
+		if lc.recordWireFrame(len(data), conn) {
 			break
 		}
 
-		event, err := DecodeLogEvent(data)
-		if err != nil {
-			return nil, err
-		}
-		if event == nil {
-			if totalWireBytes >= maxReadBytes {
-				result.Truncated = true
-				result.StopReason = "max_read_bytes"
-				break
-			}
-			if totalFrames >= maxReadEvents {
-				result.Truncated = true
-				result.StopReason = "max_read_events"
+		event, decodeErr := DecodeLogEvent(data)
+		if errors.Is(decodeErr, ErrUnknownLogEventType) {
+			if lc.readBudgetExhausted() {
 				break
 			}
 			continue
 		}
-
-		encoded, err := json.Marshal(event)
-		if err != nil {
-			return nil, fmt.Errorf("marshal pipeline log event: %w", err)
-		}
-		evBytes := len(encoded)
-
-		if opts.Tail {
-			if evBytes <= maxBytes {
-				for len(result.Events) > 0 && (len(result.Events) >= maxEvents || retainedBytes+evBytes > maxBytes) {
-					result.Events[0] = PipelineLogEvent{}
-					result.Events = result.Events[1:]
-					retainedBytes -= retainedSizes[0]
-					retainedSizes = retainedSizes[1:]
-					result.Truncated = true
-				}
-				result.Events = append(result.Events, *event)
-				retainedSizes = append(retainedSizes, evBytes)
-				retainedBytes += evBytes
-			} else {
-				result.Truncated = true
-			}
-			if totalWireBytes >= maxReadBytes {
-				result.Truncated = true
-				result.StopReason = "max_read_bytes"
-				break
-			}
-			if totalFrames >= maxReadEvents {
-				result.Truncated = true
-				result.StopReason = "max_read_events"
-				break
-			}
-			continue
+		if decodeErr != nil {
+			return nil, decodeErr
 		}
 
-		if retainedBytes+evBytes > maxBytes {
-			result.Truncated = true
-			result.StopReason = "max_bytes"
-			break
+		encoded, marshalErr := json.Marshal(event)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("marshal pipeline log event: %w", marshalErr)
 		}
-		result.Events = append(result.Events, *event)
-		retainedBytes += evBytes
-		if len(result.Events) >= maxEvents {
-			result.Truncated = true
-			result.StopReason = "max_events"
-			break
-		}
-		if totalWireBytes >= maxReadBytes {
-			result.Truncated = true
-			result.StopReason = "max_read_bytes"
-			break
-		}
-		if totalFrames >= maxReadEvents {
-			result.Truncated = true
-			result.StopReason = "max_read_events"
+
+		if lc.retainEvent(*event, len(encoded)) {
 			break
 		}
 	}
 
-	result.EventCount = len(result.Events)
-	return result, nil
+	lc.result.EventCount = len(lc.result.Events)
+	return lc.result, nil
 }
 
 // readLogMessage reads the next WebSocket message, consuming at most limit

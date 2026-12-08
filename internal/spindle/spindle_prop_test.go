@@ -17,9 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/netpolicy"
 	"github.com/coder/websocket"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/netpolicy"
 )
 
 // --- Independent minimal RFC 8949 CBOR encoder (zero shared code with spindle/cbor.go) ---
@@ -218,14 +219,14 @@ func TestPropDecodeLogEventRoundTripAndMutations(t *testing.T) {
 				t.Fatalf("data round-trip mismatch:\n got: %+v\nwant: %+v", *ev.Data, d)
 			}
 
-		case 2: // unknown op=1 type -> (nil, nil)
+		case 2: // unknown op=1 type -> (nil, ErrUnknownLogEventType)
 			tName := rapid.SampledFrom([]string{"#heartbeat", "#meta", "#status", ""}).Draw(t, "unk_t")
 			val := rapid.StringN(0, 20, -1).Draw(t, "unk_v")
 			validFrame = encodeUnknownFrame(tName, cborKV{"k", cborEncodeText(val)})
 
 			ev, err := DecodeLogEvent(validFrame)
-			if err != nil || ev != nil {
-				t.Fatalf("unknown op=1 frame want (nil, nil), got (%+v, %v)", ev, err)
+			if !errors.Is(err, ErrUnknownLogEventType) || ev != nil {
+				t.Fatalf("unknown op=1 frame want (nil, ErrUnknownLogEventType), got (%+v, %v)", ev, err)
 			}
 
 		case 3: // op=-1 error frame -> error mentioning error name & message
@@ -252,16 +253,16 @@ func TestPropDecodeLogEventRoundTripAndMutations(t *testing.T) {
 		// Truncation at any strict prefix must be cleanly rejected and never panic.
 		if len(validFrame) > 1 {
 			cut := rapid.IntRange(0, len(validFrame)-1).Draw(t, "cut")
-			if ev, err := DecodeLogEvent(validFrame[:cut]); err == nil {
-				t.Fatalf("truncated frame (cut=%d/%d, kind=%d) unexpectedly succeeded: %+v", cut, len(validFrame), kind, ev)
+			if ev, err := DecodeLogEvent(validFrame[:cut]); err == nil || errors.Is(err, ErrUnknownLogEventType) {
+				t.Fatalf("truncated frame (cut=%d/%d, kind=%d) unexpectedly succeeded: (%+v, %v)", cut, len(validFrame), kind, ev, err)
 			}
 		}
 
 		// Appending trailing garbage bytes must be cleanly rejected (including unknown op=1 types).
 		trailing := rapid.SliceOfN(rapid.Byte(), 1, 8).Draw(t, "trailing")
 		withTrailing := append(append([]byte(nil), validFrame...), trailing...)
-		if ev, err := DecodeLogEvent(withTrailing); err == nil {
-			t.Fatalf("frame with trailing bytes (kind=%d) unexpectedly succeeded: %+v", kind, ev)
+		if ev, err := DecodeLogEvent(withTrailing); err == nil || errors.Is(err, ErrUnknownLogEventType) {
+			t.Fatalf("frame with trailing bytes (kind=%d) unexpectedly succeeded: (%+v, %v)", kind, ev, err)
 		}
 	})
 }
@@ -293,14 +294,16 @@ func TestPropDecodeLogEventRejectionInvariants(t *testing.T) {
 			frame = append(encodeHeader(1, "#data"), cborEncodeHead(mt, 0)...)
 		case 2: // Indefinite-length header map
 			hdr := cborEncodeIndefMap(cborKV{"op", cborEncodeInt(1)}, cborKV{"t", cborEncodeText("#data")})
-			frame = append(hdr, cborEncodeMap()...)
+			hdr = append(hdr, cborEncodeMap()...)
+			frame = hdr
 		case 3: // Indefinite-length body map
 			body := cborEncodeIndefMap(cborKV{"content", cborEncodeText("hi")})
 			tName := rapid.SampledFrom([]string{"#data", "#control", "#unknown"}).Draw(t, "indef_t")
 			frame = append(encodeHeader(1, tName), body...)
 		case 4: // Missing op field
 			hdr := cborEncodeMap(cborKV{"t", cborEncodeText("#data")})
-			frame = append(hdr, cborEncodeMap()...)
+			hdr = append(hdr, cborEncodeMap()...)
+			frame = hdr
 		case 5: // Unsupported op value
 			op := rapid.Int64Range(-100, 100).Filter(func(v int64) bool { return v != 1 && v != -1 }).Draw(t, "bad_op")
 			frame = append(encodeHeader(op, "#data"), cborEncodeMap()...)
@@ -352,14 +355,16 @@ func TestPropDecodeLogEventRejectsDuplicateKeys(t *testing.T) {
 				cborKV{"op", cborEncodeInt(ops[1])},
 				cborKV{"t", cborEncodeText(rapid.SampledFrom([]string{"#data", "#control"}).Draw(t, "t"))},
 			)
-			frame = append(hdr, cborEncodeMap(cborKV{"error", cborEncodeText("PipelineGone")})...)
+			hdr = append(hdr, cborEncodeMap(cborKV{"error", cborEncodeText("PipelineGone")})...)
+			frame = hdr
 		case 1: // duplicate "t" in the header
 			hdr := cborEncodeMap(
 				cborKV{"op", cborEncodeInt(1)},
 				cborKV{"t", cborEncodeText("#data")},
 				cborKV{"t", cborEncodeText("#control")},
 			)
-			frame = append(hdr, cborEncodeMap(cborKV{"kind", cborEncodeText("start")})...)
+			hdr = append(hdr, cborEncodeMap(cborKV{"kind", cborEncodeText("start")})...)
+			frame = hdr
 		case 2: // duplicate field in a known body
 			key := rapid.SampledFrom([]string{"content", "workflow", "step"}).Draw(t, "body_key")
 			val := func(i int64) []byte {
@@ -401,7 +406,7 @@ func FuzzDecodeSpindleCBOR(f *testing.F) {
 			return
 		}
 		if ev == nil {
-			return // unknown well-formed op=1 frame
+			t.Fatalf("DecodeLogEvent returned (nil, nil)")
 		}
 		switch ev.Type {
 		case "control":
@@ -484,13 +489,18 @@ func TestPropBuildHTTPClientPolicy(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected *http.Transport, got %T", built.Transport)
 		}
-		if tr == origTransport || tr.Proxy != nil || tr.DialTLS != nil || tr.DialTLSContext != nil || tr.DialContext == nil {
+		if tr == origTransport || tr.Proxy != nil ||
+			tr.DialTLS != nil || //nolint:staticcheck // verify deprecated DialTLS hook is cleared
+			tr.DialTLSContext != nil || tr.DialContext == nil {
 			t.Fatalf("strict transport must be a clone with Proxy/DialTLS cleared and DialContext set")
 		}
 		if origTransport.Proxy == nil || origTransport.DialTLSContext == nil {
 			t.Fatalf("buildHTTPClient mutated caller's http.Transport")
 		}
-		req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.com", http.NoBody)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext failed: %v", err)
+		}
 		if err := built.CheckRedirect(req, nil); !errors.Is(err, ErrDestinationBlocked) {
 			t.Fatalf("CheckRedirect want ErrDestinationBlocked, got %v", err)
 		}
@@ -622,7 +632,10 @@ func refCollectLogs(frames []wsScriptFrame, closeStatus websocket.StatusCode, op
 			}
 			continue
 		}
-		enc, _ := json.Marshal(f.decoded)
+		enc, err := json.Marshal(f.decoded)
+		if err != nil {
+			panic(err)
+		}
 		evBytes := len(enc)
 
 		if opts.Tail {
@@ -693,143 +706,149 @@ func TestPropCollectLogsBudgetsAndStopReasons(t *testing.T) {
 		hang        bool
 		sendText    bool
 	}
-	var currentPlan atomic.Value
-	currentPlan.Store(wsPlan{closeStatus: websocket.StatusNormalClosure})
+	newScriptedWS := func(tb testing.TB) (*Client, *atomic.Pointer[wsPlan], <-chan struct{}) {
+		tb.Helper()
+		var currentPlan atomic.Pointer[wsPlan]
+		currentPlan.Store(&wsPlan{closeStatus: websocket.StatusNormalClosure})
 
-	// done is owned by the fixture so hanging handlers exit at cleanup even
-	// though hijacked WebSocket connections never cancel r.Context().
-	done := make(chan struct{})
-	upgraded := make(chan struct{}, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.CloseNow()
-		select {
-		case upgraded <- struct{}{}:
-		default:
-		}
-
-		plan := currentPlan.Load().(wsPlan)
-		ctx := r.Context()
-		for _, f := range plan.frames {
-			if err := conn.Write(ctx, websocket.MessageBinary, f.raw); err != nil {
+		// done is owned by the fixture so hanging handlers exit at cleanup even
+		// though hijacked WebSocket connections never cancel r.Context().
+		done := make(chan struct{})
+		upgraded := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
 				return
 			}
-		}
-		if plan.sendText {
-			_ = conn.Write(ctx, websocket.MessageText, []byte("not-binary"))
-			return
-		}
-		if plan.hang {
+			defer func() { _ = conn.CloseNow() }()
 			select {
-			case <-done:
-			case <-ctx.Done():
+			case upgraded <- struct{}{}:
+			default:
 			}
-			return
-		}
-		_ = conn.Close(plan.closeStatus, "done")
-	}))
-	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(done) }) // runs before srv.Close (LIFO)
 
-	client, err := New(srv.URL, Options{AllowPrivateDestinations: true})
-	if err != nil {
-		t.Fatalf("spindle.New: %v", err)
+			plan := currentPlan.Load()
+			ctx := r.Context()
+			for _, f := range plan.frames {
+				if err := conn.Write(ctx, websocket.MessageBinary, f.raw); err != nil {
+					return
+				}
+			}
+			if plan.sendText {
+				_ = conn.Write(ctx, websocket.MessageText, []byte("not-binary"))
+				return
+			}
+			if plan.hang {
+				select {
+				case <-done:
+				case <-ctx.Done():
+				}
+				return
+			}
+			_ = conn.Close(plan.closeStatus, "done")
+		}))
+		tb.Cleanup(srv.Close)
+		tb.Cleanup(func() { close(done) }) // runs before srv.Close (LIFO)
+
+		client, err := New(srv.URL, Options{AllowPrivateDestinations: true})
+		if err != nil {
+			tb.Fatalf("spindle.New: %v", err)
+		}
+		return client, &currentPlan, upgraded
 	}
 
 	// Main differential property across head & tail modes, unknown frames, byte/event/read budgets, EOF & GoingAway.
-	rapid.Check(t, func(t *rapid.T) {
-		nFrames := rapid.IntRange(0, 18).Draw(t, "n_frames")
-		frames := make([]wsScriptFrame, nFrames)
-		for i := range nFrames {
-			switch rapid.IntRange(0, 3).Draw(t, "f_kind") {
-			case 0:
-				ctrl := genControlEvent(t)
-				norm := ctrl
-				if norm.Command != nil && *norm.Command == "" {
-					norm.Command = nil
-				}
-				frames[i] = wsScriptFrame{
-					raw:     encodeControlFrame(ctrl),
-					decoded: &PipelineLogEvent{Type: "control", Control: &norm},
-				}
-			case 1, 2:
-				d := genDataEvent(t)
-				frames[i] = wsScriptFrame{
-					raw:     encodeDataFrame(d),
-					decoded: &PipelineLogEvent{Type: "data", Data: &d},
-				}
-			case 3: // unknown op=1 frame (skipped from Events, still counted in wire/frame budgets)
-				frames[i] = wsScriptFrame{
-					raw:     encodeUnknownFrame("#keepalive", cborKV{"n", cborEncodeInt(int64(i))}),
-					decoded: nil,
+	t.Run("DifferentialModel", func(t *testing.T) {
+		t.Parallel()
+		client, currentPlan, _ := newScriptedWS(t)
+		rapid.Check(t, func(t *rapid.T) {
+			nFrames := rapid.IntRange(0, 18).Draw(t, "n_frames")
+			frames := make([]wsScriptFrame, nFrames)
+			for i := range nFrames {
+				switch rapid.IntRange(0, 3).Draw(t, "f_kind") {
+				case 0:
+					ctrl := genControlEvent(t)
+					norm := ctrl
+					if norm.Command != nil && *norm.Command == "" {
+						norm.Command = nil
+					}
+					frames[i] = wsScriptFrame{
+						raw:     encodeControlFrame(ctrl),
+						decoded: &PipelineLogEvent{Type: "control", Control: &norm},
+					}
+				case 1, 2:
+					d := genDataEvent(t)
+					frames[i] = wsScriptFrame{
+						raw:     encodeDataFrame(d),
+						decoded: &PipelineLogEvent{Type: "data", Data: &d},
+					}
+				case 3: // unknown op=1 frame (skipped from Events, still counted in wire/frame budgets)
+					frames[i] = wsScriptFrame{
+						raw:     encodeUnknownFrame("#keepalive", cborKV{"n", cborEncodeInt(int64(i))}),
+						decoded: nil,
+					}
 				}
 			}
-		}
 
-		closeStatus := rapid.SampledFrom([]websocket.StatusCode{
-			websocket.StatusNormalClosure,
-			websocket.StatusGoingAway,
-		}).Draw(t, "close_status")
+			closeStatus := rapid.SampledFrom([]websocket.StatusCode{
+				websocket.StatusNormalClosure,
+				websocket.StatusGoingAway,
+			}).Draw(t, "close_status")
 
-		opts := LogCollectionOptions{
-			Tail:          rapid.Bool().Draw(t, "tail"),
-			MaxEvents:     rapid.IntRange(1, 12).Draw(t, "max_events"),
-			MaxBytes:      rapid.IntRange(60, 1500).Draw(t, "max_bytes"),
-			MaxReadEvents: rapid.IntRange(1, 22).Draw(t, "max_read_events"),
-			MaxReadBytes:  rapid.IntRange(40, 3000).Draw(t, "max_read_bytes"),
-			Timeout:       2 * time.Second,
-		}
+			opts := LogCollectionOptions{
+				Tail:          rapid.Bool().Draw(t, "tail"),
+				MaxEvents:     rapid.IntRange(1, 12).Draw(t, "max_events"),
+				MaxBytes:      rapid.IntRange(60, 1500).Draw(t, "max_bytes"),
+				MaxReadEvents: rapid.IntRange(1, 22).Draw(t, "max_read_events"),
+				MaxReadBytes:  rapid.IntRange(40, 3000).Draw(t, "max_read_bytes"),
+				Timeout:       2 * time.Second,
+			}
 
-		currentPlan.Store(wsPlan{frames: frames, closeStatus: closeStatus})
+			currentPlan.Store(&wsPlan{frames: frames, closeStatus: closeStatus})
 
-		got, err := client.CollectLogs(context.Background(), "did:plc:repo12345678901234567890", "pipe-1", opts)
-		if err != nil {
-			t.Fatalf("CollectLogs failed: %v", err)
-		}
+			got, err := client.CollectLogs(context.Background(), "did:plc:repo12345678901234567890", "pipe-1", opts)
+			if err != nil {
+				t.Fatalf("CollectLogs failed: %v", err)
+			}
 
-		want := refCollectLogs(frames, closeStatus, opts)
+			want := refCollectLogs(frames, closeStatus, opts)
 
-		if got.EventCount != len(got.Events) {
-			t.Fatalf("EventCount=%d != len(Events)=%d", got.EventCount, len(got.Events))
-		}
-		if got.StopReason != want.stopReason {
-			t.Fatalf("StopReason=%q want %q (tail=%v opts=%+v)", got.StopReason, want.stopReason, opts.Tail, opts)
-		}
-		if got.Truncated != want.truncated {
-			t.Fatalf("Truncated=%v want %v (stop=%q tail=%v)", got.Truncated, want.truncated, got.StopReason, opts.Tail)
-		}
-		if got.BytesRead != want.bytesRead {
-			t.Fatalf("BytesRead=%d want %d", got.BytesRead, want.bytesRead)
-		}
-		if !reflect.DeepEqual(got.Events, want.events) {
-			t.Fatalf("Events mismatch:\n got (%d): %+v\nwant (%d): %+v", len(got.Events), got.Events, len(want.events), want.events)
-		}
-		// Budget invariants independent of model.
-		if len(got.Events) > opts.MaxEvents {
-			t.Fatalf("retained %d events > MaxEvents %d", len(got.Events), opts.MaxEvents)
-		}
-		totalJSON := 0
-		for _, ev := range got.Events {
-			b, _ := json.Marshal(ev)
-			totalJSON += len(b)
-		}
-		if totalJSON > opts.MaxBytes {
-			t.Fatalf("retained JSON bytes %d > MaxBytes %d", totalJSON, opts.MaxBytes)
-		}
+			if got.EventCount != len(got.Events) {
+				t.Fatalf("EventCount=%d != len(Events)=%d", got.EventCount, len(got.Events))
+			}
+			if got.StopReason != want.stopReason {
+				t.Fatalf("StopReason=%q want %q (tail=%v opts=%+v)", got.StopReason, want.stopReason, opts.Tail, opts)
+			}
+			if got.Truncated != want.truncated {
+				t.Fatalf("Truncated=%v want %v (stop=%q tail=%v)", got.Truncated, want.truncated, got.StopReason, opts.Tail)
+			}
+			if got.BytesRead != want.bytesRead {
+				t.Fatalf("BytesRead=%d want %d", got.BytesRead, want.bytesRead)
+			}
+			if !reflect.DeepEqual(got.Events, want.events) {
+				t.Fatalf("Events mismatch:\n got (%d): %+v\nwant (%d): %+v", len(got.Events), got.Events, len(want.events), want.events)
+			}
+			// Budget invariants independent of model.
+			if len(got.Events) > opts.MaxEvents {
+				t.Fatalf("retained %d events > MaxEvents %d", len(got.Events), opts.MaxEvents)
+			}
+			totalJSON := 0
+			for _, ev := range got.Events {
+				b, _ := json.Marshal(ev)
+				totalJSON += len(b)
+			}
+			if totalJSON > opts.MaxBytes {
+				t.Fatalf("retained JSON bytes %d > MaxBytes %d", totalJSON, opts.MaxBytes)
+			}
+		})
 	})
 
 	// Timeout stop reason invariant. The short Timeout bounds only the
 	// streaming phase, which starts after the upgrade completes.
 	t.Run("Timeout", func(t *testing.T) {
-		select {
-		case <-upgraded: // drain any signal from earlier cases
-		default:
-		}
+		t.Parallel()
+		client, currentPlan, upgraded := newScriptedWS(t)
 		d := PipelineLogData{Step: 1, Stream: "stdout", Content: "partial", Workflow: "ci"}
-		currentPlan.Store(wsPlan{
+		currentPlan.Store(&wsPlan{
 			frames: []wsScriptFrame{{raw: encodeDataFrame(d)}},
 			hang:   true,
 		})
@@ -851,7 +870,9 @@ func TestPropCollectLogsBudgetsAndStopReasons(t *testing.T) {
 
 	// Non-binary WebSocket frame must return an error.
 	t.Run("TextFrameError", func(t *testing.T) {
-		currentPlan.Store(wsPlan{sendText: true})
+		t.Parallel()
+		client, currentPlan, _ := newScriptedWS(t)
+		currentPlan.Store(&wsPlan{sendText: true})
 		if _, err := client.CollectLogs(context.Background(), "did:plc:repo", "pipe-text", LogCollectionOptions{
 			Timeout: time.Second,
 		}); err == nil {
@@ -861,7 +882,9 @@ func TestPropCollectLogsBudgetsAndStopReasons(t *testing.T) {
 
 	// Protocol error frame (op=-1) must return an error.
 	t.Run("StreamErrorFrame", func(t *testing.T) {
-		currentPlan.Store(wsPlan{
+		t.Parallel()
+		client, currentPlan, _ := newScriptedWS(t)
+		currentPlan.Store(&wsPlan{
 			frames:      []wsScriptFrame{{raw: encodeErrorFrame("PipelineGone", "deleted")}},
 			closeStatus: websocket.StatusNormalClosure,
 		})

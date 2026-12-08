@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex"
@@ -22,7 +24,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
-	"pgregory.net/rapid"
 )
 
 type refBatch struct {
@@ -47,10 +48,11 @@ type schedulerWatermarkSM struct {
 	s         *scheduler
 	streamKey string
 
-	nextCursor uint64
-	refQueue   []*refBatch
-	refCommit  uint64
-	refWitness int64
+	nextCursor  uint64
+	nextWitness int64
+	refQueue    []*refBatch
+	refCommit   uint64
+	refWitness  int64
 
 	refActive     map[string]int
 	activeHandles []activeHandle
@@ -71,12 +73,13 @@ func newSchedulerWatermarkSM(rt *rapid.T, st *store.Store, iter int) *schedulerW
 		sched:   s,
 	}
 	return &schedulerWatermarkSM{
-		ctx:       ctx,
-		st:        st,
-		d:         d,
-		s:         s,
-		streamKey: streamKey,
-		refActive: make(map[string]int),
+		ctx:         ctx,
+		st:          st,
+		d:           d,
+		s:           s,
+		streamKey:   streamKey,
+		nextWitness: 1_700_000_000_000_000,
+		refActive:   make(map[string]int),
 	}
 }
 
@@ -100,8 +103,10 @@ func (m *schedulerWatermarkSM) BeginBatch(t *rapid.T) {
 		}
 		return
 	}
-	m.nextCursor += uint64(rapid.IntRange(1, 10).Draw(t, "cursor_step"))
-	witnessed := int64(1_700_000_000_000_000) + int64(m.nextCursor)*1000
+	step := rapid.Uint8Range(1, 10).Draw(t, "cursor_step")
+	m.nextCursor += uint64(step)
+	m.nextWitness += int64(step) * 1000
+	witnessed := m.nextWitness
 	entry := m.s.beginBatch(m.nextCursor, witnessed)
 	if entry == nil {
 		t.Fatalf("beginBatch(%d) returned nil", m.nextCursor)
@@ -145,7 +150,7 @@ func (m *schedulerWatermarkSM) EndBatchDispatch(t *rapid.T) {
 	b := m.refQueue[idx]
 	b.dispatchOpen = false
 	b.pending--
-	m.s.endBatchDispatch(m.d, b.entry)
+	m.s.endBatchDispatch(m.ctx, m.d, b.entry)
 	m.refAdvanceWatermark()
 }
 
@@ -172,7 +177,7 @@ func (m *schedulerWatermarkSM) FinishUnit(t *rapid.T) {
 		b.aborted = true
 	}
 	b.pending--
-	m.s.finishBatchUnit(m.d, b.entry, aborted)
+	m.s.finishBatchUnit(m.ctx, m.d, b.entry, aborted)
 	m.refAdvanceWatermark()
 }
 
@@ -330,7 +335,7 @@ func TestSchedulerPerPRSerializationAndErrorVsShutdownWatermark(t *testing.T) {
 			ticketViews: make(map[string]*tangled.TrackDefs_TicketViewDetailed),
 			patches:     make(map[string]*tangledclient.PatchList),
 		}
-		for p := 0; p < numPRs; p++ {
+		for p := range numPRs {
 			rkey := fmt.Sprintf("i%dpr%d", iter, p)
 			uri := fmt.Sprintf("at://%s/org.tangled.track.ticket/%s", repoDID, rkey)
 			fakeAPI.ticketViews[uri] = &tangled.TrackDefs_TicketViewDetailed{
@@ -429,13 +434,13 @@ func TestSchedulerPerPRSerializationAndErrorVsShutdownWatermark(t *testing.T) {
 
 		nextSeq := 0
 		var batchCursors []uint64
-		for b := 0; b < numBatches; b++ {
+		for b := range numBatches {
 			cur := uint64((b + 1) * 100)
 			batchCursors = append(batchCursors, cur)
 			entry := d.sched.beginBatch(cur, int64(cur)*1000)
 
 			jobsInBatch := rapid.IntRange(1, 3).Draw(rt, fmt.Sprintf("jobs_b%d", b))
-			for j := 0; j < jobsInBatch; j++ {
+			for j := range jobsInBatch {
 				prIdx := rapid.IntRange(0, numPRs-1).Draw(rt, fmt.Sprintf("pr_b%d_j%d", b, j))
 				rkey := fmt.Sprintf("i%dpr%d", iter, prIdx)
 				uri := fmt.Sprintf("at://%s/org.tangled.track.ticket/%s", repoDID, rkey)
@@ -470,7 +475,7 @@ func TestSchedulerPerPRSerializationAndErrorVsShutdownWatermark(t *testing.T) {
 					rt.Fatalf("enqueueJob returned %v, want eventQueued", outcome)
 				}
 			}
-			d.sched.endBatchDispatch(d, entry)
+			d.sched.endBatchDispatch(ctx, d, entry)
 		}
 
 		d.Wait()
@@ -498,16 +503,17 @@ func TestSchedulerPerPRSerializationAndErrorVsShutdownWatermark(t *testing.T) {
 		// - If abortBatchIdx == 0, no cursor may be committed.
 		// - If abortBatchIdx > 0, watermark MUST stop at batchCursors[abortBatchIdx-1].
 		saved, cerr := st.GetCursor(ctx, streamKey)
-		if abortBatchIdx < 0 {
+		switch {
+		case abortBatchIdx < 0:
 			wantCur := batchCursors[len(batchCursors)-1]
 			if cerr != nil || saved.Seq != wantCur {
 				rt.Fatalf("non-shutdown errors froze watermark: got (%+v, %v), want seq=%d", saved, cerr, wantCur)
 			}
-		} else if abortBatchIdx == 0 {
+		case abortBatchIdx == 0:
 			if !errors.Is(cerr, store.ErrNotFound) {
 				rt.Fatalf("aborted first batch must hold watermark at 0, got (%+v, %v)", saved, cerr)
 			}
-		} else {
+		default:
 			wantCur := batchCursors[abortBatchIdx-1]
 			if cerr != nil || saved.Seq != wantCur {
 				rt.Fatalf("aborted batch %d failed to hold watermark at %d: got (%+v, %v)", abortBatchIdx, wantCur, saved, cerr)

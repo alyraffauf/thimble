@@ -50,95 +50,20 @@ func runOAuthLoopbackFlow(ctx context.Context, opts oauthLoopbackOptions) error 
 	defer cancelFlow()
 
 	resultCh := make(chan error, 1)
-	var server *http.Server
-
-	if opts.Listener != nil {
-		mux := http.NewServeMux()
-		mux.HandleFunc(opts.CallbackPath, func(w http.ResponseWriter, r *http.Request) {
-			callCtx, cancel := context.WithTimeout(flowCtx, oauthCallbackTimeout)
-			defer cancel()
-
-			err := opts.FinishCallback(callCtx, r.URL.Query())
-			if err != nil && opts.IsIgnoredError != nil && opts.IsIgnoredError(err) {
-				http.Error(w, "invalid or expired login state", http.StatusBadRequest)
-				return
-			}
-			if err != nil {
-				select {
-				case resultCh <- err:
-				default:
-				}
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			select {
-			case resultCh <- nil:
-			default:
-			}
-			msg := opts.SuccessMessage
-			if msg == "" {
-				msg = "Authenticated successfully. You can close this tab."
-			}
-			_, _ = fmt.Fprintln(w, msg)
-		})
-
-		server = &http.Server{
-			Addr:              opts.Listener.Addr().String(),
-			Handler:           mux,
-			ReadHeaderTimeout: oauthHeaderTimeout,
-		}
-		defer shutdownHTTPServer(server)
-
-		go func() {
-			if err := server.Serve(opts.Listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				select {
-				case resultCh <- fmt.Errorf("callback server: %w", err):
-				default:
-				}
-			}
-		}()
+	server := startOAuthCallbackServer(flowCtx, opts, resultCh)
+	if server != nil {
+		defer shutdownHTTPServer(ctx, server)
 	}
 
 	manualCallback := make(chan url.Values, 1)
 	pasteOnly := server == nil || opts.NoBrowser
-
-	startManualPrompt := func() {
-		_, _ = fmt.Fprintf(opts.Stderr, "Open this URL in your browser:\n%s\n", opts.AuthorizeURL)
-		_, _ = fmt.Fprintln(opts.Stderr, "After authorizing, copy the full callback URL from your browser's address bar and paste it here.")
-		go func() {
-			query, err := promptOAuthCallback(flowCtx, opts.Stdin, opts.Stderr, opts.ExpectedURL)
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return
-			}
-			if errors.Is(err, io.EOF) {
-				if pasteOnly && opts.ManualEOFError != nil {
-					select {
-					case resultCh <- opts.ManualEOFError:
-					case <-flowCtx.Done():
-					}
-				}
-				return
-			}
-			if err != nil {
-				select {
-				case resultCh <- err:
-				case <-flowCtx.Done():
-				}
-				return
-			}
-			select {
-			case manualCallback <- query:
-			case <-flowCtx.Done():
-			}
-		}()
-	}
 
 	var browserResult chan error
 	if opts.NoBrowser || opts.BindErr != nil || server == nil {
 		if opts.BindErr != nil {
 			_, _ = fmt.Fprintf(opts.Stderr, "Note: could not bind local callback listener (%v); using manual callback paste.\n", opts.BindErr)
 		}
-		startManualPrompt()
+		startManualOAuthPrompt(flowCtx, opts, pasteOnly, manualCallback, resultCh)
 	} else {
 		msg := opts.OpeningMessage
 		if msg == "" {
@@ -146,7 +71,7 @@ func runOAuthLoopbackFlow(ctx context.Context, opts oauthLoopbackOptions) error 
 		}
 		_, _ = fmt.Fprintln(opts.Stderr, msg)
 		browserResult = make(chan error, 1)
-		go func() { browserResult <- openBrowser(opts.AuthorizeURL) }()
+		go func() { browserResult <- openBrowser(flowCtx, opts.AuthorizeURL) }()
 	}
 
 	for {
@@ -155,7 +80,7 @@ func runOAuthLoopbackFlow(ctx context.Context, opts oauthLoopbackOptions) error 
 			browserResult = nil
 			if err != nil {
 				_, _ = fmt.Fprintln(opts.Stderr, "Could not open browser.")
-				startManualPrompt()
+				startManualOAuthPrompt(flowCtx, opts, pasteOnly, manualCallback, resultCh)
 			}
 		case query := <-manualCallback:
 			callCtx, cancel := context.WithTimeout(flowCtx, oauthCallbackTimeout)
@@ -171,6 +96,92 @@ func runOAuthLoopbackFlow(ctx context.Context, opts oauthLoopbackOptions) error 
 			return flowCtx.Err()
 		}
 	}
+}
+
+func startOAuthCallbackServer(flowCtx context.Context, opts oauthLoopbackOptions, resultCh chan<- error) *http.Server {
+	if opts.Listener == nil {
+		return nil
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc(opts.CallbackPath, func(w http.ResponseWriter, r *http.Request) {
+		callCtx, cancel := context.WithTimeout(flowCtx, oauthCallbackTimeout)
+		defer cancel()
+
+		err := opts.FinishCallback(callCtx, r.URL.Query())
+		if err != nil && opts.IsIgnoredError != nil && opts.IsIgnoredError(err) {
+			http.Error(w, "invalid or expired login state", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			select {
+			case resultCh <- err:
+			default:
+			}
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		select {
+		case resultCh <- nil:
+		default:
+		}
+		msg := opts.SuccessMessage
+		if msg == "" {
+			msg = "Authenticated successfully. You can close this tab."
+		}
+		_, _ = fmt.Fprintln(w, msg)
+	})
+
+	server := &http.Server{
+		Addr:              opts.Listener.Addr().String(),
+		Handler:           mux,
+		ReadHeaderTimeout: oauthHeaderTimeout,
+	}
+	go func() {
+		if err := server.Serve(opts.Listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			select {
+			case resultCh <- fmt.Errorf("callback server: %w", err):
+			default:
+			}
+		}
+	}()
+	return server
+}
+
+func startManualOAuthPrompt(
+	flowCtx context.Context,
+	opts oauthLoopbackOptions,
+	pasteOnly bool,
+	manualCallback chan<- url.Values,
+	resultCh chan<- error,
+) {
+	_, _ = fmt.Fprintf(opts.Stderr, "Open this URL in your browser:\n%s\n", opts.AuthorizeURL)
+	_, _ = fmt.Fprintln(opts.Stderr, "After authorizing, copy the full callback URL from your browser's address bar and paste it here.")
+	go func() {
+		query, err := promptOAuthCallback(flowCtx, opts.Stdin, opts.Stderr, opts.ExpectedURL)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		if errors.Is(err, io.EOF) {
+			if pasteOnly && opts.ManualEOFError != nil {
+				select {
+				case resultCh <- opts.ManualEOFError:
+				case <-flowCtx.Done():
+				}
+			}
+			return
+		}
+		if err != nil {
+			select {
+			case resultCh <- err:
+			case <-flowCtx.Done():
+			}
+			return
+		}
+		select {
+		case manualCallback <- query:
+		case <-flowCtx.Done():
+		}
+	}()
 }
 
 func promptOAuthCallback(ctx context.Context, reader io.Reader, writer io.Writer, expectedURL string) (url.Values, error) {
@@ -223,16 +234,16 @@ func parseOAuthCallback(line, expectedURL string) (url.Values, error) {
 	return query, nil
 }
 
-func shutdownHTTPServer(srv *http.Server) {
+func shutdownHTTPServer(ctx context.Context, srv *http.Server) {
 	if srv == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), oauthShutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthShutdownTimeout)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
+	_ = srv.Shutdown(shutdownCtx)
 }
 
-func openBrowser(targetURL string) error {
+func openBrowser(ctx context.Context, targetURL string) error {
 	var (
 		cmd  string
 		args []string
@@ -253,7 +264,8 @@ func openBrowser(targetURL string) error {
 			args = []string{targetURL}
 		}
 	}
-	return exec.Command(cmd, args...).Run()
+	//nolint:gosec // executes fixed platform browser launcher with OAuth authorize URL
+	return exec.CommandContext(ctx, cmd, args...).Run()
 }
 
 func isWSL() bool {

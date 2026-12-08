@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -176,12 +177,7 @@ func gitleaksArgs(l layout, _ []string) []string {
 func hasExt(exts ...string) func(string) bool {
 	return func(p string) bool {
 		ext := strings.ToLower(path.Ext(p))
-		for _, e := range exts {
-			if ext == e {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(exts, ext)
 	}
 }
 
@@ -200,7 +196,7 @@ func lookPath(name string) (string, error) {
 
 // decodeJSONStream decodes consecutive JSON values (newline-delimited or
 // concatenated) from b into fn.
-func decodeJSONStream[T any](b []byte, fn func(T)) error {
+func decodeJSONStream[T any](b []byte, fn func(T)) error { //nolint:forbidigo // generic type constraint
 	dec := json.NewDecoder(bytes.NewReader(b))
 	for {
 		var v T

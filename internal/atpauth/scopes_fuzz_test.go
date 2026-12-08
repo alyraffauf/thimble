@@ -14,9 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 // independentNormalizeScope provides an independent differential oracle for
@@ -26,8 +27,8 @@ import (
 func independentNormalizeScope(scope string) string {
 	// Plain non-parameterized tokens and unknown strings stay literal unless
 	// they are valid ATProto rpc/repo permission strings with query params.
-	if strings.HasPrefix(scope, "rpc:") {
-		rest := strings.TrimPrefix(scope, "rpc:")
+	if after, ok := strings.CutPrefix(scope, "rpc:"); ok {
+		rest := after
 		lxm, rawQuery, hasQ := strings.Cut(rest, "?")
 		if hasQ && lxm != "" {
 			q, err := url.ParseQuery(rawQuery)
@@ -39,8 +40,8 @@ func independentNormalizeScope(scope string) string {
 			}
 		}
 	}
-	if strings.HasPrefix(scope, "rpc?") {
-		rawQuery := strings.TrimPrefix(scope, "rpc?")
+	if after, ok := strings.CutPrefix(scope, "rpc?"); ok {
+		rawQuery := after
 		if q, err := url.ParseQuery(rawQuery); err == nil && len(q) == 2 && len(q["lxm"]) == 1 && len(q["aud"]) == 1 {
 			lxm, aud := q["lxm"][0], q["aud"][0]
 			if lxm != "" && (aud == "*" || strings.HasPrefix(aud, "did:")) {
@@ -48,15 +49,15 @@ func independentNormalizeScope(scope string) string {
 			}
 		}
 	}
-	if strings.HasPrefix(scope, "repo:") {
-		rest := strings.TrimPrefix(scope, "repo:")
+	if after, ok := strings.CutPrefix(scope, "repo:"); ok {
+		rest := after
 		col, _, hasQ := strings.Cut(rest, "?")
 		if !hasQ && col != "" {
 			return "repo:" + col
 		}
 	}
-	if strings.HasPrefix(scope, "repo?") {
-		rawQuery := strings.TrimPrefix(scope, "repo?")
+	if after, ok := strings.CutPrefix(scope, "repo?"); ok {
+		rawQuery := after
 		if q, err := url.ParseQuery(rawQuery); err == nil && len(q) == 1 && len(q["collection"]) == 1 && q["collection"][0] != "" {
 			return "repo:" + q["collection"][0]
 		}
@@ -227,10 +228,10 @@ func FuzzParseStateFile(f *testing.F) {
 		if err != nil {
 			t.Fatalf("newInsecureFileStore: %v", err)
 		}
-		if err := os.MkdirAll(filepath.Dir(fs.path), 0o700); err != nil {
+		if err = os.MkdirAll(filepath.Dir(fs.path), 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
-		if err := os.WriteFile(fs.path, data, 0o600); err != nil {
+		if err = os.WriteFile(fs.path, data, 0o600); err != nil {
 			t.Fatalf("write creds: %v", err)
 		}
 		acc, found, _, findErr := fs.FindAccount()

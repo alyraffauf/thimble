@@ -1,6 +1,7 @@
 package atpref
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"unicode"
@@ -36,7 +37,7 @@ func (r RepoRef) String() string {
 func ParseRepoRef(raw string) (RepoRef, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return RepoRef{}, fmt.Errorf("repository reference is empty")
+		return RepoRef{}, errors.New("repository reference is empty")
 	}
 	if strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
 		return RepoRef{}, fmt.Errorf("invalid repository reference %q: contains whitespace", raw)
@@ -50,7 +51,7 @@ func ParseRepoRef(raw string) (RepoRef, error) {
 	}
 	owner, slug, ok := strings.Cut(trimmed, "/")
 	if !ok || owner == "" || slug == "" || strings.Contains(slug, "/") {
-		return RepoRef{}, fmt.Errorf("invalid repository reference %q: expected owner/slug or did:...", raw)
+		return RepoRef{}, fmt.Errorf("invalid repository reference %q: expected owner/slug or a DID", raw)
 	}
 	owner = strings.TrimPrefix(owner, "@")
 	if owner == "" {
@@ -79,7 +80,7 @@ func ParseRepoRef(raw string) (RepoRef, error) {
 func ParseDID(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", fmt.Errorf("account DID is empty")
+		return "", errors.New("account DID is empty")
 	}
 	if strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
 		return "", fmt.Errorf("invalid account DID %q: contains whitespace", raw)

@@ -203,6 +203,55 @@ func isGitInternalPath(rel string) bool {
 	return slashed == ".git" || strings.HasPrefix(slashed, ".git/")
 }
 
+func (tb *localToolbox) openReadableTextFile(rawPath string) (*os.File, string, error) {
+	_, relSlash, err := tb.resolvePath(rawPath)
+	if err != nil {
+		return nil, "", err
+	}
+	afterResolve(relSlash)
+	relNative := filepath.FromSlash(relSlash)
+	// Stat before opening so FIFOs and devices are rejected without blocking
+	// in open; recheck the opened handle in case the path changed between.
+	info, err := tb.rootFS.Stat(relNative)
+	if err != nil {
+		return nil, "", fmt.Errorf("stat %q: %w", rawPath, err)
+	}
+	if err = checkReadableFile(info, relSlash); err != nil {
+		return nil, "", err
+	}
+
+	f, err := tb.rootFS.Open(relNative)
+	if err != nil {
+		return nil, "", fmt.Errorf("open %q: %w", relSlash, err)
+	}
+	info, err = f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("stat %q: %w", relSlash, err)
+	}
+	if err = checkReadableFile(info, relSlash); err != nil {
+		_ = f.Close()
+		return nil, "", err
+	}
+
+	// Quick binary check on the first 8KB.
+	probe := make([]byte, 8192)
+	n, err := f.Read(probe)
+	if err != nil && !errors.Is(err, io.EOF) {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("read %q: %w", relSlash, err)
+	}
+	if bytes.IndexByte(probe[:n], 0) >= 0 {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("%q appears to be a binary file", relSlash)
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, "", fmt.Errorf("seek %q: %w", relSlash, err)
+	}
+	return f, relSlash, nil
+}
+
 func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (string, error) {
 	var in struct {
 		Path      string `json:"path"`
@@ -216,52 +265,13 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 		return "", errors.New("path is required")
 	}
 
-	_, relSlash, err := tb.resolvePath(in.Path)
+	f, relSlash, err := tb.openReadableTextFile(in.Path)
 	if err != nil {
 		return "", err
-	}
-	afterResolve(relSlash)
-	relNative := filepath.FromSlash(relSlash)
-	// Stat before opening so FIFOs and devices are rejected without blocking
-	// in open; recheck the opened handle in case the path changed between.
-	info, err := tb.rootFS.Stat(relNative)
-	if err != nil {
-		return "", fmt.Errorf("stat %q: %w", in.Path, err)
-	}
-	if err := checkReadableFile(info, relSlash); err != nil {
-		return "", err
-	}
-
-	f, err := tb.rootFS.Open(relNative)
-	if err != nil {
-		return "", fmt.Errorf("open %q: %w", relSlash, err)
 	}
 	defer func() { _ = f.Close() }()
-	info, err = f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("stat %q: %w", relSlash, err)
-	}
-	if err := checkReadableFile(info, relSlash); err != nil {
-		return "", err
-	}
 
-	// Quick binary check on the first 8KB.
-	probe := make([]byte, 8192)
-	n, err := f.Read(probe)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("read %q: %w", relSlash, err)
-	}
-	if bytes.IndexByte(probe[:n], 0) >= 0 {
-		return "", fmt.Errorf("%q appears to be a binary file", relSlash)
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("seek %q: %w", relSlash, err)
-	}
-
-	startLine := in.StartLine
-	if startLine < 1 {
-		startLine = 1
-	}
+	startLine := max(in.StartLine, 1)
 	endLine := in.EndLine
 	if endLine < startLine {
 		endLine = startLine + maxReadFileLines - 1
@@ -307,10 +317,7 @@ func (tb *localToolbox) readFile(ctx context.Context, raw json.RawMessage) (stri
 			if out.Len() == 0 {
 				// Always emit a bounded preview of the first requested line instead
 				// of returning a misleading "File has N lines" message.
-				avail := maxToolOutputBytes - len(prefix) - len(" ... [line clipped]\n")
-				if avail < 0 {
-					avail = 0
-				}
+				avail := max(maxToolOutputBytes-len(prefix)-len(" ... [line clipped]\n"), 0)
 				preview, _ := gitcmd.ClipUTF8(text, avail)
 				out.WriteString(prefix)
 				out.WriteString(preview)
@@ -355,7 +362,7 @@ func checkReadableFile(info fs.FileInfo, relSlash string) error {
 // readBoundedLine reads one logical line from br, keeping at most maxBytes of
 // its content while draining the remainder up to '\n' or EOF so line numbering
 // remains exact even when files contain multi-megabyte minified lines.
-func readBoundedLine(br *bufio.Reader, maxBytes int) (line string, clipped bool, hasLine bool, err error) {
+func readBoundedLine(br *bufio.Reader, maxBytes int) (line string, clipped, hasLine bool, err error) {
 	var buf bytes.Buffer
 	for {
 		frag, rerr := br.ReadSlice('\n')
@@ -561,6 +568,7 @@ func (tb *localToolbox) searchFilesRG(ctx context.Context, rgPath, pattern, relT
 	// re-include .git metadata or worktree .git files.
 	args = append(args, "--glob=!.git", "--glob=!.git/**", "--", pattern, searchArg)
 
+	//nolint:gosec // executes resolved ripgrep binary with fixed flags and -- separator
 	cmd := exec.CommandContext(rgCtx, rgPath, args...)
 	cmd.Dir = tb.root
 	cmd.Env = append(os.Environ(), "RIPGREP_CONFIG_PATH=")
@@ -665,7 +673,7 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, relTarget, g
 		}
 		if walkErr != nil {
 			skippedFiles++
-			return nil
+			return nil //nolint:nilerr // skip unreadable entries and continue directory walk
 		}
 		if d.Name() == ".git" {
 			if d.IsDir() {
@@ -685,60 +693,22 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, relTarget, g
 				return nil
 			}
 		}
-		info, err := d.Info()
-		if err != nil || info.Size() > maxSearchFileBytes {
+		info, infoErr := d.Info()
+		if infoErr != nil || info.Size() > maxSearchFileBytes {
 			skippedFiles++
-			return nil
+			return nil //nolint:nilerr // skip unreadable or oversized files and continue search
 		}
-		f, err := tb.rootFS.Open(filepath.FromSlash(p))
-		if err != nil {
+		fileMatches, hitLimit, skipped := tb.searchSingleFile(ctx, re, p, limit-len(matches))
+		if skipped {
 			skippedFiles++
-			return nil
 		}
-		defer func() { _ = f.Close() }()
-
-		probe := make([]byte, 8192)
-		n, perr := f.Read(probe)
-		if perr != nil && !errors.Is(perr, io.EOF) {
-			skippedFiles++
-			return nil
+		matches = append(matches, fileMatches...)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if bytes.IndexByte(probe[:n], 0) >= 0 {
-			return nil
-		}
-		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
-			skippedFiles++
-			return nil
-		}
-
-		relSlash := p
-
-		br := bufio.NewReaderSize(f, 32*1024)
-		lineNo := 0
-		for {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			line, clipped, hasLine, rerr := readBoundedLine(br, maxSearchScanLineBytes)
-			if rerr != nil {
-				skippedFiles++
-				break
-			}
-			if !hasLine {
-				break
-			}
-			lineNo++
-			if re.MatchString(line) {
-				preview := truncateText(line, maxSearchLineBytes)
-				if clipped && !strings.Contains(preview, "truncated") {
-					preview += " [line clipped]"
-				}
-				matches = append(matches, fmt.Sprintf("%s:%d: %s", relSlash, lineNo, preview))
-				if len(matches) >= limit {
-					truncated = true
-					return fs.SkipAll
-				}
-			}
+		if hitLimit {
+			truncated = true
+			return fs.SkipAll
 		}
 		return nil
 	})
@@ -746,6 +716,57 @@ func (tb *localToolbox) searchFilesGo(ctx context.Context, pattern, relTarget, g
 		return "", fmt.Errorf("search files: %w", err)
 	}
 	return formatSearchMatches(matches, limit, truncated, skippedFiles), nil
+}
+
+func (tb *localToolbox) searchSingleFile(
+	ctx context.Context,
+	re *regexp.Regexp,
+	relSlash string,
+	remaining int,
+) (matches []string, truncated, skipped bool) {
+	f, openErr := tb.rootFS.Open(filepath.FromSlash(relSlash))
+	if openErr != nil {
+		return nil, false, true
+	}
+	defer func() { _ = f.Close() }()
+
+	probe := make([]byte, 8192)
+	n, perr := f.Read(probe)
+	if perr != nil && !errors.Is(perr, io.EOF) {
+		return nil, false, true
+	}
+	if bytes.IndexByte(probe[:n], 0) >= 0 {
+		return nil, false, false
+	}
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		return nil, false, true
+	}
+
+	br := bufio.NewReaderSize(f, 32*1024)
+	lineNo := 0
+	for {
+		if ctx.Err() != nil {
+			return matches, false, false
+		}
+		line, clipped, hasLine, rerr := readBoundedLine(br, maxSearchScanLineBytes)
+		if rerr != nil {
+			return matches, false, true
+		}
+		if !hasLine {
+			return matches, false, false
+		}
+		lineNo++
+		if re.MatchString(line) {
+			preview := truncateText(line, maxSearchLineBytes)
+			if clipped && !strings.Contains(preview, "truncated") {
+				preview += " [line clipped]"
+			}
+			matches = append(matches, fmt.Sprintf("%s:%d: %s", relSlash, lineNo, preview))
+			if len(matches) >= remaining {
+				return matches, true, false
+			}
+		}
+	}
 }
 
 func formatSearchMatches(matches []string, limit int, truncated bool, skippedFiles int) string {

@@ -23,7 +23,7 @@ func Write(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	defer pending.Cleanup()
+	defer func() { _ = pending.Cleanup() }()
 
 	if _, err := pending.Write(data); err != nil {
 		return err

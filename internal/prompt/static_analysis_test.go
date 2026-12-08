@@ -69,8 +69,10 @@ func TestPropStaticFindingsCannotInjectPromptLines(t *testing.T) {
 		if start < 0 {
 			t.Fatalf("findings header missing")
 		}
-		section := out[start:]
-		section = section[:strings.Index(section, "\n\n")]
+		section, _, ok := strings.Cut(out[start:], "\n\n")
+		if !ok {
+			t.Fatalf("findings section missing trailing blank line")
+		}
 		lines := strings.Split(section, "\n")[1:]
 		shown := 0
 		for _, line := range lines {

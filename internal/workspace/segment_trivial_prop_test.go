@@ -43,7 +43,7 @@ func TestPropCollisionResistantSegment(t *testing.T) {
 		if strings.ContainsAny(segA, "/\\.\x00 \t\r\n") {
 			rt.Fatalf("segment %q for %q contains unsafe path character", segA, a)
 		}
-		for i := 0; i < len(segA); i++ {
+		for i := range len(segA) {
 			c := segA[i]
 			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 			if !ok {

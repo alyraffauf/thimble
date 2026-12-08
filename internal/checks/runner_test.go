@@ -21,7 +21,8 @@ func newTwoCommitRepo(t *testing.T, base, head map[string]string) (string, strin
 	dir := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, args...)...)
+		//nolint:gosec // test helper runs fixed git binary
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, args...)...)
 		cmd.Dir = dir
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -36,10 +37,10 @@ func newTwoCommitRepo(t *testing.T, base, head map[string]string) (string, strin
 				_ = os.Remove(full)
 				continue
 			}
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -57,7 +58,8 @@ func newTwoCommitRepo(t *testing.T, base, head map[string]string) (string, strin
 
 func changedFiles(t *testing.T, dir, base, head string) []string {
 	t.Helper()
-	cmd := exec.Command("git", "diff", "--name-only", base, head)
+	//nolint:gosec // test helper runs fixed git binary
+	cmd := exec.CommandContext(t.Context(), "git", "diff", "--name-only", base, head)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {

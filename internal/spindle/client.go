@@ -3,14 +3,16 @@ package spindle
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+
 	"github.com/alyraffauf/thimble/internal/netpolicy"
 	"github.com/alyraffauf/thimble/internal/xrpcclient"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 const (
@@ -144,7 +146,7 @@ func normalizeSpindleHost(raw string, allowPrivate bool) (string, error) {
 	if !strings.Contains(trimmed, "://") {
 		trimmed = strings.TrimRight(trimmed, "/")
 		if trimmed == "" {
-			return "", fmt.Errorf("spindle host must not be empty")
+			return "", errors.New("spindle host must not be empty")
 		}
 		trimmed = "https://" + trimmed
 	}

@@ -121,52 +121,53 @@ func (tb *tangledSubmitToolbox) tool() Tool {
 			Handler: tb.commentOnPullRequest,
 		}
 
-	default:
-		return Tool{
-			Def: llm.ToolDef{
-				Name: "comment_on_pull_request",
-				Description: "Post a Markdown comment on the target pull request. " +
-					"Thimble automatically adds its bot disclosure/model/commit header, " +
-					"so pass only the Markdown body.",
-				InputSchema: objectSchema(map[string]any{
-					"repo": strProp("Target repository as owner/repo or repo DID"),
-					"rkey": strProp("Record key of the pull request"),
-					"body": strProp("Markdown review body without bot banner or model signature"),
-				}, "repo", "rkey", "body"),
-			},
-			Handler: tb.commentOnPullRequest,
-		}
+	case ReviewModeRaw:
+	}
+	return Tool{
+		Def: llm.ToolDef{
+			Name: "comment_on_pull_request",
+			Description: "Post a Markdown comment on the target pull request. " +
+				"Thimble automatically adds its bot disclosure/model/commit header, " +
+				"so pass only the Markdown body.",
+			InputSchema: objectSchema(map[string]any{
+				"repo": strProp("Target repository as owner/repo or repo DID"),
+				"rkey": strProp("Record key of the pull request"),
+				"body": strProp("Markdown review body without bot banner or model signature"),
+			}, "repo", "rkey", "body"),
+		},
+		Handler: tb.commentOnPullRequest,
 	}
 }
 
-func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw json.RawMessage) (string, error) {
-	var (
-		repo       string
-		rkey       string
-		body       string
-		verdict    reviewformat.Verdict
-		structured bool
-		findings   []reviewformat.Finding
-	)
+type parsedCommentSubmission struct {
+	repo       string
+	rkey       string
+	body       string
+	verdict    reviewformat.Verdict
+	structured bool
+	findings   []reviewformat.Finding
+}
 
+func (tb *tangledSubmitToolbox) parseCommentArgs(raw json.RawMessage) (parsedCommentSubmission, error) {
 	switch tb.sessionCtx.ReviewMode {
 	case ReviewModeFull:
 		var in struct {
+			reviewformat.StructuredReview
+
 			Repo string `json:"repo"`
 			Rkey string `json:"rkey"`
-			reviewformat.StructuredReview
 		}
 		if err := decodeToolArgs(raw, &in, true); err != nil {
-			return "", fmt.Errorf("invalid comment_on_pull_request arguments: %w", err)
+			return parsedCommentSubmission{}, fmt.Errorf("invalid comment_on_pull_request arguments: %w", err)
 		}
 		if err := requireArg("repo", in.Repo); err != nil {
-			return "", err
+			return parsedCommentSubmission{}, err
 		}
 		if err := requireArg("rkey", in.Rkey); err != nil {
-			return "", err
+			return parsedCommentSubmission{}, err
 		}
 		if in.Findings == nil {
-			return "", errors.New("findings array is required (pass [] when there are no substantive findings)")
+			return parsedCommentSubmission{}, errors.New("findings array is required (pass [] when there are no substantive findings)")
 		}
 		rendered, parsedVerdict, err := reviewformat.RenderReview(in.StructuredReview, reviewformat.RenderOptions{
 			RequireWalkthrough: !tb.sessionCtx.SkipWalkthrough,
@@ -174,14 +175,16 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 			DiffBaseURL:        tb.sessionCtx.DiffBaseURL,
 		})
 		if err != nil {
-			return "", err
+			return parsedCommentSubmission{}, err
 		}
-		repo = in.Repo
-		rkey = in.Rkey
-		body = rendered
-		verdict = parsedVerdict
-		structured = true
-		findings = in.Findings
+		return parsedCommentSubmission{
+			repo:       in.Repo,
+			rkey:       in.Rkey,
+			body:       rendered,
+			verdict:    parsedVerdict,
+			structured: true,
+			findings:   in.Findings,
+		}, nil
 
 	case ReviewModeWalkthrough:
 		var in struct {
@@ -190,50 +193,62 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 			Walkthrough string `json:"walkthrough"`
 		}
 		if err := decodeToolArgs(raw, &in, true); err != nil {
-			return "", fmt.Errorf("invalid comment_on_pull_request arguments: %w", err)
+			return parsedCommentSubmission{}, fmt.Errorf("invalid comment_on_pull_request arguments: %w", err)
 		}
 		if err := requireArg("repo", in.Repo); err != nil {
-			return "", err
+			return parsedCommentSubmission{}, err
 		}
 		if err := requireArg("rkey", in.Rkey); err != nil {
-			return "", err
+			return parsedCommentSubmission{}, err
 		}
 		rendered, err := reviewformat.RenderWalkthrough(in.Walkthrough)
 		if err != nil {
-			return "", err
+			return parsedCommentSubmission{}, err
 		}
-		repo = in.Repo
-		rkey = in.Rkey
-		body = rendered
-		structured = true
+		return parsedCommentSubmission{
+			repo:       in.Repo,
+			rkey:       in.Rkey,
+			body:       rendered,
+			structured: true,
+		}, nil
 
-	default:
-		var in struct {
-			Repo string `json:"repo"`
-			Rkey string `json:"rkey"`
-			Body string `json:"body"`
-		}
-		if err := decodeToolArgs(raw, &in, false); err != nil {
-			return "", fmt.Errorf("invalid comment_on_pull_request arguments: %w", err)
-		}
-		if err := requireArg("repo", in.Repo); err != nil {
-			return "", err
-		}
-		if err := requireArg("rkey", in.Rkey); err != nil {
-			return "", err
-		}
-		if err := requireArg("body", in.Body); err != nil {
-			return "", err
-		}
-		repo = in.Repo
-		rkey = in.Rkey
-		body = in.Body
+	case ReviewModeRaw:
+	}
+
+	var in struct {
+		Repo string `json:"repo"`
+		Rkey string `json:"rkey"`
+		Body string `json:"body"`
+	}
+	if err := decodeToolArgs(raw, &in, false); err != nil {
+		return parsedCommentSubmission{}, fmt.Errorf("invalid comment_on_pull_request arguments: %w", err)
+	}
+	if err := requireArg("repo", in.Repo); err != nil {
+		return parsedCommentSubmission{}, err
+	}
+	if err := requireArg("rkey", in.Rkey); err != nil {
+		return parsedCommentSubmission{}, err
+	}
+	if err := requireArg("body", in.Body); err != nil {
+		return parsedCommentSubmission{}, err
+	}
+	return parsedCommentSubmission{
+		repo: in.Repo,
+		rkey: in.Rkey,
+		body: in.Body,
+	}, nil
+}
+
+func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw json.RawMessage) (string, error) {
+	parsed, err := tb.parseCommentArgs(raw)
+	if err != nil {
+		return "", err
 	}
 
 	if !tb.sessionCtx.HasRepoScope() || strings.TrimSpace(tb.sessionCtx.AllowedRkey) == "" {
 		return "", errors.New("session context missing required repo/PR scope; refusing to post comment")
 	}
-	if err := tb.sessionCtx.AllowsTarget(repo, rkey); err != nil {
+	if err = tb.sessionCtx.AllowsTarget(parsed.repo, parsed.rkey); err != nil {
 		return "", err
 	}
 
@@ -249,7 +264,8 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 			Warnings: []string{"comment already posted for this review run; returning existing receipt"},
 		}, nil)
 	case submissionAmbiguous:
-		return "", fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, tb.sub.ambiguous)
+		return "", fmt.Errorf("%w: %w", ErrSubmissionAmbiguous, tb.sub.ambiguous)
+	case submissionNone:
 	}
 
 	meta := tb.sessionCtx.Meta
@@ -258,22 +274,53 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 			meta.ModelID = m
 		}
 	}
-	meta.Verdict = verdict
+	meta.Verdict = parsed.verdict
 
 	var formatted string
-	if structured {
-		formatted = reviewformat.FormatStructured(body, meta)
+	if parsed.structured {
+		formatted = reviewformat.FormatStructured(parsed.body, meta)
 	} else {
-		formatted = reviewformat.Format(body, meta)
+		formatted = reviewformat.Format(parsed.body, meta)
 	}
+	opts, err := tb.buildCommentOptions()
+	if err != nil {
+		return "", err
+	}
+
+	created, err := tb.postCommentWithFallback(ctx, parsed.repo, parsed.rkey, formatted, opts)
+	if err != nil {
+		if errors.Is(err, tangledclient.ErrWriteOutcomeAmbiguous) {
+			tb.sub.status = submissionAmbiguous
+			tb.sub.ambiguous = err
+		}
+		return "", err
+	}
+
+	tb.sub.status = submissionPosted
+	tb.sub.findings = parsed.findings
+	tb.sub.receipt = &CommentReceipt{
+		URI:         created.URI,
+		CID:         created.CID,
+		CommentRkey: created.Rkey,
+		Updated:     created.Updated,
+		Repo:        parsed.repo,
+		Rkey:        parsed.rkey,
+		ModelID:     meta.ModelID,
+		AgentName:   meta.AgentName,
+	}
+
+	return marshalToolResult(created, nil)
+}
+
+func (tb *tangledSubmitToolbox) buildCommentOptions() (tangledclient.CommentOptions, error) {
 	replyURI := strings.TrimSpace(tb.sessionCtx.ReplyToURI)
 	replyCID := strings.TrimSpace(tb.sessionCtx.ReplyToCID)
 	updateRkey := strings.TrimSpace(tb.sessionCtx.UpdateSummaryRkey)
 	if (replyURI != "" || replyCID != "") && (replyURI == "" || replyCID == "") {
-		return "", errors.New("session context has incomplete replyTo reference")
+		return tangledclient.CommentOptions{}, errors.New("session context has incomplete replyTo reference")
 	}
 	if replyURI != "" && updateRkey != "" {
-		return "", errors.New("session context cannot specify both ReplyToURI and UpdateSummaryRkey")
+		return tangledclient.CommentOptions{}, errors.New("session context cannot specify both ReplyToURI and UpdateSummaryRkey")
 	}
 
 	opts := tangledclient.CommentOptions{
@@ -287,7 +334,14 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 	if updateRkey == "" {
 		opts.CreateRkey = tb.sub.createRkey
 	}
+	return opts, nil
+}
 
+func (tb *tangledSubmitToolbox) postCommentWithFallback(
+	ctx context.Context,
+	repo, rkey, formatted string,
+	opts tangledclient.CommentOptions,
+) (*tangledclient.CreatedRecordResult, error) {
 	created, err := tb.writer.CommentOnPullRequest(ctx, repo, rkey, formatted, opts)
 	if err != nil && opts.UpdateRkey != "" && errors.Is(err, tangledclient.ErrSummaryUpdateUnavailable) {
 		// Only fall back to creating a new comment on a definite non-committed
@@ -300,31 +354,9 @@ func (tb *tangledSubmitToolbox) commentOnPullRequest(ctx context.Context, raw js
 		created, fallbackErr = tb.writer.CommentOnPullRequest(ctx, repo, rkey, formatted, fallbackOpts)
 		if fallbackErr == nil {
 			created.Warnings = append(created.Warnings, fmt.Sprintf("in-place summary update unavailable (%v); posted new comment instead", err))
-			err = nil
-		} else {
-			err = fallbackErr
+			return created, nil
 		}
+		return nil, fallbackErr
 	}
-	if err != nil {
-		if errors.Is(err, tangledclient.ErrWriteOutcomeAmbiguous) {
-			tb.sub.status = submissionAmbiguous
-			tb.sub.ambiguous = err
-		}
-		return "", err
-	}
-
-	tb.sub.status = submissionPosted
-	tb.sub.findings = findings
-	tb.sub.receipt = &CommentReceipt{
-		URI:         created.URI,
-		CID:         created.CID,
-		CommentRkey: created.Rkey,
-		Updated:     created.Updated,
-		Repo:        repo,
-		Rkey:        rkey,
-		ModelID:     meta.ModelID,
-		AgentName:   meta.AgentName,
-	}
-
-	return marshalToolResult(created, nil)
+	return created, err
 }

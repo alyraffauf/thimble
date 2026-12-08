@@ -17,7 +17,7 @@ const headSchemaVersion = 5
 func schemaVersion(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
 	var v int64
-	if err := db.QueryRow(`SELECT MAX(version_id) FROM goose_db_version WHERE is_applied`).Scan(&v); err != nil {
+	if err := db.QueryRowContext(t.Context(), `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied`).Scan(&v); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
 	return v
@@ -46,7 +46,7 @@ func migrateRawTo(t *testing.T, path string, version int64) *sql.DB {
 
 func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
 	t.Helper()
-	if _, err := db.Exec(query, args...); err != nil {
+	if _, err := db.ExecContext(t.Context(), query, args...); err != nil {
 		t.Fatalf("exec %q: %v", query, err)
 	}
 }
@@ -54,8 +54,8 @@ func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
 func rawColumn(t *testing.T, db *sql.DB, table, column, keyCol, key string) string {
 	t.Helper()
 	var v string
-	q := fmt.Sprintf(`SELECT %s FROM %s WHERE %s = ?`, column, table, keyCol)
-	if err := db.QueryRow(q, key).Scan(&v); err != nil {
+	q := fmt.Sprintf(`SELECT %s FROM %s WHERE %s = ?`, column, table, keyCol) //nolint:gosec // test helper formats fixed table and column names
+	if err := db.QueryRowContext(t.Context(), q, key).Scan(&v); err != nil {
 		t.Fatalf("%s: %v", q, err)
 	}
 	return v
@@ -120,7 +120,7 @@ func TestMigrationUpgradePreservesLegacyData(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open upgraded store: %v", err)
 			}
-			defer s.Close()
+			defer func() { _ = s.Close() }()
 			if got := schemaVersion(t, s.db); got != headSchemaVersion {
 				t.Fatalf("schema version after Open = %d, want %d", got, headSchemaVersion)
 			}
@@ -157,23 +157,23 @@ func TestMigrationUpgradePreservesLegacyData(t *testing.T) {
 				t.Fatalf("upgraded session = %+v", sess)
 			}
 			if from >= 3 {
-				paused, err := s.GetPRSession(ctx, "at://t/3")
-				if err != nil || !paused.Paused || paused.SummaryCommentRkey != "sum-rk" {
-					t.Fatalf("v3 paused session = %+v, %v", paused, err)
+				paused, getErr := s.GetPRSession(ctx, "at://t/3")
+				if getErr != nil || !paused.Paused || paused.SummaryCommentRkey != "sum-rk" {
+					t.Fatalf("v3 paused session = %+v, %v", paused, getErr)
 				}
 			}
 
 			// New tables work.
-			if err := s.SetTicketBodyCommand(ctx, "at://t/1", "cmd", "cid"); err != nil {
+			if err = s.SetTicketBodyCommand(ctx, "at://t/1", "cmd", "cid"); err != nil {
 				t.Fatalf("SetTicketBodyCommand on upgraded store: %v", err)
 			}
-			if err := s.UpsertAgentConversation(ctx, AgentConversation{SessionID: "sess-new", Provider: "p", Model: "m", MessagesJSON: "[]"}); err != nil {
+			if err = s.UpsertAgentConversation(ctx, AgentConversation{SessionID: "sess-new", Provider: "p", Model: "m", MessagesJSON: "[]"}); err != nil {
 				t.Fatalf("UpsertAgentConversation on upgraded store: %v", err)
 			}
 
 			// Maintenance operations on legacy rows.
-			if n, err := s.RequeuePendingEvents(ctx); err != nil || n != 1 {
-				t.Fatalf("RequeuePendingEvents = (%d, %v), want (1, nil)", n, err)
+			if n, reqErr := s.RequeuePendingEvents(ctx); reqErr != nil || n != 1 {
+				t.Fatalf("RequeuePendingEvents = (%d, %v), want (1, nil)", n, reqErr)
 			}
 			cutoff := mustParseRFC3339(t, legacyOffset).Add(time.Nanosecond)
 			stats, err := s.PruneRetention(ctx, cutoff)
@@ -197,26 +197,26 @@ func TestPruneRetentionNanosecondBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	rowTime := time.Date(2026, 3, 4, 5, 6, 7, 100, time.UTC)
 	s.now = func() time.Time { return rowTime }
 
-	if _, err := s.ClaimEvent(ctx, "ev", "mention", "at://t/1"); err != nil {
+	if _, err = s.ClaimEvent(ctx, "ev", "mention", "at://t/1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FailEvent(ctx, "ev", errors.New("x")); err != nil {
+	if err = s.FailEvent(ctx, "ev", errors.New("x")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpsertPRSession(ctx, PRSession{TicketURI: "at://t/1", RepoDID: "did:plc:r", TicketRkey: "rk", SessionID: "sess"}); err != nil {
+	if err = s.UpsertPRSession(ctx, PRSession{TicketURI: "at://t/1", RepoDID: "did:plc:r", TicketRkey: "rk", SessionID: "sess"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpsertAgentConversation(ctx, AgentConversation{SessionID: "sess", Provider: "p", Model: "m", MessagesJSON: "[]"}); err != nil {
+	if err = s.UpsertAgentConversation(ctx, AgentConversation{SessionID: "sess", Provider: "p", Model: "m", MessagesJSON: "[]"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetTicketBodyCommand(ctx, "at://t/1", "cmd", "cid"); err != nil {
+	if err = s.SetTicketBodyCommand(ctx, "at://t/1", "cmd", "cid"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpsertRepo(ctx, RepoRecord{RepoDID: "did:plc:r", OwnerDID: "did:plc:o", Name: "n"}); err != nil {
+	if err = s.UpsertRepo(ctx, RepoRecord{RepoDID: "did:plc:r", OwnerDID: "did:plc:o", Name: "n"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := rawColumn(t, s.db, "processed_events", "updated_at", "event_key", "ev"); got != "2026-03-04T05:06:07.000000100Z" {
@@ -245,7 +245,7 @@ func TestPruneRetentionQueriesUseUpdatedAtIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	for _, step := range retentionPruneSteps {
 		rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+step.query, formatTimestamp(time.Now()))
 		if err != nil {
@@ -277,12 +277,10 @@ func openConcurrently(t *testing.T, path string, n int) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			stores[i], errs[i] = Open(ctx, path)
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -316,7 +314,7 @@ func TestOpenConcurrentUpgradeFromV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if got := rawColumn(t, s.db, "pr_sessions", "updated_at", "ticket_uri", "at://t/1"); got != formatTimestamp(mustParseRFC3339(t, legacyTenth)) {
 		t.Fatalf("timestamp not normalized exactly once: %q", got)
 	}

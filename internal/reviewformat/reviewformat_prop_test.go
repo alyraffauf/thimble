@@ -20,7 +20,7 @@ import (
 func genSafeMarkdownText(t *rapid.T, label string) string {
 	nParts := rapid.IntRange(1, 3).Draw(t, label+"_nparts")
 	var parts []string
-	for i := 0; i < nParts; i++ {
+	for i := range nParts {
 		switch rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("%s_kind_%d", label, i)) {
 		case 0:
 			parts = append(parts, rapid.StringMatching(`[A-Za-z][a-zA-Z0-9 .,;:()/-]{2,35}`).Draw(t, fmt.Sprintf("%s_p_%d", label, i)))
@@ -139,7 +139,7 @@ var reUnboundedHTMLBlock = regexp.MustCompile(`(?i)^ {0,3}(<(script|pre|style|te
 func oracleSectionValid(s string) bool {
 	var openChar byte
 	openLen := 0
-	for _, rawLine := range strings.Split(s, "\n") {
+	for rawLine := range strings.SplitSeq(s, "\n") {
 		line := strings.TrimRight(rawLine, "\r")
 		if openChar != 0 {
 			// Check closing fence: up to 3 spaces, >= openLen of openChar, only spaces/tabs after.
@@ -168,7 +168,7 @@ func oracleSectionValid(s string) bool {
 			for j < len(line) && line[j] == ch {
 				j++
 			}
-			if j-i >= 3 && !(ch == '`' && strings.ContainsRune(line[j:], '`')) {
+			if j-i >= 3 && (ch != '`' || !strings.ContainsRune(line[j:], '`')) {
 				openChar = ch
 				openLen = j - i
 				continue
@@ -202,12 +202,7 @@ func oracleFileValid(raw string) bool {
 	if strings.HasPrefix(s, "/") || strings.Contains(s, "://") {
 		return false
 	}
-	for _, seg := range strings.Split(s, "/") {
-		if seg == ".." {
-			return false
-		}
-	}
-	return true
+	return !slices.Contains(strings.Split(s, "/"), "..")
 }
 
 func oracleValidateReview(rev StructuredReview, opts RenderOptions) bool {
@@ -385,7 +380,8 @@ func genAdversarialMarkdownText(t *rapid.T, label string) string {
 func assertVerdictTopLevel(t interface {
 	Helper()
 	Fatalf(string, ...any)
-}, full string, verdict Verdict, sections int) {
+}, full string, verdict Verdict, sections int,
+) {
 	t.Helper()
 	src := []byte(full)
 	doc := goldmark.New().Parser().Parse(text.NewReader(src))
@@ -676,7 +672,7 @@ func TestPropFormatAndStripTrailingVerdict(t *testing.T) {
 		if !ok {
 			t.Fatalf("Format output missing blank line after header: %q", out)
 		}
-		for _, line := range strings.Split(header, "\n") {
+		for line := range strings.SplitSeq(header, "\n") {
 			if !strings.HasPrefix(line, "> ") {
 				t.Fatalf("header line escaped blockquote: %q\nfull header:\n%s", line, header)
 			}

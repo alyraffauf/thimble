@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bluesky-social/jetstream"
+
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/alyraffauf/thimble/internal/checks"
@@ -23,7 +25,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
-	"github.com/bluesky-social/jetstream"
 )
 
 const (
@@ -34,7 +35,7 @@ const (
 
 // TangledAPI captures the Tangled and ATProto operations needed by the daemon.
 type TangledAPI interface {
-	ResolveAccount(ctx context.Context, raw string) (did string, handle string, err error)
+	ResolveAccount(ctx context.Context, raw string) (did, handle string, err error)
 	GetRepoByName(ctx context.Context, ownerDID, name string) (tangledclient.RepoMeta, error)
 	GetRepoManifest(ctx context.Context, repoDID string) (tangledclient.RepoMeta, error)
 	GetTicketView(ctx context.Context, ticketURI string) (*tangled.TrackDefs_TicketViewDetailed, error)
@@ -43,7 +44,7 @@ type TangledAPI interface {
 	ListPatches(ctx context.Context, ticketURI string, limit int64) (*tangledclient.PatchList, error)
 	ListComments(ctx context.Context, ticketURI string, limit int64) ([]tangledclient.CommentInfo, error)
 	GetCommentByURI(ctx context.Context, commentURI string) (*tangledclient.CommentInfo, error)
-	GetRecordEditor(ctx context.Context, recordURI string, oldest bool) (editorDID string, cid string, err error)
+	GetRecordEditor(ctx context.Context, recordURI string, oldest bool) (editorDID, cid string, err error)
 	IsCollaborator(ctx context.Context, repoDID, actorDID string) (bool, error)
 	ListPipelinesForCommit(ctx context.Context, repoRef, commit string) (*tangledclient.PipelineListView, error)
 	CollectPipelineLogs(ctx context.Context, repoRef, pipelineID string, opts spindle.LogCollectionOptions) (*spindle.LogCollectionResult, error)
@@ -59,7 +60,7 @@ type SpindleOpener interface {
 // AttestationRetrier optionally replays durably queued write attestations on
 // daemon startup.
 type AttestationRetrier interface {
-	RetryPendingAttestations(ctx context.Context) (retried int, remaining int, warnings []string, err error)
+	RetryPendingAttestations(ctx context.Context) (retried, remaining int, warnings []string, err error)
 }
 
 // WorkspacePreparer checks out a PR's commits into a local directory.
@@ -204,7 +205,7 @@ func New(ctx context.Context, deps Dependencies) (*Daemon, error) {
 	var resolved scope.Resolved
 	if !deps.SkipScopeResolve {
 		var err error
-		resolved, err = resolveScope(ctx, deps.Config, deps.Tangled, logger)
+		resolved, err = resolveScope(ctx, deps.Config, deps.Tangled)
 		if err != nil {
 			return nil, err
 		}
@@ -312,7 +313,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	defer unlockDaemon()
 
-	cancelCleanup := d.installCleanupBase()
+	cancelCleanup := d.installCleanupBase(ctx)
 	defer cancelCleanup()
 
 	if d.jsConns == nil {
@@ -323,47 +324,21 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.setReady(false)
 	defer d.jsConns.setActive(false)
 
-	_, stopHealth, err := d.startHealthServer()
+	_, stopHealth, err := d.startHealthServer(ctx)
 	if err != nil {
 		return err
 	}
 	defer stopHealth()
 
-	if requeued, err := d.store.RequeuePendingEvents(ctx); err != nil {
+	requeued, err := d.store.RequeuePendingEvents(ctx)
+	if err != nil {
 		return fmt.Errorf("requeue stale pending events: %w", err)
-	} else if requeued > 0 {
+	}
+	if requeued > 0 {
 		d.logger.Info("requeued stale pending events from previous run", "count", requeued)
 	}
 
-	if d.attestations != nil {
-		const startupAttestationBatchLimit = 20
-		attCtx, cancelAtt := context.WithTimeout(ctx, 1*time.Minute)
-		var (
-			retried  int
-			pending  int
-			warnings []string
-			attErr   error
-		)
-		if batcher, ok := d.attestations.(interface {
-			RetryPendingAttestationsBatch(ctx context.Context, maxItems int) (int, int, []string, error)
-		}); ok {
-			retried, pending, warnings, attErr = batcher.RetryPendingAttestationsBatch(attCtx, startupAttestationBatchLimit)
-		} else {
-			retried, pending, warnings, attErr = d.attestations.RetryPendingAttestations(attCtx)
-		}
-		cancelAtt()
-		if attErr != nil {
-			d.logger.Warn("pending attestation retry failed", "err", attErr)
-		} else {
-			d.metrics.RecordAttestations(retried, pending)
-			if retried > 0 || pending > 0 {
-				d.logger.Info("retried pending attestations", "retried", retried, "pending", pending)
-			}
-		}
-		for _, warn := range warnings {
-			d.logger.Warn("pending attestation retry warning", "warning", warn)
-		}
-	}
+	d.retryStartupAttestations(ctx)
 
 	client, streamKey, err := d.SubscribeJetstream(ctx)
 	if err != nil {
@@ -373,11 +348,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	maintCtx, cancelMaint := context.WithCancel(ctx)
 	var maintWG sync.WaitGroup
-	maintWG.Add(1)
-	go func() {
-		defer maintWG.Done()
+	maintWG.Go(func() {
 		d.runMaintenanceLoop(maintCtx)
-	}()
+	})
 	defer func() {
 		cancelMaint()
 		maintWG.Wait()
@@ -407,6 +380,51 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// and not-ready when that connection drops.
 	d.jsConns.setActive(true)
 
+	if err = d.consumeJetstream(ctx, jobCtx, client); err != nil {
+		d.stopStream()
+		d.drainInFlight(cancelJobs)
+		return err
+	}
+
+	d.stopStream()
+	d.drainInFlight(cancelJobs)
+	return nil
+}
+
+func (d *Daemon) retryStartupAttestations(ctx context.Context) {
+	if d.attestations == nil {
+		return
+	}
+	const startupAttestationBatchLimit = 20
+	attCtx, cancelAtt := context.WithTimeout(ctx, 1*time.Minute)
+	var (
+		retried  int
+		pending  int
+		warnings []string
+		attErr   error
+	)
+	if batcher, ok := d.attestations.(interface {
+		RetryPendingAttestationsBatch(ctx context.Context, maxItems int) (int, int, []string, error)
+	}); ok {
+		retried, pending, warnings, attErr = batcher.RetryPendingAttestationsBatch(attCtx, startupAttestationBatchLimit)
+	} else {
+		retried, pending, warnings, attErr = d.attestations.RetryPendingAttestations(attCtx)
+	}
+	cancelAtt()
+	if attErr != nil {
+		d.logger.Warn("pending attestation retry failed", "err", attErr)
+	} else {
+		d.metrics.RecordAttestations(retried, pending)
+		if retried > 0 || pending > 0 {
+			d.logger.Info("retried pending attestations", "retried", retried, "pending", pending)
+		}
+	}
+	for _, warn := range warnings {
+		d.logger.Warn("pending attestation retry warning", "warning", warn)
+	}
+}
+
+func (d *Daemon) consumeJetstream(ctx, jobCtx context.Context, client *jetstream.Client) error {
 	nowFn := d.now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -415,15 +433,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	for batch, err := range client.Events(ctx) {
 		if err != nil {
 			if ctx.Err() != nil {
-				break
+				return nil
 			}
 			// Reflect the transport's view: a reconnect may already have
 			// produced a fresh live connection by the time this error surfaces.
 			d.setReady(d.jsConns.connected())
 			if errors.Is(err, jetstream.ErrFatal) {
 				d.metrics.IncJetstreamError("fatal")
-				d.stopStream()
-				d.drainInFlight(cancelJobs)
 				return fmt.Errorf("fatal jetstream error: %w", err)
 			}
 			d.metrics.IncJetstreamError("stream")
@@ -456,19 +472,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 				break
 			}
 		}
-		d.sched.endBatchDispatch(d, entry)
+		d.sched.endBatchDispatch(ctx, d, entry)
 		if dispatchErr != nil {
 			if ctx.Err() != nil {
-				break
+				return nil
 			}
-			d.stopStream()
-			d.drainInFlight(cancelJobs)
 			return fmt.Errorf("event dispatch failed; restart to replay from held cursor: %w", dispatchErr)
 		}
 	}
-
-	d.stopStream()
-	d.drainInFlight(cancelJobs)
 	return nil
 }
 

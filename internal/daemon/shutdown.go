@@ -18,12 +18,12 @@ const (
 )
 
 // installCleanupBase gives this Run a fresh cleanup base context. Cleanup
-// contexts derive from it so the shared shutdown deadline can cancel every
-// pending cleanup step at once.
-func (d *Daemon) installCleanupBase() context.CancelFunc {
-	ctx, cancel := context.WithCancel(context.Background())
+// contexts link to it so the shared shutdown deadline can cancel every pending
+// cleanup step at once.
+func (d *Daemon) installCleanupBase(ctx context.Context) context.CancelFunc {
+	base, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	d.cleanupMu.Lock()
-	d.cleanupBase = ctx
+	d.cleanupBase = base
 	d.cancelCleanup = cancel
 	d.shutdownDeadline = time.Time{}
 	d.cleanupMu.Unlock()
@@ -33,26 +33,31 @@ func (d *Daemon) installCleanupBase() context.CancelFunc {
 // cleanupContext returns a context for one cleanup step. It is independent of
 // review cancellation (so cleanup still runs after a review is cancelled), is
 // bounded by timeout, and is cancelled once the shared shutdown deadline passes.
-func (d *Daemon) cleanupContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+func (d *Daemon) cleanupContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	d.cleanupMu.Lock()
 	base := d.cleanupBase
 	deadline := d.shutdownDeadline
 	d.cleanupMu.Unlock()
-	if base == nil {
-		base = context.Background()
-	}
 	if !deadline.IsZero() {
 		if until := time.Until(deadline); until < timeout {
 			timeout = until
 		}
 	}
-	return context.WithTimeout(base, timeout)
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	if base != nil {
+		stop := context.AfterFunc(base, cancel)
+		return cleanCtx, func() {
+			stop()
+			cancel()
+		}
+	}
+	return cleanCtx, cancel
 }
 
 // shutdownBudgetContext returns a context bounded by timeout, measured from
 // the shared shutdown deadline when one is set, so successive shutdown steps
 // share one budget instead of stacking fresh independent timeouts.
-func (d *Daemon) shutdownBudgetContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+func (d *Daemon) shutdownBudgetContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	d.cleanupMu.Lock()
 	deadline := d.shutdownDeadline
 	d.cleanupMu.Unlock()
@@ -62,7 +67,7 @@ func (d *Daemon) shutdownBudgetContext(timeout time.Duration) (context.Context, 
 			limit = budget
 		}
 	}
-	return context.WithDeadline(context.Background(), limit)
+	return context.WithDeadline(context.WithoutCancel(ctx), limit)
 }
 
 func (d *Daemon) setShutdownDeadline(deadline time.Time) {
@@ -83,10 +88,10 @@ func (d *Daemon) expireCleanup() {
 // failEvent marks a pending event failed so replay can re-claim it. It never
 // panics on a closed store; errors are dropped because the event either stays
 // pending (requeued on restart) or was already finalized.
-func (d *Daemon) failEvent(eventKey string, cause error) {
-	ctx, cancel := d.cleanupContext(cleanupTimeout)
+func (d *Daemon) failEvent(ctx context.Context, eventKey string, cause error) {
+	failCtx, cancel := d.cleanupContext(ctx, cleanupTimeout)
 	defer cancel()
-	_ = d.store.FailEvent(ctx, eventKey, cause)
+	_ = d.store.FailEvent(failCtx, eventKey, cause)
 }
 
 func (d *Daemon) postCancelGraceOrDefault() time.Duration {

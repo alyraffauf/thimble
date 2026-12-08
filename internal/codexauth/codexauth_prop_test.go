@@ -18,8 +18,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/secretstore"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 var errKeyringFault = errors.New("injected codex keyring failure")
@@ -113,7 +114,10 @@ func (k *faultKeyring) Delete(service, user string) error {
 
 func makeUnsignedJWT(payload map[string]any) string {
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
-	raw, _ := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		panic(err)
+	}
 	body := base64.RawURLEncoding.EncodeToString(raw)
 	return hdr + "." + body + ".sig"
 }
@@ -228,6 +232,8 @@ func newMockCodexOAuthServer() *mockCodexOAuthServer {
 				},
 				"jti": fmt.Sprintf("acc-switch-%d", seq),
 			})
+		case oauthModeHTTPError:
+			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token":  accessTok,
@@ -303,11 +309,12 @@ type loadedModelRes struct {
 
 func (m *codexModel) load(keyringKey, fileKey string) (loadedModelRes, error) {
 	var krErr error
-	if m.failGet {
+	switch {
+	case m.failGet:
 		krErr = errKeyringFault
-	} else if m.keyring.state == slotValid {
+	case m.keyring.state == slotValid:
 		return loadedModelRes{creds: m.keyring.creds, source: SourceKeyring, lockKey: keyringKey}, nil
-	} else if m.keyring.state == slotCorrupt {
+	case m.keyring.state == slotCorrupt:
 		return loadedModelRes{}, errors.New("corrupt keyring")
 	}
 
@@ -455,6 +462,8 @@ func (m *codexModel) refreshAndPersist(res loadedModelRes) (Credentials, error) 
 			Plan:         res.creds.Plan,
 			ExpiresAt:    expAt,
 		}
+	case oauthModeHTTPError:
+		return Credentials{}, errors.New("oauth error")
 	}
 
 	if err := m.persist(res.source, refreshed); err != nil {
@@ -479,12 +488,13 @@ type codexMachine struct {
 	seq      int
 }
 
-func (cm *codexMachine) init(t *rapid.T, testingT *testing.T, srv *mockCodexOAuthServer) {
-	cm.testingT = testingT
+func (cm *codexMachine) init(t *testing.T, srv *mockCodexOAuthServer) {
+	t.Helper()
+	cm.testingT = t
 	cm.oauthSrv = srv
 	cm.oauthSrv.reset()
 
-	tmp := testingT.TempDir()
+	tmp := t.TempDir()
 	cm.dataDir = filepath.Join(tmp, "data")
 	cm.cliPath = filepath.Join(tmp, "codex-cli", "auth.json")
 	cm.keyring = newFaultKeyring()
@@ -804,7 +814,10 @@ func (cm *codexMachine) ExternalRotate(t *rapid.T) {
 		ExpiresAt:    cm.model.clock.Add(time.Duration(rapid.SampledFrom([]int{-10, 1800}).Draw(t, "extTTL")) * time.Second),
 	}
 	cm.oauthSrv.register(fresh.RefreshToken)
-	raw, _ := json.Marshal(fresh)
+	raw, err := json.Marshal(fresh) //nolint:gosec // test marshals Credentials fixture
+	if err != nil {
+		t.Fatalf("marshal fresh: %v", err)
+	}
 	if targetKeyring {
 		cm.keyring.externalSet(keyringService, keyringAccount, string(raw))
 		cm.model.keyring = storedSlot{state: slotValid, creds: fresh}
@@ -841,7 +854,10 @@ func (cm *codexMachine) MutateCodexCLI(t *rapid.T) {
 				"account_id":    "acct-cli",
 			},
 		}
-		raw, _ := json.Marshal(payload)
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal cli payload: %v", err)
+		}
 		if err := os.MkdirAll(filepath.Dir(cm.cliPath), 0o700); err != nil {
 			t.Fatalf("mkdir cli dir: %v", err)
 		}
@@ -966,6 +982,8 @@ func (cm *codexMachine) Check(t *rapid.T) {
 		if perr != nil || parsed.RefreshToken != cm.model.keyring.creds.RefreshToken || parsed.AccessToken != cm.model.keyring.creds.AccessToken {
 			t.Fatalf("keyring storage diverged from model:\n got: (%+v, %v)\nwant: %+v", parsed, perr, cm.model.keyring.creds)
 		}
+	case slotCorrupt, slotDir:
+		// Corrupt or directory states are validated via load errors above.
 	}
 }
 
@@ -978,7 +996,7 @@ func TestCodexTokenManagerStateMachine(t *testing.T) {
 
 	rapid.Check(t, func(rt *rapid.T) {
 		cm := &codexMachine{}
-		cm.init(rt, t, srv)
+		cm.init(t, srv)
 		rt.Repeat(rapid.StateMachineActions(cm))
 	})
 }

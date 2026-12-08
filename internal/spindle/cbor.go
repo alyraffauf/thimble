@@ -50,9 +50,14 @@ func expectCBORMap(data []byte) error {
 	return nil
 }
 
+// ErrUnknownLogEventType is returned by DecodeLogEvent for well-formed op=1
+// frames whose header type is not a recognized control or data event.
+var ErrUnknownLogEventType = errors.New("unknown pipeline log event type")
+
 // DecodeLogEvent decodes one binary WebSocket frame from
 // org.tangled.ci.subscribePipelineLogs (one header CBOR map followed by one
-// body CBOR map). Unknown well-formed op=1 header types return (nil, nil).
+// body CBOR map). Unknown well-formed op=1 header types return (nil,
+// ErrUnknownLogEventType).
 func DecodeLogEvent(data []byte) (*PipelineLogEvent, error) {
 	if len(data) == 0 {
 		return nil, errors.New("decode pipeline log frame: empty frame")
@@ -124,6 +129,6 @@ func DecodeLogEvent(data []byte) (*PipelineLogEvent, error) {
 		if err := logCBORMode.Wellformed(rest); err != nil {
 			return nil, fmt.Errorf("decode pipeline log body: %w", err)
 		}
-		return nil, nil
+		return nil, ErrUnknownLogEventType
 	}
 }

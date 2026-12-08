@@ -23,7 +23,7 @@ func oracleCleanPath(p string) string {
 	}
 	rooted := p[0] == '/'
 	var stack []string
-	for _, tok := range strings.Split(p, "/") {
+	for tok := range strings.SplitSeq(p, "/") {
 		switch tok {
 		case "", ".":
 			continue
@@ -53,11 +53,11 @@ func oracleBaseName(cleaned string) string {
 	if cleaned == "/" {
 		return "/"
 	}
-	idx := strings.LastIndexByte(cleaned, '/')
-	if idx < 0 {
+	_, after, ok := strings.CutLast(cleaned, "/")
+	if !ok {
 		return cleaned
 	}
-	return cleaned[idx+1:]
+	return after
 }
 
 // oracleValidateSegment validates a single glob segment according to Go's
@@ -236,7 +236,7 @@ func oracleMatchSegment(seg, text string) bool {
 
 // oracleMatchGlobRecursive is a completely independent recursive + memoized
 // glob matcher implementing the documented thimble glob semantics.
-func oracleMatchGlobRecursive(pattern, filePath string) (matched bool, valid bool) {
+func oracleMatchGlobRecursive(pattern, filePath string) (matched, valid bool) {
 	p := oracleCleanPath(strings.TrimSpace(pattern))
 	if p == "" || p == "." {
 		return false, false
@@ -312,7 +312,7 @@ func oracleMatchGlobRecursive(pattern, filePath string) (matched bool, valid boo
 
 // oracleMatchGlobRegex is a second independent oracle compiling wildcard globs
 // (without '[' or '\') into a single anchored Go regular expression.
-func oracleMatchGlobRegex(pattern, filePath string) (matched bool, valid bool) {
+func oracleMatchGlobRegex(pattern, filePath string) (matched, valid bool) {
 	p := oracleCleanPath(strings.TrimSpace(pattern))
 	if p == "" || p == "." {
 		return false, false
@@ -440,7 +440,7 @@ func genValidGlobPattern(t *rapid.T, allowClasses bool) string {
 	case 3:
 		pat = "  " + pat + "\t"
 	case 4:
-		pat = pat + "/"
+		pat += "/"
 	}
 	if oracleCleanPath(strings.TrimSpace(pat)) == "" || oracleCleanPath(strings.TrimSpace(pat)) == "." {
 		return "*.go"
@@ -495,7 +495,7 @@ func genGitFilePath(t *rapid.T) string {
 	case 2:
 		p = "/" + p
 	case 3:
-		p = p + "/"
+		p += "/"
 	}
 	return p
 }
@@ -832,7 +832,7 @@ func FuzzCompileGlobMatch(f *testing.F) {
 // "**" segment in the raw pattern text, independently of CompileGlob.
 func collapseDoublestarForTest(pattern string) string {
 	var out []string
-	for _, seg := range strings.Split(pattern, "/") {
+	for seg := range strings.SplitSeq(pattern, "/") {
 		if seg == "**" && len(out) > 0 && out[len(out)-1] == "**" {
 			continue
 		}

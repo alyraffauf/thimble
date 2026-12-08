@@ -6,14 +6,16 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/alyraffauf/thimble/internal/gitcmd"
 	"github.com/spf13/viper"
+
+	"github.com/alyraffauf/thimble/internal/gitcmd"
 )
 
 const (
@@ -428,7 +430,7 @@ func CandidateInstructionPaths(changedFiles []string) (candidates []string, trun
 	for _, fp := range changedFiles {
 		clean := cleanGitPath(fp)
 		depth := 0
-		for i := 0; i < len(clean); i++ {
+		for i := range len(clean) {
 			if clean[i] != '/' {
 				continue
 			}
@@ -492,14 +494,15 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 		bundle.ConfigError = fmt.Sprintf("read %s metadata: %v", ConfigFileName, err)
 	} else if entry, found := cfgEntries[ConfigFileName]; found {
 		rawCfg, truncated, err := readGitEntryBounded(ctx, repoDir, ref, ConfigFileName, entry, maxConfigFileBytes)
-		if err != nil {
+		switch {
+		case err != nil:
 			bundle.ConfigError = fmt.Sprintf("read %s: %v", ConfigFileName, err)
-		} else if truncated {
+		case truncated:
 			bundle.ConfigError = fmt.Sprintf("%s exceeds %d byte limit", ConfigFileName, maxConfigFileBytes)
-		} else {
-			cfg, err := ParseConfig(rawCfg)
-			if err != nil {
-				bundle.ConfigError = err.Error()
+		default:
+			cfg, parseErr := ParseConfig(rawCfg)
+			if parseErr != nil {
+				bundle.ConfigError = parseErr.Error()
 			} else {
 				bundle.Config = cfg
 			}
@@ -530,9 +533,7 @@ func LoadFromGit(ctx context.Context, repoDir, ref string, changedFiles []string
 		if batchTruncated {
 			bundle.markTruncated(fmt.Sprintf("instruction discovery: ls-tree output exceeded %d byte limit", lsTreeByteLimit))
 		}
-		for k, v := range batch {
-			existing[k] = v
-		}
+		maps.Copy(existing, batch)
 	}
 
 	seenHashes := make(map[[32]byte]struct{})
@@ -591,7 +592,7 @@ func readGitEntryBounded(ctx context.Context, repoDir, ref, relPath string, entr
 	current := relPath
 	curEntry := entry
 	env := gitcmd.Env()
-	for hop := 0; hop < 4; hop++ {
+	for range 4 {
 		if curEntry.mode == "120000" {
 			if curEntry.size > maxSymlinkTargetBytes {
 				return nil, false, fmt.Errorf("symlink target %q exceeds %d bytes", current, maxSymlinkTargetBytes)
@@ -663,7 +664,7 @@ func gitTreeEntriesBatch(ctx context.Context, repoDir, ref string, relPaths []st
 		}
 	}
 	entries = make(map[string]treeEntry, len(relPaths))
-	for _, entry := range bytes.Split(out, []byte{0}) {
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
 		if len(entry) == 0 {
 			continue
 		}

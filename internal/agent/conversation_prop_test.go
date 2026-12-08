@@ -9,14 +9,16 @@ import (
 	"log/slog"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"pgregory.net/rapid"
+
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/llm"
 	"github.com/alyraffauf/thimble/internal/store"
-	"pgregory.net/rapid"
 )
 
 // Independent reference oracle helpers (never calling production helpers
@@ -40,14 +42,6 @@ func refIsNudge(m llm.Message) bool {
 
 func refIsPromptBoundary(m llm.Message) bool {
 	return m.Role == llm.RoleUser && !refHasBlockType(m, llm.BlockToolResult) && !refIsNudge(m)
-}
-
-func refMarshalLen(msgs []llm.Message) int {
-	raw, err := json.Marshal(msgs)
-	if err != nil {
-		panic(err)
-	}
-	return len(raw)
 }
 
 func refMsgBytes(msgs []llm.Message) []int {
@@ -111,7 +105,7 @@ func refBoundForPersistence(msgs []llm.Message, maxBytes int) (want []llm.Messag
 		return clean, false
 	}
 	// Find the earliest prompt boundary whose suffix fits in maxBytes.
-	for i := 0; i < len(clean); i++ {
+	for i := range clean {
 		if !refIsPromptBoundary(clean[i]) {
 			continue
 		}
@@ -224,7 +218,7 @@ func refClippedFrom(got, orig, notice string) bool {
 // out keeps its prompt (clipped only at the floor), its final reply verbatim,
 // and a newest-first suffix of its matched tool pairs, each either intact or
 // with tool_result contents replaced by the elision notice.
-func assertCompactedExchange(t fatalHelper, label string, input []llm.Message, out []llm.Message, budget int) {
+func assertCompactedExchange(t fatalHelper, label string, input, out []llm.Message, budget int) {
 	t.Helper()
 	clean := refSanitize(input)
 	if len(clean) == 0 {
@@ -285,7 +279,7 @@ func assertCompactedExchange(t fatalHelper, label string, input []llm.Message, o
 	if promptClipped && kept > 0 {
 		t.Fatalf("%s: prompt clipped while tool pairs were kept", label)
 	}
-	for k := 0; k < kept; k++ {
+	for k := range kept {
 		oi := origPairs[len(origPairs)-kept+k]
 		gotUse, gotRes := middle[2*k], middle[2*k+1]
 		if !reflect.DeepEqual(gotUse, ex[oi]) {
@@ -487,12 +481,11 @@ func refBoundForRequest(msgs []llm.Message, maxBytes int) []llm.Message {
 		for _, l := range groups[g].lens {
 			add += 1 + l
 		}
-		if total+add <= maxBytes {
-			total += add
-			keepFrom = g
-		} else {
+		if total+add > maxBytes {
 			break
 		}
+		total += add
+		keepFrom = g
 	}
 	out := []llm.Message{msgs[activeStart]}
 	for k := keepFrom; k < len(groups); k++ {
@@ -550,7 +543,7 @@ func (m *convStateMachine) AppendUserPrompt(t *rapid.T) {
 	// well-formed histories preserve tool pair discipline.
 	if len(m.messages) > 0 && m.messages[len(m.messages)-1].Role == llm.RoleAssistant &&
 		refHasBlockType(m.messages[len(m.messages)-1], llm.BlockToolUse) {
-		m.completePendingToolResult(t)
+		m.completePendingToolResult()
 	}
 	m.messages = append(m.messages, llm.Message{
 		Role:    llm.RoleUser,
@@ -565,7 +558,7 @@ func (m *convStateMachine) AppendToolPair(t *rapid.T) {
 	}
 	if len(m.messages) > 0 && m.messages[len(m.messages)-1].Role == llm.RoleAssistant &&
 		refHasBlockType(m.messages[len(m.messages)-1], llm.BlockToolUse) {
-		m.completePendingToolResult(t)
+		m.completePendingToolResult()
 	}
 	nCalls := rapid.IntRange(1, 3).Draw(t, "num_calls")
 	useBlocks := make([]llm.ContentBlock, 0, nCalls+1)
@@ -576,7 +569,7 @@ func (m *convStateMachine) AppendToolPair(t *rapid.T) {
 		})
 	}
 	resBlocks := make([]llm.ContentBlock, 0, nCalls)
-	for i := 0; i < nCalls; i++ {
+	for range nCalls {
 		m.nextCallID++
 		id := fmt.Sprintf("call_%d", m.nextCallID)
 		useBlocks = append(useBlocks, llm.ContentBlock{
@@ -620,7 +613,7 @@ func (m *convStateMachine) AppendPendingToolUse(t *rapid.T) {
 	})
 }
 
-func (m *convStateMachine) completePendingToolResult(t *rapid.T) {
+func (m *convStateMachine) completePendingToolResult() {
 	last := m.messages[len(m.messages)-1]
 	var res []llm.ContentBlock
 	for _, b := range last.Content {
@@ -643,7 +636,7 @@ func (m *convStateMachine) AppendAssistantReply(t *rapid.T) {
 	}
 	if len(m.messages) > 0 && m.messages[len(m.messages)-1].Role == llm.RoleAssistant &&
 		refHasBlockType(m.messages[len(m.messages)-1], llm.BlockToolUse) {
-		m.completePendingToolResult(t)
+		m.completePendingToolResult()
 	}
 	reply := rapid.StringMatching(`[a-zA-Z0-9 ,\.]{1,40}`).Draw(t, "reply")
 	m.messages = append(m.messages, llm.Message{
@@ -658,7 +651,7 @@ func (m *convStateMachine) AppendReviewNudge(t *rapid.T) {
 	}
 	if len(m.messages) > 0 && m.messages[len(m.messages)-1].Role == llm.RoleAssistant &&
 		refHasBlockType(m.messages[len(m.messages)-1], llm.BlockToolUse) {
-		m.completePendingToolResult(t)
+		m.completePendingToolResult()
 	}
 	nudge := llm.Message{
 		Role:    llm.RoleUser,
@@ -905,12 +898,7 @@ func FuzzUnmarshalConversation(f *testing.F) {
 }
 
 func hasPromptBoundary(msgs []llm.Message) bool {
-	for _, m := range msgs {
-		if refIsPromptBoundary(m) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(msgs, refIsPromptBoundary)
 }
 
 // escapeHeavyPieces inflate under encoding/json: <>& and control characters
@@ -951,7 +939,7 @@ func drawToolPair(t *rapid.T, nextID *int, maxResultLen int, validUTF8 bool) (ll
 	if rapid.Bool().Draw(t, "use_preface") {
 		uses = append(uses, llm.ContentBlock{Type: llm.BlockText, Text: "checking"})
 	}
-	for i := 0; i < n; i++ {
+	for range n {
 		*nextID++
 		id := fmt.Sprintf("toolu_%d", *nextID)
 		uses = append(uses, llm.ContentBlock{
@@ -985,10 +973,10 @@ func drawCompletedHistory(t *rapid.T, maxResultLen int, validUTF8 bool) []llm.Me
 	var msgs []llm.Message
 	nextID := 0
 	exchanges := rapid.IntRange(1, 3).Draw(t, "exchanges")
-	for ex := 0; ex < exchanges; ex++ {
+	for range exchanges {
 		msgs = append(msgs, textMessage(llm.RoleUser, "Review: "+drawHeavyString(t, "prompt", 1, 2000, validUTF8)))
 		pairs := rapid.IntRange(0, 10).Draw(t, "pairs")
-		for p := 0; p < pairs; p++ {
+		for range pairs {
 			if rapid.IntRange(0, 5).Draw(t, "nudge_roll") == 0 {
 				msgs = append(msgs, textMessage(llm.RoleAssistant, "thinking"), textMessage(llm.RoleUser, reviewNudgeText))
 			}
@@ -1033,9 +1021,9 @@ func TestBoundHistoryForPersistenceNeverDropsCompletedHistory(t *testing.T) {
 func buildOversizedReviewExchange() []llm.Message {
 	msgs := []llm.Message{textMessage(llm.RoleUser, "Please review PR pr1 <diff & context>\n"+strings.Repeat("+ line of diff\n", 200))}
 	id := 0
-	for turn := 0; turn < 40; turn++ {
+	for range 40 {
 		var uses, results []llm.ContentBlock
-		for c := 0; c < 3; c++ {
+		for range 3 {
 			id++
 			callID := fmt.Sprintf("toolu_%03d", id)
 			uses = append(uses, llm.ContentBlock{
@@ -1153,7 +1141,7 @@ func TestSaveSessionReportsNotPersisted(t *testing.T) {
 				store:    tc.st,
 				logger:   discard,
 			}
-			if got := r.saveSession(context.Background(), tc.session, "at://t", tc.msgs); got != tc.want {
+			if got := r.saveSession(ctx, tc.session, "at://t", tc.msgs); got != tc.want {
 				t.Fatalf("saveSession = %v, want %v", got, tc.want)
 			}
 			if tc.session == "" || tc.st != st {
@@ -1178,7 +1166,7 @@ func drawLiveTranscript(t *rapid.T) []llm.Message {
 	nextID := 1000
 	msgs = append(msgs, textMessage(llm.RoleUser, drawHeavyString(t, "active_prompt", 1, 1500, false)))
 	turns := rapid.IntRange(0, 5).Draw(t, "active_turns")
-	for i := 0; i < turns; i++ {
+	for range turns {
 		use, res := drawToolPair(t, &nextID, 6000, false)
 		msgs = append(msgs, use, res)
 	}

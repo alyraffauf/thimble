@@ -161,11 +161,11 @@ func (s *scheduler) abortBatch(entry *cursorBatch) {
 	s.cursorMu.Unlock()
 }
 
-func (s *scheduler) endBatchDispatch(d *Daemon, entry *cursorBatch) {
-	s.finishBatchUnit(d, entry, false)
+func (s *scheduler) endBatchDispatch(ctx context.Context, d *Daemon, entry *cursorBatch) {
+	s.finishBatchUnit(ctx, d, entry, false)
 }
 
-func (s *scheduler) finishBatchUnit(d *Daemon, entry *cursorBatch, aborted bool) {
+func (s *scheduler) finishBatchUnit(ctx context.Context, d *Daemon, entry *cursorBatch, aborted bool) {
 	if entry == nil {
 		return
 	}
@@ -197,7 +197,7 @@ func (s *scheduler) finishBatchUnit(d *Daemon, entry *cursorBatch, aborted bool)
 	s.cursorMu.Unlock()
 
 	if commitCursor > 0 && streamKey != "" && d != nil && d.store != nil {
-		saveCtx, cancel := d.cleanupContext(cleanupTimeout)
+		saveCtx, cancel := d.cleanupContext(ctx, cleanupTimeout)
 		err := d.store.SaveCursor(saveCtx, streamKey, commitCursor, commitWitnessed)
 		cancel()
 		if err != nil {
@@ -306,7 +306,7 @@ func (s *scheduler) runPRQueue(d *Daemon, ticketURI string, q *prQueue) {
 		s.signalCapacityLocked()
 		s.prQueueMu.Unlock()
 
-		d.processQueuedJob(item, s.startTracker(d))
+		d.processQueuedJob(item.ctx, item, s.startTracker(d))
 	}
 }
 

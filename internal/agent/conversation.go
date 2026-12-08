@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -179,8 +180,7 @@ func boundHistoryForPersistence(messages []llm.Message, maxBytes int) []llm.Mess
 	bestStart := -1
 	accumBytes := 2 // "[]"
 	accumMsgs := 0
-	for ex := len(turnStarts) - 1; ex >= 0; ex-- {
-		start := turnStarts[ex]
+	for ex, start := range slices.Backward(turnStarts) {
 		end := len(clean)
 		if ex+1 < len(turnStarts) {
 			end = turnStarts[ex+1]
@@ -262,8 +262,8 @@ func compactExchange(ex []llm.Message, sizes []int, maxBytes int) []llm.Message 
 
 	used := base
 	first := len(pairs)
-	for k := len(pairs) - 1; k >= 0; k-- {
-		add := 1 + pairs[k].elidedBytes
+	for k, pair := range slices.Backward(pairs) {
+		add := 1 + pair.elidedBytes
 		if used+add > maxBytes {
 			break
 		}
@@ -329,27 +329,34 @@ func boundMessagesForRequest(messages []llm.Message, maxBytes int) ([]llm.Messag
 	}
 	activeBytes := serializedArrayBytes(sizes[activeStart:])
 	if activeBytes <= maxBytes {
-		// Fit as many complete prior exchanges before activeStart as possible.
-		bestStart := activeStart
-		accumBytes := activeBytes
-		for ex := len(turnStarts) - 2; ex >= 0; ex-- {
-			start := turnStarts[ex]
-			end := turnStarts[ex+1]
-			exBytes := 0
-			for i := start; i < end; i++ {
-				exBytes += sizes[i] + 1 // message + comma
-			}
-			if accumBytes+exBytes > maxBytes {
-				break
-			}
-			accumBytes += exBytes
-			bestStart = start
-		}
-		out := make([]llm.Message, len(messages)-bestStart)
-		copy(out, messages[bestStart:])
-		return out, nil
+		return prependFittingExchanges(messages, sizes, turnStarts, activeStart, activeBytes, maxBytes), nil
 	}
+	return boundActiveExchange(messages, sizes, activeStart, maxBytes)
+}
 
+func prependFittingExchanges(messages []llm.Message, sizes, turnStarts []int, activeStart, activeBytes, maxBytes int) []llm.Message {
+	// Fit as many complete prior exchanges before activeStart as possible.
+	bestStart := activeStart
+	accumBytes := activeBytes
+	for ex := len(turnStarts) - 2; ex >= 0; ex-- {
+		start := turnStarts[ex]
+		end := turnStarts[ex+1]
+		exBytes := 0
+		for i := start; i < end; i++ {
+			exBytes += sizes[i] + 1 // message + comma
+		}
+		if accumBytes+exBytes > maxBytes {
+			break
+		}
+		accumBytes += exBytes
+		bestStart = start
+	}
+	out := make([]llm.Message, len(messages)-bestStart)
+	copy(out, messages[bestStart:])
+	return out
+}
+
+func boundActiveExchange(messages []llm.Message, sizes []int, activeStart, maxBytes int) ([]llm.Message, error) {
 	// Active exchange alone exceeds maxBytes: keep the active prompt plus the
 	// newest complete message groups (never splitting tool_use from tool_result).
 	type msgGroup struct {
@@ -402,8 +409,8 @@ func boundMessagesForRequest(messages []llm.Message, maxBytes int) ([]llm.Messag
 	}
 
 	keepFrom := len(groups)
-	for g := len(groups) - 1; g >= 0; g-- {
-		add := 1 + groups[g].bytes
+	for g, group := range slices.Backward(groups) {
+		add := 1 + group.bytes
 		// Always retain the most recent group so the model sees its latest tool results.
 		if g < len(groups)-1 && used+add > maxBytes {
 			break

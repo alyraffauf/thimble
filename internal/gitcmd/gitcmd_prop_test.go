@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ import (
 // backward scanning).
 func refClipUTF8(s string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 {
-		return "", len(s) > 0
+		return "", s != ""
 	}
 	if len(s) <= maxBytes {
 		return s, false
@@ -123,16 +124,17 @@ func TestPropClipUTF8WithNotice_InvariantsAndIdempotency(t *testing.T) {
 				t.Fatalf("non-truncated result %q != input %q", got, s)
 			}
 		} else {
-			if maxBytes <= 0 {
+			switch {
+			case maxBytes <= 0:
 				if got != "" {
 					t.Fatalf("maxBytes=%d produced non-empty %q", maxBytes, got)
 				}
-			} else if len(notice) >= maxBytes {
+			case len(notice) >= maxBytes:
 				wantNotice, _ := refClipUTF8(notice, maxBytes)
 				if got != wantNotice {
 					t.Fatalf("len(notice)>=maxBytes: got %q, want %q", got, wantNotice)
 				}
-			} else {
+			default:
 				if !strings.HasSuffix(got, notice) {
 					t.Fatalf("truncated result %q missing suffix %q", got, notice)
 				}
@@ -198,7 +200,7 @@ func TestPropCappedBuffer_MatchesReferenceModel(t *testing.T) {
 
 		sut := &cappedBuffer{limit: limit}
 		var model bytes.Buffer
-		for i := 0; i < numChunks; i++ {
+		for i := range numChunks {
 			var chunk []byte
 			kind := rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("kind_%d", i))
 			switch kind {
@@ -240,6 +242,20 @@ func TestPropCappedBuffer_MatchesReferenceModel(t *testing.T) {
 
 // --- Env() Sanitization Invariants ---
 
+// setTempEnv sets key to val for the current property iteration and returns a
+// restore closure that puts the prior present/absent state back.
+func setTempEnv(key, val string) func() {
+	orig, had := os.LookupEnv(key)
+	_ = os.Setenv(key, val)
+	return func() {
+		if had {
+			_ = os.Setenv(key, orig)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	}
+}
+
 func TestPropEnv_SanitizationInvariants(t *testing.T) {
 	strippedFixed := []string{
 		"GIT_DIR",
@@ -255,54 +271,41 @@ func TestPropEnv_SanitizationInvariants(t *testing.T) {
 	}
 	valGen := rapid.StringMatching(`[a-zA-Z0-9_./:-]{1,16}`)
 
-	// Snapshot original process env so each rapid check cleanly restores it.
-	restoreVar := func(key string) func() {
-		orig, had := os.LookupEnv(key)
-		return func() {
-			if had {
-				_ = os.Setenv(key, orig)
-			} else {
-				_ = os.Unsetenv(key)
-			}
-		}
-	}
-
 	rapid.Check(t, func(t *rapid.T) {
 		var cleanups []func()
 		defer func() {
-			for i := len(cleanups) - 1; i >= 0; i-- {
-				cleanups[i]()
+			for _, cleanup := range slices.Backward(cleanups) {
+				cleanup()
 			}
 		}()
 
 		// Randomly inject stripped fixed GIT_* vars.
 		for _, k := range strippedFixed {
 			if rapid.Bool().Draw(t, "set_"+k) {
-				cleanups = append(cleanups, restoreVar(k))
-				_ = os.Setenv(k, valGen.Draw(t, "val_"+k))
+				cleanups = append(cleanups, setTempEnv(k, valGen.Draw(t, "val_"+k)))
 			}
 		}
 		// Randomly inject GIT_CONFIG_KEY_N and GIT_CONFIG_VALUE_N vars.
 		dynCount := rapid.IntRange(0, 4).Draw(t, "dyn_count")
 		dynStripped := make(map[string]bool)
-		for i := 0; i < dynCount; i++ {
+		for i := range dynCount {
 			kk := fmt.Sprintf("GIT_CONFIG_KEY_%d", i)
 			vk := fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)
 			dynStripped[kk] = true
 			dynStripped[vk] = true
-			cleanups = append(cleanups, restoreVar(kk), restoreVar(vk))
-			_ = os.Setenv(kk, valGen.Draw(t, "dk_"+fmt.Sprint(i)))
-			_ = os.Setenv(vk, valGen.Draw(t, "dv_"+fmt.Sprint(i)))
+			cleanups = append(cleanups,
+				setTempEnv(kk, valGen.Draw(t, "dk_"+strconv.Itoa(i))),
+				setTempEnv(vk, valGen.Draw(t, "dv_"+strconv.Itoa(i))),
+			)
 		}
 		// Inject preserved non-git vars.
 		keepCount := rapid.IntRange(1, 5).Draw(t, "keep_count")
 		kept := make(map[string]string, keepCount)
-		for i := 0; i < keepCount; i++ {
+		for i := range keepCount {
 			k := fmt.Sprintf("THIMBLE_PROP_KEEP_%d", i)
-			v := valGen.Draw(t, "kv_"+fmt.Sprint(i))
+			v := valGen.Draw(t, "kv_"+strconv.Itoa(i))
 			kept[k] = v
-			cleanups = append(cleanups, restoreVar(k))
-			_ = os.Setenv(k, v)
+			cleanups = append(cleanups, setTempEnv(k, v))
 		}
 
 		env := Env()
@@ -449,7 +452,8 @@ func installFakeGit(t *testing.T) {
 		t.Skip("fake git requires a POSIX shell")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(fakeGitScript), 0o755); err != nil {
+	//nolint:gosec // executable shell script fixture requires owner execute permission
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(fakeGitScript), 0o700); err != nil {
 		t.Fatalf("write fake git: %v", err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

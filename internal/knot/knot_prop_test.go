@@ -10,15 +10,17 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/ipfs/go-cid"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 )
 
 // --- Independent constructive generators ---
@@ -241,7 +243,6 @@ func TestPropValidateReceipt(t *testing.T) {
 		}
 		otherCol := genNSID(t)
 		for otherCol == collection {
-			otherCol = "org.example.other." + genTID(t)[:5]
 			// ensure starts with alpha
 			otherCol = "org.example.other.a" + genTID(t)[:5]
 		}
@@ -389,7 +390,8 @@ func TestPropNormalizeHost(t *testing.T) {
 		}
 
 		got, err := normalizeHost(raw, allowLoopback)
-		if wantOK {
+		switch {
+		case wantOK:
 			if err != nil {
 				t.Fatalf("normalizeHost(%q, %v) unexpected error: %v", raw, allowLoopback, err)
 			}
@@ -400,12 +402,13 @@ func TestPropNormalizeHost(t *testing.T) {
 			if perr != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 				t.Fatalf("normalizeHost(%q, %v) returned invalid URL %q", raw, allowLoopback, got)
 			}
-			if u.Scheme == "http" && (!allowLoopback || !(strings.EqualFold(u.Hostname(), "localhost") || (net.ParseIP(u.Hostname()) != nil && net.ParseIP(u.Hostname()).IsLoopback()))) {
+			isLoopbackHost := strings.EqualFold(u.Hostname(), "localhost") || (net.ParseIP(u.Hostname()) != nil && net.ParseIP(u.Hostname()).IsLoopback())
+			if u.Scheme == "http" && (!allowLoopback || !isLoopbackHost) {
 				t.Fatalf("normalizeHost(%q, %v) allowed non-loopback http: %q", raw, allowLoopback, got)
 			}
-		} else if err == nil {
+		case err == nil:
 			t.Fatalf("normalizeHost(%q, %v) expected error, got %q", raw, allowLoopback, got)
-		} else if (kind == 9 || kind == 10) && !errors.Is(err, ErrDestinationBlocked) {
+		case (kind == 9 || kind == 10) && !errors.Is(err, ErrDestinationBlocked):
 			t.Fatalf("normalizeHost(%q, false) policy rejection must wrap ErrDestinationBlocked: %v", raw, err)
 		}
 	})
@@ -430,7 +433,7 @@ func TestPropClientAuthAndRedirectBlocking(t *testing.T) {
 		lastAuthHeader.Store(r.Header.Get("Authorization"))
 		code := int(redirectStatus.Load())
 		if code >= 300 && code < 400 {
-			http.Redirect(w, r, redirectTarget.URL+r.URL.RequestURI(), code)
+			http.Redirect(w, r, redirectTarget.URL+"/redirected", code)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -448,7 +451,7 @@ func TestPropClientAuthAndRedirectBlocking(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		authenticated := rapid.Bool().Draw(t, "authed")
 		token := "tok-" + genTID(t)
-		code := rapid.SampledFrom([]int{
+		code := rapid.SampledFrom([]int32{
 			http.StatusMovedPermanently,
 			http.StatusFound,
 			http.StatusSeeOther,
@@ -456,7 +459,7 @@ func TestPropClientAuthAndRedirectBlocking(t *testing.T) {
 			http.StatusPermanentRedirect,
 		}).Draw(t, "redirect_code")
 
-		redirectStatus.Store(int32(code))
+		redirectStatus.Store(code)
 		beforeHits := targetHits.Load()
 
 		var client *Client
@@ -507,21 +510,26 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 		body        []byte
 		contentType string
 	}
-	var mode atomic.Value
-	mode.Store(serverMode{status: 200, body: []byte(`{}`), contentType: "application/json"})
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		m := mode.Load().(serverMode)
-		if m.contentType != "" {
-			w.Header().Set("Content-Type", m.contentType)
-		}
-		w.WriteHeader(m.status)
-		_, _ = w.Write(m.body)
-	}))
-	defer srv.Close()
+	newModeServer := func(tb testing.TB) (*httptest.Server, *atomic.Pointer[serverMode]) {
+		tb.Helper()
+		var mode atomic.Pointer[serverMode]
+		mode.Store(&serverMode{status: 200, body: []byte(`{}`), contentType: "application/json"})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			m := mode.Load()
+			if m.contentType != "" {
+				w.Header().Set("Content-Type", m.contentType)
+			}
+			w.WriteHeader(m.status)
+			_, _ = w.Write(m.body)
+		}))
+		tb.Cleanup(srv.Close)
+		return srv, &mode
+	}
 
 	// Property 1: DescribeKnot status/error classification and capabilities handling.
 	t.Run("DescribeKnot", func(t *testing.T) {
+		t.Parallel()
+		srv, mode := newModeServer(t)
 		client, err := NewPublic(srv.URL, Options{AllowInsecureLoopback: true})
 		if err != nil {
 			t.Fatalf("NewPublic: %v", err)
@@ -539,7 +547,7 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 				}
 				did := genDID(t)
 				raw, _ := json.Marshal(Description{DID: did, Capabilities: caps})
-				mode.Store(serverMode{status: 200, body: raw, contentType: "application/json"})
+				mode.Store(&serverMode{status: 200, body: raw, contentType: "application/json"})
 
 				desc, derr := client.DescribeKnot(context.Background())
 				if derr != nil {
@@ -554,14 +562,14 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 				}
 			case 1: // 200 missing capabilities field -> error
 				raw, _ := json.Marshal(map[string]any{"did": genDID(t)})
-				mode.Store(serverMode{status: 200, body: raw, contentType: "application/json"})
+				mode.Store(&serverMode{status: 200, body: raw, contentType: "application/json"})
 				if _, derr := client.DescribeKnot(context.Background()); derr == nil {
 					t.Fatalf("DescribeKnot should reject response missing capabilities")
 				}
 			case 2: // 404 with legacy unsupported XRPC error name -> wraps ErrDescribeNotSupported
 				errName := rapid.SampledFrom([]string{"XRPCNotSupported", "MethodNotFound", "NotFound"}).Draw(t, "err_name")
 				raw, _ := json.Marshal(map[string]string{"error": errName, "message": "not implemented"})
-				mode.Store(serverMode{status: http.StatusNotFound, body: raw, contentType: "application/json"})
+				mode.Store(&serverMode{status: http.StatusNotFound, body: raw, contentType: "application/json"})
 				_, derr := client.DescribeKnot(context.Background())
 				if !errors.Is(derr, ErrDescribeNotSupported) {
 					t.Fatalf("404 %s should wrap ErrDescribeNotSupported, got: %v", errName, derr)
@@ -569,7 +577,7 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 			case 3: // 404 with non-matching error name -> must NOT wrap ErrDescribeNotSupported
 				errName := rapid.SampledFrom([]string{"RecordNotFound", "RepoNotFound", "OtherError"}).Draw(t, "other_404")
 				raw, _ := json.Marshal(map[string]string{"error": errName, "message": "missing"})
-				mode.Store(serverMode{status: http.StatusNotFound, body: raw, contentType: "application/json"})
+				mode.Store(&serverMode{status: http.StatusNotFound, body: raw, contentType: "application/json"})
 				_, derr := client.DescribeKnot(context.Background())
 				if derr == nil || errors.Is(derr, ErrDescribeNotSupported) {
 					t.Fatalf("404 %s must fail without ErrDescribeNotSupported, got: %v", errName, derr)
@@ -578,7 +586,7 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 				status := rapid.SampledFrom([]int{400, 401, 403, 429, 500, 502, 503}).Draw(t, "err_status")
 				errName := rapid.SampledFrom([]string{"MethodNotFound", "InternalError", "BadRequest"}).Draw(t, "non404_name")
 				raw, _ := json.Marshal(map[string]string{"error": errName, "message": "boom"})
-				mode.Store(serverMode{status: status, body: raw, contentType: "application/json"})
+				mode.Store(&serverMode{status: status, body: raw, contentType: "application/json"})
 				_, derr := client.DescribeKnot(context.Background())
 				if derr == nil || errors.Is(derr, ErrDescribeNotSupported) {
 					t.Fatalf("status %d %s must fail without ErrDescribeNotSupported, got: %v", status, errName, derr)
@@ -593,6 +601,8 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 
 	// Property 2: GetRecord URI verification and error handling.
 	t.Run("GetRecord", func(t *testing.T) {
+		t.Parallel()
+		srv, mode := newModeServer(t)
 		client, err := NewPublic(srv.URL, Options{AllowInsecureLoopback: true})
 		if err != nil {
 			t.Fatalf("NewPublic: %v", err)
@@ -633,7 +643,7 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 				CID:   cidStr,
 				Value: valJSON,
 			})
-			mode.Store(serverMode{status: 200, body: raw, contentType: "application/json"})
+			mode.Store(&serverMode{status: 200, body: raw, contentType: "application/json"})
 
 			got, gerr := client.GetRecord(context.Background(), repoDID, col, rkey)
 			if mismatch == 0 {
@@ -651,6 +661,8 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 
 	// Property 3: MaxResponseBytes boundary invariant (<= limit succeeds, > limit fails with ErrResponseTooLarge).
 	t.Run("MaxResponseBytes", func(t *testing.T) {
+		t.Parallel()
+		srv, mode := newModeServer(t)
 		rapid.Check(t, func(t *rapid.T) {
 			padLen := rapid.IntRange(0, 256).Draw(t, "pad_len")
 			payload, _ := json.Marshal(Receipt{
@@ -658,7 +670,7 @@ func TestPropDescribeKnotAndGetRecordAndResponseLimit(t *testing.T) {
 				CID:    makeCIDFromBytes([]byte("x")),
 				Change: strings.Repeat("a", padLen),
 			})
-			mode.Store(serverMode{status: 200, body: payload, contentType: "application/json"})
+			mode.Store(&serverMode{status: 200, body: payload, contentType: "application/json"})
 
 			// Exact fit must succeed.
 			exactClient, err := New(srv.URL, "secret-token", Options{
@@ -743,9 +755,18 @@ func TestPaddedResponsesRejected(t *testing.T) {
 	const repo = "did:plc:abcdefghijklmnopqrstuvwx"
 	const col = "org.tangled.feed.comment"
 	const rkey = "3k2yihcrp6f2c"
-	recordJSON, _ := json.Marshal(RecordView{URI: "at://" + repo + "/" + col + "/" + rkey, CID: makeCIDFromBytes([]byte("r")), Value: json.RawMessage(`{"a":1}`)})
-	descJSON, _ := json.Marshal(Description{DID: repo, Capabilities: []string{CapabilitySocialWrites}})
-	receiptJSON, _ := json.Marshal(Receipt{URI: "at://" + repo + "/" + col + "/" + rkey, CID: makeCIDFromBytes([]byte("r"))})
+	recordJSON, err := json.Marshal(RecordView{URI: "at://" + repo + "/" + col + "/" + rkey, CID: makeCIDFromBytes([]byte("r")), Value: json.RawMessage(`{"a":1}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	descJSON, err := json.Marshal(Description{DID: repo, Capabilities: []string{CapabilitySocialWrites}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptJSON, err := json.Marshal(Receipt{URI: "at://" + repo + "/" + col + "/" + rkey, CID: makeCIDFromBytes([]byte("r"))})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var chunked atomic.Bool
 	var padded atomic.Bool
@@ -767,12 +788,14 @@ func TestPaddedResponsesRejected(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if !chunked.Load() {
-			w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 			_, _ = w.Write(body)
 			return
 		}
 		_, _ = w.Write(body[:len(body)/2])
-		w.(http.Flusher).Flush()
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
 		_, _ = w.Write(body[len(body)/2:])
 	}))
 	defer srv.Close()

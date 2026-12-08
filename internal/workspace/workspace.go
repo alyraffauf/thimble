@@ -160,10 +160,14 @@ func (m *Manager) mirrorDir(repoDID string) string {
 	return filepath.Join(m.root, "mirrors", collisionResistantSegment(repoDID)+".git")
 }
 
-// Prepare fetches the target (and optional fork) repository into a cached bare
-// mirror, checks out the PR head commit into a deterministic worktree, and
-// computes the diff against base.
-func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
+type checkoutState struct {
+	targetBranchOID string
+	resolvedHead    string
+	baseRef         string
+	prevHeadReady   bool
+}
+
+func normalizeAndValidateRequest(req Request) (Request, error) {
 	req.RepoDID = strings.TrimSpace(req.RepoDID)
 	req.TicketRkey = strings.TrimSpace(req.TicketRkey)
 	req.TargetCloneURL = strings.TrimSpace(req.TargetCloneURL)
@@ -175,25 +179,36 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 	req.SourceBranch = strings.TrimSpace(req.SourceBranch)
 
 	if req.RepoDID == "" || req.TicketRkey == "" {
-		return Prepared{}, errors.New("workspace request requires RepoDID and TicketRkey")
+		return Request{}, errors.New("workspace request requires RepoDID and TicketRkey")
 	}
 	if req.TargetCloneURL == "" {
-		return Prepared{}, errors.New("workspace request requires TargetCloneURL")
+		return Request{}, errors.New("workspace request requires TargetCloneURL")
 	}
 	if req.BaseOID != "" && !isValidHexOID(req.BaseOID) {
-		return Prepared{}, fmt.Errorf("invalid BaseOID %q", req.BaseOID)
+		return Request{}, fmt.Errorf("invalid BaseOID %q", req.BaseOID)
 	}
 	if req.HeadOID != "" && !isValidHexOID(req.HeadOID) {
-		return Prepared{}, fmt.Errorf("invalid HeadOID %q", req.HeadOID)
+		return Request{}, fmt.Errorf("invalid HeadOID %q", req.HeadOID)
 	}
 	if req.PrevHeadOID != "" && !isValidHexOID(req.PrevHeadOID) {
-		return Prepared{}, fmt.Errorf("invalid PrevHeadOID %q", req.PrevHeadOID)
+		return Request{}, fmt.Errorf("invalid PrevHeadOID %q", req.PrevHeadOID)
 	}
 	if req.TargetBranch != "" && !isValidBranchName(req.TargetBranch) {
-		return Prepared{}, fmt.Errorf("invalid TargetBranch %q", req.TargetBranch)
+		return Request{}, fmt.Errorf("invalid TargetBranch %q", req.TargetBranch)
 	}
 	if req.SourceBranch != "" && !isValidBranchName(req.SourceBranch) {
-		return Prepared{}, fmt.Errorf("invalid SourceBranch %q", req.SourceBranch)
+		return Request{}, fmt.Errorf("invalid SourceBranch %q", req.SourceBranch)
+	}
+	return req, nil
+}
+
+// Prepare fetches the target (and optional fork) repository into a cached bare
+// mirror, checks out the PR head commit into a deterministic worktree, and
+// computes the diff against base.
+func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
+	req, err := normalizeAndValidateRequest(req)
+	if err != nil {
+		return Prepared{}, err
 	}
 
 	// Hold the mirror lock ONLY while mutating the shared mirror and syncing
@@ -202,155 +217,34 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 	mirror := m.mirrorDir(req.RepoDID)
 	checkout := m.CheckoutDir(req.RepoDID, req.TicketRkey)
 
-	var (
-		targetBranchOID string
-		resolvedHead    string
-		baseRef         string
-		prevHeadReady   bool
-	)
-
-	if err := func() error {
-		unlockMirror, err := m.acquireMirrorLock(ctx, req.RepoDID)
-		if err != nil {
-			return err
-		}
-		defer unlockMirror()
-
-		freshClone, err := m.ensureMirror(ctx, mirror, req.TargetCloneURL)
-		if err != nil {
-			return err
-		}
-		if !freshClone {
-			if _, err := runGit(ctx, mirror, "fetch", "--prune", "origin"); err != nil {
-				return fmt.Errorf("fetch target repo %q: %w", req.TargetCloneURL, err)
-			}
-		}
-
-		// Resolve verified target-branch commit from the target origin mirror
-		// for trusted repository policy loading (.thimble.toml, AGENTS.md, CLAUDE.md).
-		// Note: do NOT pass "--" before "<ref>^{commit}", as git rev-parse
-		// treats arguments after "--" as file paths and rejects them.
-		if req.TargetBranch != "" {
-			for _, candidate := range []string{"refs/heads/" + req.TargetBranch, "refs/remotes/origin/" + req.TargetBranch} {
-				if oid, rerr := runGit(ctx, mirror, "rev-parse", "--verify", "--end-of-options", candidate+"^{commit}"); rerr == nil {
-					targetBranchOID = strings.TrimSpace(oid)
-					break
-				}
-			}
-			if targetBranchOID == "" {
-				return fmt.Errorf("resolve target branch %q commit in %s", req.TargetBranch, req.TargetCloneURL)
-			}
-		}
-
-		// Resolve head commit: if an explicit HeadOID is requested, never
-		// silently substitute a branch tip if that commit cannot be fetched.
-		headRef := req.HeadOID
-		if headRef != "" {
-			if !objectExists(ctx, mirror, headRef) {
-				if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "origin", headRef); err != nil || !objectExists(ctx, mirror, headRef) {
-					if req.SourceCloneURL != "" {
-						if req.SourceBranch != "" {
-							_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "refs/heads/"+req.SourceBranch)
-						}
-						if !objectExists(ctx, mirror, headRef) {
-							_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, headRef)
-						}
-						if !objectExists(ctx, mirror, headRef) {
-							_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "+refs/heads/*:refs/remotes/pr-source/*")
-						}
-					}
-				}
-			}
-			if !objectExists(ctx, mirror, headRef) {
-				return fmt.Errorf("pinned PR head commit %q not found after fetching target and source repos", headRef)
-			}
-		} else {
-			if req.SourceCloneURL != "" && req.SourceBranch != "" {
-				if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "refs/heads/"+req.SourceBranch); err == nil {
-					if oid, rerr := runGit(ctx, mirror, "rev-parse", "FETCH_HEAD"); rerr == nil {
-						headRef = strings.TrimSpace(oid)
-					}
-				}
-			}
-			if headRef == "" || !objectExists(ctx, mirror, headRef) {
-				return fmt.Errorf("could not resolve PR head commit from source branch %q in %s", req.SourceBranch, req.TargetCloneURL)
-			}
-		}
-
-		baseRef = req.BaseOID
-		if baseRef == "" {
-			baseRef = targetBranchOID
-		} else if !objectExists(ctx, mirror, baseRef) {
-			if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "origin", baseRef); err != nil || !objectExists(ctx, mirror, baseRef) {
-				if targetBranchOID != "" {
-					baseRef = targetBranchOID
-				}
-			}
-		}
-		if baseRef == "" || !objectExists(ctx, mirror, baseRef) {
-			return fmt.Errorf("could not resolve PR base commit %q (target branch %q)", req.BaseOID, req.TargetBranch)
-		}
-
-		if err := m.syncWorktree(ctx, mirror, checkout, headRef); err != nil {
-			return err
-		}
-		// Remove any temporary fork refs created by the wildcard fallback fetch
-		// so unreachable fork commits can be reclaimed by git GC.
-		pruneTempForkRefs(ctx, mirror)
-
-		// Touch checkout and mirror mtimes so eviction tracks active usage accurately.
-		now := time.Now()
-		_ = os.Chtimes(checkout, now, now)
-		_ = os.Chtimes(mirror, now, now)
-
-		headOut, err := runGit(ctx, checkout, "rev-parse", "HEAD")
-		if err != nil {
-			return fmt.Errorf("resolve checked-out HEAD: %w", err)
-		}
-		resolvedHead = strings.TrimSpace(headOut)
-
-		// Fetch previous head while holding the mirror lock if needed for interdiff.
-		if req.PrevHeadOID != "" && req.PrevHeadOID != resolvedHead {
-			if objectExists(ctx, mirror, req.PrevHeadOID) {
-				prevHeadReady = true
-			} else {
-				_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "origin", req.PrevHeadOID)
-				if objectExists(ctx, mirror, req.PrevHeadOID) {
-					prevHeadReady = true
-				} else if req.SourceCloneURL != "" {
-					_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, req.PrevHeadOID)
-					prevHeadReady = objectExists(ctx, mirror, req.PrevHeadOID)
-				}
-			}
-		}
-		return nil
-	}(); err != nil {
+	state, err := m.syncMirrorAndCheckout(ctx, req, mirror, checkout)
+	if err != nil {
 		return Prepared{}, err
 	}
 
 	// Prefer merge-base so diffs match what the PR actually introduces.
-	diffBase := baseRef
-	if mb, mbErr := runGit(ctx, checkout, "merge-base", baseRef, resolvedHead); mbErr == nil && strings.TrimSpace(mb) != "" {
+	diffBase := state.baseRef
+	if mb, mbErr := runGit(ctx, checkout, "merge-base", state.baseRef, state.resolvedHead); mbErr == nil && strings.TrimSpace(mb) != "" {
 		diffBase = strings.TrimSpace(mb)
 	}
 
-	rawChanged, err := listDiffFiles(ctx, checkout, diffBase+".."+resolvedHead)
+	rawChanged, err := listDiffFiles(ctx, checkout, diffBase+".."+state.resolvedHead)
 	if err != nil {
-		return Prepared{}, fmt.Errorf("list changed files %s..%s: %w", diffBase, resolvedHead, err)
+		return Prepared{}, fmt.Errorf("list changed files %s..%s: %w", diffBase, state.resolvedHead, err)
 	}
 
 	// Load AGENTS.md / CLAUDE.md and .thimble.toml strictly from the verified
 	// target branch commit. Never fall back to an untrusted PR base commit.
-	policyRef := targetBranchOID
+	policyRef := state.targetBranchOID
 	var bundle repoconfig.Bundle
 	if policyRef != "" {
 		bundle = repoconfig.LoadFromGit(ctx, checkout, policyRef, rawChanged)
 	}
 	policyWarnings := slices.Clone(bundle.Warnings)
 
-	mainDiff, err := computeFilteredDiff(ctx, checkout, diffBase+".."+resolvedHead, rawChanged, bundle.Config.IgnorePaths, m.maxDiffBytes)
+	mainDiff, err := computeFilteredDiff(ctx, checkout, diffBase+".."+state.resolvedHead, rawChanged, bundle.Config.IgnorePaths, m.maxDiffBytes)
 	if err != nil {
-		return Prepared{}, fmt.Errorf("compute PR diff %s..%s: %w", diffBase, resolvedHead, err)
+		return Prepared{}, fmt.Errorf("compute PR diff %s..%s: %w", diffBase, state.resolvedHead, err)
 	}
 	if mainDiff.filterErr != nil {
 		policyWarnings = append(policyWarnings, mainDiff.filterErr.Error())
@@ -360,34 +254,17 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 		policyWarnings = append(policyWarnings, matchErr.Error())
 	}
 
-	var (
-		interDiff            filteredDiff
-		interdiffUnavailable bool
-	)
-	if req.PrevHeadOID != "" && req.PrevHeadOID != resolvedHead {
-		if prevHeadReady {
-			interChanged, ierr := listDiffFiles(ctx, checkout, req.PrevHeadOID+".."+resolvedHead)
-			if ierr != nil {
-				interdiffUnavailable = true
-			} else if computed, cerr := computeFilteredDiff(ctx, checkout, req.PrevHeadOID+".."+resolvedHead, interChanged, bundle.Config.IgnorePaths, m.maxDiffBytes); cerr != nil {
-				interdiffUnavailable = true
-			} else {
-				interDiff = computed
-				if computed.filterErr != nil {
-					policyWarnings = append(policyWarnings, "interdiff "+computed.filterErr.Error())
-				}
-			}
-		} else {
-			interdiffUnavailable = true
-		}
+	interDiff, interdiffUnavailable := computeInterdiff(ctx, checkout, req.PrevHeadOID, state.resolvedHead, state.prevHeadReady, bundle.Config.IgnorePaths, m.maxDiffBytes)
+	if interDiff.filterErr != nil {
+		policyWarnings = append(policyWarnings, "interdiff "+interDiff.filterErr.Error())
 	}
 
 	return Prepared{
 		Dir:                  checkout,
 		BaseOID:              diffBase,
-		PatchBaseOID:         baseRef,
+		PatchBaseOID:         state.baseRef,
 		PolicyOID:            policyRef,
-		HeadOID:              resolvedHead,
+		HeadOID:              state.resolvedHead,
 		DiffStat:             mainDiff.stat,
 		DiffPatch:            mainDiff.patch,
 		DiffTruncated:        mainDiff.truncated,
@@ -406,6 +283,188 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Prepared, error) {
 		RepoConfigError:      bundle.ConfigError,
 		RepoPolicyWarnings:   policyWarnings,
 	}, nil
+}
+
+func (m *Manager) syncMirrorAndCheckout(ctx context.Context, req Request, mirror, checkout string) (checkoutState, error) {
+	unlockMirror, err := m.acquireMirrorLock(ctx, req.RepoDID)
+	if err != nil {
+		return checkoutState{}, err
+	}
+	defer unlockMirror()
+
+	freshClone, err := m.ensureMirror(ctx, mirror, req.TargetCloneURL)
+	if err != nil {
+		return checkoutState{}, err
+	}
+	if !freshClone {
+		if _, fetchErr := runGit(ctx, mirror, "fetch", "--prune", "origin"); fetchErr != nil {
+			return checkoutState{}, fmt.Errorf("fetch target repo %q: %w", req.TargetCloneURL, fetchErr)
+		}
+	}
+
+	targetBranchOID, err := resolveTargetBranchOID(ctx, mirror, req.TargetBranch, req.TargetCloneURL)
+	if err != nil {
+		return checkoutState{}, err
+	}
+
+	headRef, err := resolveHeadRef(ctx, mirror, req)
+	if err != nil {
+		return checkoutState{}, err
+	}
+
+	baseRef, err := resolveBaseRef(ctx, mirror, req, targetBranchOID)
+	if err != nil {
+		return checkoutState{}, err
+	}
+
+	if err = m.syncWorktree(ctx, mirror, checkout, headRef); err != nil {
+		return checkoutState{}, err
+	}
+	// Remove any temporary fork refs created by the wildcard fallback fetch
+	// so unreachable fork commits can be reclaimed by git GC.
+	pruneTempForkRefs(ctx, mirror)
+
+	// Touch checkout and mirror mtimes so eviction tracks active usage accurately.
+	now := time.Now()
+	_ = os.Chtimes(checkout, now, now)
+	_ = os.Chtimes(mirror, now, now)
+
+	headOut, err := runGit(ctx, checkout, "rev-parse", "HEAD")
+	if err != nil {
+		return checkoutState{}, fmt.Errorf("resolve checked-out HEAD: %w", err)
+	}
+	resolvedHead := strings.TrimSpace(headOut)
+
+	prevHeadReady := ensurePrevHeadFetched(ctx, mirror, req, resolvedHead)
+	return checkoutState{
+		targetBranchOID: targetBranchOID,
+		resolvedHead:    resolvedHead,
+		baseRef:         baseRef,
+		prevHeadReady:   prevHeadReady,
+	}, nil
+}
+
+// resolveTargetBranchOID resolves the verified target-branch commit from the
+// target origin mirror for trusted repository policy loading.
+// Note: do NOT pass "--" before "<ref>^{commit}", as git rev-parse treats
+// arguments after "--" as file paths and rejects them.
+func resolveTargetBranchOID(ctx context.Context, mirror, branch, cloneURL string) (string, error) {
+	if branch == "" {
+		return "", nil
+	}
+	for _, candidate := range []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch} {
+		if oid, err := runGit(ctx, mirror, "rev-parse", "--verify", "--end-of-options", candidate+"^{commit}"); err == nil {
+			return strings.TrimSpace(oid), nil
+		}
+	}
+	return "", fmt.Errorf("resolve target branch %q commit in %s", branch, cloneURL)
+}
+
+// resolveHeadRef ensures the PR head commit is present in mirror. When an
+// explicit HeadOID is requested, it never silently substitutes a branch tip if
+// that commit cannot be fetched.
+func resolveHeadRef(ctx context.Context, mirror string, req Request) (string, error) {
+	if req.HeadOID != "" {
+		fetchPinnedHead(ctx, mirror, req)
+		if !objectExists(ctx, mirror, req.HeadOID) {
+			return "", fmt.Errorf("pinned PR head commit %q not found after fetching target and source repos", req.HeadOID)
+		}
+		return req.HeadOID, nil
+	}
+	var headRef string
+	if req.SourceCloneURL != "" && req.SourceBranch != "" {
+		if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "refs/heads/"+req.SourceBranch); err == nil {
+			if oid, rerr := runGit(ctx, mirror, "rev-parse", "FETCH_HEAD"); rerr == nil {
+				headRef = strings.TrimSpace(oid)
+			}
+		}
+	}
+	if headRef == "" || !objectExists(ctx, mirror, headRef) {
+		return "", fmt.Errorf("could not resolve PR head commit from source branch %q in %s", req.SourceBranch, req.TargetCloneURL)
+	}
+	return headRef, nil
+}
+
+func fetchPinnedHead(ctx context.Context, mirror string, req Request) {
+	if objectExists(ctx, mirror, req.HeadOID) {
+		return
+	}
+	if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "origin", req.HeadOID); err == nil && objectExists(ctx, mirror, req.HeadOID) {
+		return
+	}
+	if req.SourceCloneURL == "" {
+		return
+	}
+	if req.SourceBranch != "" {
+		_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "refs/heads/"+req.SourceBranch)
+	}
+	if !objectExists(ctx, mirror, req.HeadOID) {
+		_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, req.HeadOID)
+	}
+	if !objectExists(ctx, mirror, req.HeadOID) {
+		_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, "+refs/heads/*:refs/remotes/pr-source/*")
+	}
+}
+
+func resolveBaseRef(ctx context.Context, mirror string, req Request, targetBranchOID string) (string, error) {
+	baseRef := req.BaseOID
+	switch {
+	case baseRef == "":
+		baseRef = targetBranchOID
+	case !objectExists(ctx, mirror, baseRef):
+		if _, err := runGit(ctx, mirror, "fetch", "--no-tags", "origin", baseRef); err != nil || !objectExists(ctx, mirror, baseRef) {
+			if targetBranchOID != "" {
+				baseRef = targetBranchOID
+			}
+		}
+	}
+	if baseRef == "" || !objectExists(ctx, mirror, baseRef) {
+		return "", fmt.Errorf("could not resolve PR base commit %q (target branch %q)", req.BaseOID, req.TargetBranch)
+	}
+	return baseRef, nil
+}
+
+func ensurePrevHeadFetched(ctx context.Context, mirror string, req Request, resolvedHead string) bool {
+	if req.PrevHeadOID == "" || req.PrevHeadOID == resolvedHead {
+		return false
+	}
+	if objectExists(ctx, mirror, req.PrevHeadOID) {
+		return true
+	}
+	_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "origin", req.PrevHeadOID)
+	if objectExists(ctx, mirror, req.PrevHeadOID) {
+		return true
+	}
+	if req.SourceCloneURL != "" {
+		_, _ = runGit(ctx, mirror, "fetch", "--no-tags", "--", req.SourceCloneURL, req.PrevHeadOID)
+		return objectExists(ctx, mirror, req.PrevHeadOID)
+	}
+	return false
+}
+
+func computeInterdiff(
+	ctx context.Context,
+	checkout, prevHeadOID, resolvedHead string,
+	prevHeadReady bool,
+	ignorePaths []string,
+	maxDiffBytes int,
+) (filteredDiff, bool) {
+	if prevHeadOID == "" || prevHeadOID == resolvedHead {
+		return filteredDiff{}, false
+	}
+	if !prevHeadReady {
+		return filteredDiff{}, true
+	}
+	revRange := prevHeadOID + ".." + resolvedHead
+	interChanged, err := listDiffFiles(ctx, checkout, revRange)
+	if err != nil {
+		return filteredDiff{}, true
+	}
+	computed, err := computeFilteredDiff(ctx, checkout, revRange, interChanged, ignorePaths, maxDiffBytes)
+	if err != nil {
+		return filteredDiff{}, true
+	}
+	return computed, false
 }
 
 type filteredDiff struct {
@@ -520,7 +579,6 @@ func computeFilteredDiff(ctx context.Context, repoDir, revRange string, rawFiles
 			clipped, _ := gitcmd.ClipUTF8(string(chunkOut), remaining)
 			patchBuf.WriteString(clipped)
 			res.truncated = true
-			remaining = 0
 			break
 		}
 		patchBuf.Write(chunkOut)
@@ -689,13 +747,16 @@ func formatStatFromNumstatZ(raw []byte, complete bool, ignored map[string]struct
 	return out
 }
 
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
 func isValidHexOID(oid string) bool {
 	if len(oid) != 40 && len(oid) != 64 {
 		return false
 	}
-	for i := 0; i < len(oid); i++ {
-		c := oid[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+	for i := range len(oid) {
+		if !isHexByte(oid[i]) {
 			return false
 		}
 	}
@@ -728,7 +789,7 @@ func (m *Manager) RemoveWorktree(ctx context.Context, repoDID, ticketRkey string
 
 	mirror := m.mirrorDir(repoDID)
 	checkout := m.CheckoutDir(repoDID, ticketRkey)
-	if minfo, err := os.Stat(mirror); err == nil {
+	if minfo, serr := os.Stat(mirror); serr == nil {
 		origMod := minfo.ModTime()
 		_, _ = runGit(ctx, mirror, "worktree", "remove", "--force", checkout)
 		_, _ = runGit(ctx, mirror, "worktree", "prune")
@@ -775,104 +836,141 @@ func (m *Manager) PruneWorkspaces(ctx context.Context, opts PruneOptions) (Prune
 
 	// Phase 1: Orphaned PR worktree eviction under per-repo mirror locks.
 	if opts.WorktreeTTL > 0 {
-		repoEntries, err := os.ReadDir(checkoutsRoot)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return stats, fmt.Errorf("read checkouts root: %w", err)
-		}
-		cutoff := now.Add(-opts.WorktreeTTL)
-		for _, repoEntry := range repoEntries {
-			if err := ctx.Err(); err != nil {
-				return stats, err
-			}
-			if !repoEntry.IsDir() {
-				continue
-			}
-			repoSeg := repoEntry.Name()
-			if err := m.evictRepoWorktrees(ctx, repoSeg, checkoutsRoot, mirrorsRoot, cutoff, opts.ActiveDirs, &stats); err != nil {
-				return stats, err
-			}
+		if err := m.pruneWorktreesByTTL(ctx, checkoutsRoot, mirrorsRoot, now.Add(-opts.WorktreeTTL), opts.ActiveDirs, &stats); err != nil {
+			return stats, err
 		}
 	}
 
 	// Phase 2: Idle bare mirror TTL eviction under per-repo mirror locks.
 	if opts.MirrorTTL > 0 {
-		mirrorEntries, err := os.ReadDir(mirrorsRoot)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return stats, fmt.Errorf("read mirrors root: %w", err)
-		}
-		cutoff := now.Add(-opts.MirrorTTL)
-		for _, mirrorEntry := range mirrorEntries {
-			if err := ctx.Err(); err != nil {
-				return stats, err
-			}
-			if !mirrorEntry.IsDir() || !strings.HasSuffix(mirrorEntry.Name(), ".git") {
-				continue
-			}
-			repoSeg := strings.TrimSuffix(mirrorEntry.Name(), ".git")
-			if _, active := activeRepos[repoSeg]; active {
-				continue
-			}
-			if err := m.evictIdleMirror(ctx, repoSeg, checkoutsRoot, mirrorsRoot, &cutoff, activeRepos, &stats); err != nil {
-				return stats, err
-			}
+		if err := m.pruneMirrorsByTTL(ctx, checkoutsRoot, mirrorsRoot, now.Add(-opts.MirrorTTL), activeRepos, &stats); err != nil {
+			return stats, err
 		}
 	}
 
 	// Phase 3: Hard LRU disk-budget eviction across remaining idle bare mirrors.
 	if opts.MaxWorkspaceBytes > 0 {
-		totalBytes := dirSizeBytes(checkoutsRoot) + dirSizeBytes(mirrorsRoot)
-		if totalBytes > opts.MaxWorkspaceBytes {
-			type mirrorCandidate struct {
-				repoSeg string
-				modTime time.Time
-			}
-			mirrorEntries, err := os.ReadDir(mirrorsRoot)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return stats, fmt.Errorf("read mirrors root for budget check: %w", err)
-			}
-			var candidates []mirrorCandidate
-			for _, mirrorEntry := range mirrorEntries {
-				if !mirrorEntry.IsDir() || !strings.HasSuffix(mirrorEntry.Name(), ".git") {
-					continue
-				}
-				repoSeg := strings.TrimSuffix(mirrorEntry.Name(), ".git")
-				if _, active := activeRepos[repoSeg]; active {
-					continue
-				}
-				info, ierr := mirrorEntry.Info()
-				if ierr != nil {
-					continue
-				}
-				candidates = append(candidates, mirrorCandidate{
-					repoSeg: repoSeg,
-					modTime: info.ModTime(),
-				})
-			}
-			slices.SortFunc(candidates, func(a, b mirrorCandidate) int {
-				if c := a.modTime.Compare(b.modTime); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.repoSeg, b.repoSeg)
-			})
-			for _, cand := range candidates {
-				if totalBytes <= opts.MaxWorkspaceBytes {
-					break
-				}
-				if err := ctx.Err(); err != nil {
-					return stats, err
-				}
-				before := stats.BytesReclaimed
-				if err := m.evictIdleMirror(ctx, cand.repoSeg, checkoutsRoot, mirrorsRoot, nil, activeRepos, &stats); err != nil {
-					return stats, err
-				}
-				if reclaimed := stats.BytesReclaimed - before; reclaimed > 0 {
-					totalBytes -= reclaimed
-				}
-			}
+		if err := m.pruneMirrorsToBudget(ctx, checkoutsRoot, mirrorsRoot, opts.MaxWorkspaceBytes, activeRepos, &stats); err != nil {
+			return stats, err
 		}
 	}
 
 	return stats, nil
+}
+
+func (m *Manager) pruneWorktreesByTTL(
+	ctx context.Context,
+	checkoutsRoot, mirrorsRoot string,
+	cutoff time.Time,
+	activeDirs map[string]struct{},
+	stats *PruneStats,
+) error {
+	repoEntries, err := os.ReadDir(checkoutsRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read checkouts root: %w", err)
+	}
+	for _, repoEntry := range repoEntries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !repoEntry.IsDir() {
+			continue
+		}
+		if err := m.evictRepoWorktrees(ctx, repoEntry.Name(), checkoutsRoot, mirrorsRoot, cutoff, activeDirs, stats); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) pruneMirrorsByTTL(
+	ctx context.Context,
+	checkoutsRoot, mirrorsRoot string,
+	cutoff time.Time,
+	activeRepos map[string]struct{},
+	stats *PruneStats,
+) error {
+	mirrorEntries, err := os.ReadDir(mirrorsRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read mirrors root: %w", err)
+	}
+	for _, mirrorEntry := range mirrorEntries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !mirrorEntry.IsDir() || !strings.HasSuffix(mirrorEntry.Name(), ".git") {
+			continue
+		}
+		repoSeg := strings.TrimSuffix(mirrorEntry.Name(), ".git")
+		if _, active := activeRepos[repoSeg]; active {
+			continue
+		}
+		if err := m.evictIdleMirror(ctx, repoSeg, checkoutsRoot, mirrorsRoot, &cutoff, activeRepos, stats); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) pruneMirrorsToBudget(
+	ctx context.Context,
+	checkoutsRoot, mirrorsRoot string,
+	maxBytes int64,
+	activeRepos map[string]struct{},
+	stats *PruneStats,
+) error {
+	totalBytes := dirSizeBytes(checkoutsRoot) + dirSizeBytes(mirrorsRoot)
+	if totalBytes <= maxBytes {
+		return nil
+	}
+	type mirrorCandidate struct {
+		repoSeg string
+		modTime time.Time
+	}
+	mirrorEntries, err := os.ReadDir(mirrorsRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read mirrors root for budget check: %w", err)
+	}
+	var candidates []mirrorCandidate
+	for _, mirrorEntry := range mirrorEntries {
+		if !mirrorEntry.IsDir() || !strings.HasSuffix(mirrorEntry.Name(), ".git") {
+			continue
+		}
+		repoSeg := strings.TrimSuffix(mirrorEntry.Name(), ".git")
+		if _, active := activeRepos[repoSeg]; active {
+			continue
+		}
+		info, ierr := mirrorEntry.Info()
+		if ierr != nil {
+			continue
+		}
+		candidates = append(candidates, mirrorCandidate{
+			repoSeg: repoSeg,
+			modTime: info.ModTime(),
+		})
+	}
+	slices.SortFunc(candidates, func(a, b mirrorCandidate) int {
+		if c := a.modTime.Compare(b.modTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.repoSeg, b.repoSeg)
+	})
+	for _, cand := range candidates {
+		if totalBytes <= maxBytes {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		before := stats.BytesReclaimed
+		if err := m.evictIdleMirror(ctx, cand.repoSeg, checkoutsRoot, mirrorsRoot, nil, activeRepos, stats); err != nil {
+			return err
+		}
+		if reclaimed := stats.BytesReclaimed - before; reclaimed > 0 {
+			totalBytes -= reclaimed
+		}
+	}
+	return nil
 }
 
 func (m *Manager) evictRepoWorktrees(
@@ -1009,7 +1107,7 @@ func pruneTempForkRefs(ctx context.Context, mirrorDir string) {
 	if err != nil || strings.TrimSpace(out) == "" {
 		return
 	}
-	for _, ref := range strings.Split(out, "\n") {
+	for ref := range strings.SplitSeq(out, "\n") {
 		ref = strings.TrimSpace(ref)
 		if ref == "" {
 			continue
@@ -1021,11 +1119,10 @@ func pruneTempForkRefs(ctx context.Context, mirrorDir string) {
 func dirSizeBytes(root string) int64 {
 	var total int64
 	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if info, ierr := d.Info(); ierr == nil {
-			total += info.Size()
+		if err == nil && !d.IsDir() {
+			if info, ierr := d.Info(); ierr == nil {
+				total += info.Size()
+			}
 		}
 		return nil
 	})
@@ -1039,7 +1136,7 @@ func (m *Manager) ensureMirror(ctx context.Context, mirrorDir, remoteURL string)
 		}
 		return false, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(mirrorDir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(mirrorDir), 0o750); err != nil {
 		return false, fmt.Errorf("create mirrors dir: %w", err)
 	}
 	if _, err := runGit(ctx, "", "clone", "--mirror", remoteURL, mirrorDir); err != nil {
@@ -1049,7 +1146,7 @@ func (m *Manager) ensureMirror(ctx context.Context, mirrorDir, remoteURL string)
 }
 
 func (m *Manager) syncWorktree(ctx context.Context, mirrorDir, checkoutDir, headRef string) error {
-	if err := os.MkdirAll(filepath.Dir(checkoutDir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(checkoutDir), 0o750); err != nil {
 		return fmt.Errorf("create checkouts dir: %w", err)
 	}
 	_, _ = runGit(ctx, mirrorDir, "worktree", "prune")
@@ -1090,7 +1187,7 @@ func isValidBranchName(name string) bool {
 	if strings.Contains(name, "..") || strings.Contains(name, "//") || strings.Contains(name, "@{") {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
+	for i := range len(name) {
 		c := name[i]
 		if c <= 0x20 || c == 0x7f {
 			return false
@@ -1100,7 +1197,7 @@ func isValidBranchName(name string) bool {
 			return false
 		}
 	}
-	for _, seg := range strings.Split(name, "/") {
+	for seg := range strings.SplitSeq(name, "/") {
 		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
 			return false
 		}

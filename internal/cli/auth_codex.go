@@ -13,9 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/alyraffauf/thimble/internal/codexauth"
 	"github.com/alyraffauf/thimble/internal/config"
-	"github.com/spf13/cobra"
 )
 
 var errIgnoredOAuthCallback = errors.New("ignored unrelated codex oauth callback")
@@ -89,13 +90,13 @@ func newAuthCodexLoginCmd(loadCfg func() (*config.Config, error)) *cobra.Command
 						finishErr = errors.New("codex oauth callback missing code")
 						return
 					}
-					creds, err := codexauth.ExchangeCode(ctx, httpClient, codexauth.Endpoints{}, code, pkce.Verifier)
-					if err != nil {
-						finishErr = err
+					creds, exchErr := codexauth.ExchangeCode(ctx, httpClient, codexauth.Endpoints{}, code, pkce.Verifier)
+					if exchErr != nil {
+						finishErr = exchErr
 						return
 					}
-					if err := mgr.Save(ctx, creds, useInsecureFileStore); err != nil {
-						finishErr = err
+					if saveErr := mgr.Save(ctx, creds, useInsecureFileStore); saveErr != nil {
+						finishErr = saveErr
 						return
 					}
 				})
@@ -107,7 +108,8 @@ func newAuthCodexLoginCmd(loadCfg func() (*config.Config, error)) *cobra.Command
 				bindErr  error
 			)
 			if !noBrowser {
-				listener, bindErr = net.Listen("tcp", codexauth.CallbackAddr)
+				var lc net.ListenConfig
+				listener, bindErr = lc.Listen(cmd.Context(), "tcp", codexauth.CallbackAddr)
 			}
 
 			err = runOAuthLoopbackFlow(cmd.Context(), oauthLoopbackOptions{

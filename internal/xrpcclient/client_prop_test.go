@@ -33,9 +33,9 @@ type serverReply struct {
 	mode   wireMode
 }
 
-func newScriptedServer(t interface{ Cleanup(func()) }, reply *atomic.Value) *httptest.Server {
+func newScriptedServer(t interface{ Cleanup(func()) }, reply *atomic.Pointer[serverReply]) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		rep := reply.Load().(serverReply)
+		rep := reply.Load()
 		switch rep.mode {
 		case modeContentLength:
 			w.Header().Set("Content-Type", "application/json")
@@ -47,15 +47,21 @@ func newScriptedServer(t interface{ Cleanup(func()) }, reply *atomic.Value) *htt
 			w.WriteHeader(rep.status)
 			half := len(rep.body) / 2
 			_, _ = w.Write(rep.body[:half])
-			w.(http.Flusher).Flush()
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
 			_, _ = w.Write(rep.body[half:])
 		case modeShortContentLength:
-			conn, buf, err := w.(http.Hijacker).Hijack()
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, buf, err := hijacker.Hijack()
 			if err != nil {
 				return
 			}
-			defer conn.Close()
-			fmt.Fprintf(buf, "HTTP/1.1 %d OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", rep.status, len(rep.body)+64)
+			defer func() { _ = conn.Close() }()
+			_, _ = fmt.Fprintf(buf, "HTTP/1.1 %d OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", rep.status, len(rep.body)+64)
 			_, _ = buf.Write(rep.body)
 			_ = buf.Flush()
 		}
@@ -71,8 +77,8 @@ type sample struct {
 
 func TestPropStrictBoundedDecode(t *testing.T) {
 	t.Parallel()
-	var reply atomic.Value
-	reply.Store(serverReply{status: 200, body: []byte(`{}`)})
+	var reply atomic.Pointer[serverReply]
+	reply.Store(&serverReply{status: 200, body: []byte(`{}`)})
 	srv := newScriptedServer(t, &reply)
 
 	rapid.Check(t, func(t *rapid.T) {
@@ -102,7 +108,7 @@ func TestPropStrictBoundedDecode(t *testing.T) {
 			limit = int64(len(valid))
 			want = ErrResponseTooLarge
 		}
-		reply.Store(serverReply{status: 200, body: body, mode: mode})
+		reply.Store(&serverReply{status: 200, body: body, mode: mode})
 
 		c := &Client{Host: srv.URL, MaxResponseBytes: limit}
 		var out sample
@@ -131,8 +137,8 @@ func TestPropStrictBoundedDecode(t *testing.T) {
 // transport failure, never ErrResponseDecode.
 func TestShortBodyIsTransportError(t *testing.T) {
 	t.Parallel()
-	var reply atomic.Value
-	reply.Store(serverReply{status: 200, body: []byte(`{"name":"x","count":1}`), mode: modeShortContentLength})
+	var reply atomic.Pointer[serverReply]
+	reply.Store(&serverReply{status: 200, body: []byte(`{"name":"x","count":1}`), mode: modeShortContentLength})
 	srv := newScriptedServer(t, &reply)
 	c := &Client{Host: srv.URL}
 	var out sample
@@ -144,15 +150,17 @@ func TestShortBodyIsTransportError(t *testing.T) {
 
 func TestPropErrorStatusAndProcedure(t *testing.T) {
 	t.Parallel()
-	var reply atomic.Value
-	reply.Store(serverReply{status: 200, body: []byte(`{}`)})
-	var lastBody atomic.Value
-	lastBody.Store([]byte(nil))
+	var reply atomic.Pointer[serverReply]
+	reply.Store(&serverReply{status: 200, body: []byte(`{}`)})
+	var lastBody atomic.Pointer[[]byte]
+	var emptyBody []byte
+	lastBody.Store(&emptyBody)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw := new(bytes.Buffer)
 		_, _ = raw.ReadFrom(bufio.NewReader(r.Body))
-		lastBody.Store(raw.Bytes())
-		rep := reply.Load().(serverReply)
+		b := raw.Bytes()
+		lastBody.Store(&b)
+		rep := reply.Load()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(rep.status)
 		_, _ = w.Write(rep.body)
@@ -167,7 +175,7 @@ func TestPropErrorStatusAndProcedure(t *testing.T) {
 		if malformed {
 			body = []byte("<html>gateway</html>")
 		}
-		reply.Store(serverReply{status: status, body: body})
+		reply.Store(&serverReply{status: status, body: body})
 		c := &Client{Host: srv.URL, MaxResponseBytes: 1 << 10}
 		input := map[string]any{"k": rapid.StringN(0, 8, -1).Draw(t, "v")}
 		err := c.Post(context.Background(), syntax.NSID("com.example.test.post"), input, nil)
@@ -179,8 +187,8 @@ func TestPropErrorStatusAndProcedure(t *testing.T) {
 			t.Fatalf("APIError name=%q want %q", apiErr.Name, name)
 		}
 		var echoed map[string]any
-		if err := json.Unmarshal(lastBody.Load().([]byte), &echoed); err != nil || echoed["k"] != input["k"] {
-			t.Fatalf("procedure body not sent as JSON: %q", lastBody.Load())
+		if err := json.Unmarshal(*lastBody.Load(), &echoed); err != nil || echoed["k"] != input["k"] {
+			t.Fatalf("procedure body not sent as JSON: %q", *lastBody.Load())
 		}
 	})
 }

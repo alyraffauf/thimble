@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // SyncDirError indicates the target file was already published on disk, but
@@ -59,8 +60,7 @@ func MkdirAllSync(path string, perm os.FileMode) error {
 		cur = parent
 	}
 
-	for i := len(missing) - 1; i >= 0; i-- {
-		dir := missing[i]
+	for _, dir := range slices.Backward(missing) {
 		if err := os.Mkdir(dir, perm); err != nil {
 			if !errors.Is(err, os.ErrExist) {
 				return err

@@ -8,19 +8,20 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/spf13/cobra"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/config"
 )
 
 // scrubAmbientEnv removes all THIMBLE_* and XDG/systemd config/state env vars
 // for the duration of the test and restores them on cleanup.
-func scrubAmbientEnv(t testing.TB) {
-	t.Helper()
-	saved := make(map[string]string)
+func scrubAmbientEnv(tb testing.TB) {
+	tb.Helper()
 	prefixes := []string{"THIMBLE_", "ANTHROPIC_", "OPENAI_", "OPENROUTER_"}
 	exact := map[string]bool{
 		"XDG_CONFIG_HOME":         true,
@@ -31,7 +32,7 @@ func scrubAmbientEnv(t testing.TB) {
 		"CACHE_DIRECTORY":         true,
 	}
 	for _, entry := range os.Environ() {
-		k, v, ok := strings.Cut(entry, "=")
+		k, _, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
@@ -45,15 +46,11 @@ func scrubAmbientEnv(t testing.TB) {
 			}
 		}
 		if match {
-			saved[k] = v
+			// Register cleanup restoration via tb.Setenv, then unset for the test.
+			tb.Setenv(k, "")
 			_ = os.Unsetenv(k)
 		}
 	}
-	t.Cleanup(func() {
-		for k, v := range saved {
-			_ = os.Setenv(k, v)
-		}
-	})
 }
 
 // healthcheckURLCases records buildHealthcheckURL's observed contract as
@@ -92,7 +89,7 @@ var healthcheckURLCases = []struct {
 	{in: "http://:8080", want: "http://:8080/healthz", wantDefault: true}, // empty URL host is passed through
 	{in: "http://127.0.0.1:8080/?a=1", want: "http://127.0.0.1:8080/healthz?a=1", wantDefault: true},
 	{in: "https://example.test/custom/probe?a=1", want: "https://example.test/custom/probe?a=1"},
-	{in: "http://u:p@h:1/x#f", want: "http://u:p@h:1/x#f"},
+	{in: "http://u:p@h:1/x#f", want: "http://u:p@h:1/x#f"}, //nolint:gosec // synthetic URL fixture exercising userinfo preservation
 
 	// Rejections.
 	{in: ""},
@@ -146,8 +143,8 @@ func checkHealthcheckURLInvariants(t interface{ Fatalf(string, ...any) }, rawAdd
 
 	trimmed := strings.TrimSpace(rawAddr)
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-		in, err := url.Parse(trimmed)
-		if err != nil {
+		in, parseErr := url.Parse(trimmed)
+		if parseErr != nil {
 			t.Fatalf("buildHealthcheckURL(%q, %v) accepted an unparseable URL", rawAddr, ready)
 		}
 		if u.Scheme != in.Scheme || u.Host != in.Host {
@@ -195,7 +192,7 @@ func TestBuildHealthcheckURLInvariantsProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		ready := rapid.Bool().Draw(rt, "ready")
 		pad := rapid.SampledFrom([]string{"", " ", "\t", "\n"})
-		port := fmt.Sprintf("%d", rapid.IntRange(1, 65535).Draw(rt, "port"))
+		port := strconv.Itoa(rapid.IntRange(1, 65535).Draw(rt, "port"))
 		host := rapid.SampledFrom([]string{"", "0.0.0.0", "[::]", "127.0.0.1", "[::1]", "daemon.local"}).Draw(rt, "host")
 		path := rapid.SampledFrom([]string{"", "/", "/custom/probe", "/?a=1", "/x?a=1#f"}).Draw(rt, "path")
 
@@ -378,14 +375,14 @@ func TestConfigCommandsInvariantsProperty(t *testing.T) {
 		cfgPath := filepath.Join(dir, "config.toml")
 		asJSON := rapid.Bool().Draw(rt, "as_json")
 
-		runCLI := func(args ...string) (string, string, error) {
+		runCLI := func(args ...string) (string, error) {
 			cmd := NewRootCmd()
 			var out, errOut bytes.Buffer
 			cmd.SetOut(&out)
 			cmd.SetErr(&errOut)
 			cmd.SetArgs(args)
 			err := cmd.Execute()
-			return out.String(), errOut.String(), err
+			return out.String(), err
 		}
 
 		// 1. config init creates starter config with 0600 permissions.
@@ -393,7 +390,7 @@ func TestConfigCommandsInvariantsProperty(t *testing.T) {
 		if asJSON {
 			initArgs = append(initArgs, "--json")
 		}
-		stdout, _, err := runCLI(initArgs...)
+		stdout, err := runCLI(initArgs...)
 		if err != nil {
 			rt.Fatalf("config init failed: %v", err)
 		}
@@ -415,10 +412,10 @@ func TestConfigCommandsInvariantsProperty(t *testing.T) {
 		}
 
 		// 2. Second config init without --force MUST fail; with --force MUST succeed.
-		if _, _, err := runCLI("config", "init", "--path", cfgPath); err == nil || !strings.Contains(err.Error(), "already exists") {
+		if _, err = runCLI("config", "init", "--path", cfgPath); err == nil || !strings.Contains(err.Error(), "already exists") {
 			rt.Fatalf("expected already-exists error without --force, got: %v", err)
 		}
-		if _, _, err := runCLI("config", "init", "--path", cfgPath, "--force"); err != nil {
+		if _, err = runCLI("config", "init", "--path", cfgPath, "--force"); err != nil {
 			rt.Fatalf("config init --force failed: %v", err)
 		}
 
@@ -427,7 +424,7 @@ func TestConfigCommandsInvariantsProperty(t *testing.T) {
 		if asJSON {
 			valArgs = append(valArgs, "--json")
 		}
-		valOut, _, err := runCLI(valArgs...)
+		valOut, err := runCLI(valArgs...)
 		if err != nil {
 			rt.Fatalf("config validate --resolve=false failed on starter config: %v", err)
 		}
@@ -463,12 +460,12 @@ api_key = %q
 provider = %q
 model = "test-model"
 `, concurrency, logLevel, secret, provider)
-		if err := os.WriteFile(customPath, []byte(tomlBody), 0o600); err != nil {
+		if err = os.WriteFile(customPath, []byte(tomlBody), 0o600); err != nil {
 			rt.Fatalf("write custom config: %v", err)
 		}
 
 		// config show MUST emit valid JSON and NEVER leak the secret.
-		showOut, _, err := runCLI("config", "show", "--config", customPath)
+		showOut, err := runCLI("config", "show", "--config", customPath)
 		if err != nil {
 			rt.Fatalf("config show failed: %v", err)
 		}
@@ -476,7 +473,7 @@ model = "test-model"
 			rt.Fatalf("config show leaked plaintext secret %q in:\n%s", secret, showOut)
 		}
 		var shown map[string]any
-		if err := json.Unmarshal([]byte(showOut), &shown); err != nil {
+		if err = json.Unmarshal([]byte(showOut), &shown); err != nil {
 			rt.Fatalf("config show output is not valid JSON: %v\n%s", err, showOut)
 		}
 		jsMap, _ := shown["Jetstream"].(map[string]any)
@@ -489,7 +486,7 @@ model = "test-model"
 
 		// config validate --resolve=false must match independent validity rules.
 		wantValid := provider != "bogus-provider" && concurrency >= 1 && logLevel != "loud"
-		_, _, valErr := runCLI("config", "validate", "--resolve=false", "--config", customPath)
+		_, valErr := runCLI("config", "validate", "--resolve=false", "--config", customPath)
 		if (valErr == nil) != wantValid {
 			rt.Fatalf("config validate(provider=%q, conc=%d, level=%q): err=%v wantValid=%v",
 				provider, concurrency, logLevel, valErr, wantValid)

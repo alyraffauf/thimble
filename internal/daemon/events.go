@@ -8,13 +8,14 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/bluesky-social/jetstream"
+
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/jetstream"
 )
 
 type eventOutcome int
@@ -38,9 +39,9 @@ func (o eventOutcome) metricLabel() string {
 		return "queued"
 	case eventRetryable, eventQueueFull:
 		return "retryable"
-	default:
-		return "ignored"
+	case eventIgnored:
 	}
+	return "ignored"
 }
 
 // HandleEvent validates a single Jetstream commit event and dispatches a review
@@ -112,83 +113,27 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 
 	versionToken := ticketVersionToken(commit.Rev, commit.CID)
 	if commit.Operation == jetstream.OpUpdate {
-		prevCmd, prevToken, err := d.store.GetTicketBodyCommand(ctx, ticketURI)
-		if err != nil {
-			d.logger.Warn("failed to read stored ticket body command", "ticket_uri", ticketURI, "err", err)
-			return eventRetryable
+		if skip, outcome := d.checkTicketUpdateDedup(ctx, ticketURI, hasMention, parsedCmd, versionToken); skip {
+			return outcome
 		}
-		if !hasMention || parsedCmd == scope.CommandNone {
-			if prevCmd != "" {
-				if err := d.store.SetTicketBodyCommand(ctx, ticketURI, "", versionToken); err != nil {
-					d.logger.Warn("failed to clear ticket body command", "ticket_uri", ticketURI, "err", err)
-					return eventRetryable
-				}
-			}
-			return eventIgnored
-		}
-		// Deduplicate unchanged directives across adjacent versions (e.g.
-		// title-only PR edits or title reverts back to an earlier CID with a
-		// new commit rev) while allowing an identical (rev, CID) stream replay
-		// after a transient failure and allowing a restored command after removal.
-		if string(parsedCmd) == prevCmd && (versionToken == "" || prevToken != versionToken) {
-			d.logger.Debug("ignoring unchanged @mention command across adjacent PR edit",
-				"ticket_uri", ticketURI,
-				"command", parsedCmd,
-			)
-			return eventIgnored
-		}
-	} else {
+	} else if !d.cfg.Triggers.OnNewPR && !hasMention {
 		// Fast path: skip remote lookups on ticket creation when automatic PR
 		// reviews are disabled and no configured reviewer is mentioned.
-		if !d.cfg.Triggers.OnNewPR && !hasMention {
-			return eventIgnored
-		}
+		return eventIgnored
 	}
 
-	view, err := d.tangled.GetTicketView(ctx, ticketURI)
-	if err != nil {
-		if errors.Is(err, tangledclient.ErrRecordNotFound) {
-			return eventIgnored
-		}
-		d.logger.Warn("getTicketView failed for ticket event", "uri", ticketURI, "err", err)
-		return eventRetryable
-	}
-	if view.Repo == nil || view.Author == nil || view.Repo.Owner == nil {
-		return eventIgnored
-	}
-	if view.Repo.Did != ev.DID {
-		d.logger.Debug("ignoring ticket event whose repo DID does not match canonical view",
-			"event_did", ev.DID,
-			"view_repo_did", view.Repo.Did,
-			"uri", ticketURI,
-		)
-		return eventIgnored
+	view, viewOutcome := d.fetchCanonicalTicketView(ctx, ticketURI, ev.DID, "ticket event")
+	if viewOutcome != eventQueued {
+		return viewOutcome
 	}
 
 	repoDID := view.Repo.Did
 	ownerDID := view.Repo.Owner.Did
 	prAuthorDID := view.Author.Did
 
-	actorDID := prAuthorDID
-	if commit.Operation == jetstream.OpUpdate {
-		editor, editorCID, err := d.tangled.GetRecordEditor(ctx, ticketURI, false)
-		if err != nil {
-			d.logger.Warn("getRecordEditor failed for ticket update", "uri", ticketURI, "err", err)
-			return eventRetryable
-		}
-		if editor == "" {
-			d.logger.Warn("empty editor for ticket update", "uri", ticketURI)
-			return eventRetryable
-		}
-		if commit.CID != "" && editorCID != "" && editorCID != commit.CID {
-			d.logger.Debug("ignoring superseded ticket update whose editor CID does not match event",
-				"uri", ticketURI,
-				"event_cid", commit.CID,
-				"editor_cid", editorCID,
-			)
-			return eventIgnored
-		}
-		actorDID = editor
+	actorDID, actorOutcome := d.resolveTicketActor(ctx, commit, ticketURI, prAuthorDID)
+	if actorOutcome != eventQueued {
+		return actorOutcome
 	}
 
 	facts := scope.EventFacts{
@@ -204,19 +149,9 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 		facts.Kind = scope.EventComment
 	}
 
-	dec := d.matcher.Evaluate(facts)
-	if dec.NeedsCollaborator {
-		isCollab, cerr := d.checkCollaborator(ctx, repoDID, ownerDID, actorDID)
-		if cerr != nil {
-			d.logger.Warn("collaborator lookup failed for ticket event", "repo_did", repoDID, "actor_did", actorDID, "err", cerr)
-			return eventRetryable
-		}
-		facts.ActorIsCollaborator = isCollab
-		facts.CollaboratorKnown = true
-		dec = d.matcher.Evaluate(facts)
-	}
-	if !dec.ShouldReview {
-		return eventIgnored
+	dec, scopeOutcome := d.evaluateEventScope(ctx, facts, "ticket event")
+	if scopeOutcome != eventQueued {
+		return scopeOutcome
 	}
 
 	eventKey := "ticket:" + ticketURI
@@ -227,15 +162,7 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 			return eventIgnored
 		}
 		cmd = parsedCmd
-		versionCID := strings.TrimSpace(commit.CID)
-		if versionCID == "" {
-			versionCID = strings.TrimSpace(view.Cid)
-		}
-		if rev := strings.TrimSpace(commit.Rev); rev != "" {
-			eventKey = "ticket-mention:" + ticketURI + ":" + rev + ":" + versionCID
-		} else {
-			eventKey = "ticket-mention:" + ticketURI + ":" + versionCID
-		}
+		eventKey = ticketMentionEventKey(ticketURI, commit, view.Cid)
 	}
 
 	outcome := d.enqueueJob(ctx, jobCtx, reviewJob{
@@ -257,6 +184,94 @@ func (d *Daemon) handleTicket(ctx, jobCtx context.Context, ev *jetstream.Event, 
 	return outcome
 }
 
+func (d *Daemon) checkTicketUpdateDedup(
+	ctx context.Context,
+	ticketURI string,
+	hasMention bool,
+	parsedCmd scope.MentionCommand,
+	versionToken string,
+) (bool, eventOutcome) {
+	prevCmd, prevToken, err := d.store.GetTicketBodyCommand(ctx, ticketURI)
+	if err != nil {
+		d.logger.Warn("failed to read stored ticket body command", "ticket_uri", ticketURI, "err", err)
+		return true, eventRetryable
+	}
+	if !hasMention || parsedCmd == scope.CommandNone {
+		if prevCmd != "" {
+			if err := d.store.SetTicketBodyCommand(ctx, ticketURI, "", versionToken); err != nil {
+				d.logger.Warn("failed to clear ticket body command", "ticket_uri", ticketURI, "err", err)
+				return true, eventRetryable
+			}
+		}
+		return true, eventIgnored
+	}
+	// Deduplicate unchanged directives across adjacent versions (e.g.
+	// title-only PR edits or title reverts back to an earlier CID with a
+	// new commit rev) while allowing an identical (rev, CID) stream replay
+	// after a transient failure and allowing a restored command after removal.
+	if string(parsedCmd) == prevCmd && (versionToken == "" || prevToken != versionToken) {
+		d.logger.Debug("ignoring unchanged @mention command across adjacent PR edit",
+			"ticket_uri", ticketURI,
+			"command", parsedCmd,
+		)
+		return true, eventIgnored
+	}
+	return false, eventQueued
+}
+
+func (d *Daemon) resolveTicketActor(ctx context.Context, commit *jetstream.Commit, ticketURI, prAuthorDID string) (string, eventOutcome) {
+	if commit.Operation != jetstream.OpUpdate {
+		return prAuthorDID, eventQueued
+	}
+	editor, editorCID, err := d.tangled.GetRecordEditor(ctx, ticketURI, false)
+	if err != nil {
+		d.logger.Warn("getRecordEditor failed for ticket update", "uri", ticketURI, "err", err)
+		return "", eventRetryable
+	}
+	if editor == "" {
+		d.logger.Warn("empty editor for ticket update", "uri", ticketURI)
+		return "", eventRetryable
+	}
+	if commit.CID != "" && editorCID != "" && editorCID != commit.CID {
+		d.logger.Debug("ignoring superseded ticket update whose editor CID does not match event",
+			"uri", ticketURI,
+			"event_cid", commit.CID,
+			"editor_cid", editorCID,
+		)
+		return "", eventIgnored
+	}
+	return editor, eventQueued
+}
+
+func (d *Daemon) evaluateEventScope(ctx context.Context, facts scope.EventFacts, kindLabel string) (scope.Decision, eventOutcome) {
+	dec := d.matcher.Evaluate(facts)
+	if dec.NeedsCollaborator {
+		isCollab, cerr := d.checkCollaborator(ctx, facts.RepoDID, facts.OwnerDID, facts.ActorDID)
+		if cerr != nil {
+			d.logger.Warn("collaborator lookup failed for "+kindLabel, "repo_did", facts.RepoDID, "actor_did", facts.ActorDID, "err", cerr)
+			return scope.Decision{}, eventRetryable
+		}
+		facts.ActorIsCollaborator = isCollab
+		facts.CollaboratorKnown = true
+		dec = d.matcher.Evaluate(facts)
+	}
+	if !dec.ShouldReview {
+		return dec, eventIgnored
+	}
+	return dec, eventQueued
+}
+
+func ticketMentionEventKey(ticketURI string, commit *jetstream.Commit, viewCID string) string {
+	versionCID := strings.TrimSpace(commit.CID)
+	if versionCID == "" {
+		versionCID = strings.TrimSpace(viewCID)
+	}
+	if rev := strings.TrimSpace(commit.Rev); rev != "" {
+		return "ticket-mention:" + ticketURI + ":" + rev + ":" + versionCID
+	}
+	return "ticket-mention:" + ticketURI + ":" + versionCID
+}
+
 // ticketVersionToken uniquely identifies a specific ticket commit version by
 // combining commit rev and CID so that a title revert (new rev, earlier CID) is
 // distinguished from a stream replay of the same commit (identical rev and CID).
@@ -269,6 +284,29 @@ func ticketVersionToken(rev, cid string) string {
 	return cid
 }
 
+func (d *Daemon) fetchCanonicalTicketView(ctx context.Context, ticketURI, expectedRepoDID, kindLabel string) (*tangled.TrackDefs_TicketViewDetailed, eventOutcome) {
+	view, err := d.tangled.GetTicketView(ctx, ticketURI)
+	if err != nil {
+		if errors.Is(err, tangledclient.ErrRecordNotFound) {
+			return nil, eventIgnored
+		}
+		d.logger.Warn("getTicketView failed for "+kindLabel, "ticket_uri", ticketURI, "err", err)
+		return nil, eventRetryable
+	}
+	if view.Repo == nil || view.Author == nil || view.Repo.Owner == nil {
+		return nil, eventIgnored
+	}
+	if view.Repo.Did != expectedRepoDID {
+		d.logger.Debug("ignoring "+kindLabel+" whose repo DID does not match canonical view",
+			"event_did", expectedRepoDID,
+			"view_repo_did", view.Repo.Did,
+			"ticket_uri", ticketURI,
+		)
+		return nil, eventIgnored
+	}
+	return view, eventQueued
+}
+
 func (d *Daemon) handlePatch(ctx, jobCtx context.Context, ev *jetstream.Event, patch *tangled.ReviewPatch, batch *cursorBatch) eventOutcome {
 	if ev.Commit.Operation != jetstream.OpCreate || !d.cfg.Triggers.OnNewPatch || patch.Ticket == "" {
 		return eventIgnored
@@ -276,24 +314,9 @@ func (d *Daemon) handlePatch(ctx, jobCtx context.Context, ev *jetstream.Event, p
 
 	repoDID := ev.DID
 	ticketURI := fmt.Sprintf("at://%s/%s/%s", repoDID, lex.CollectionTicket, patch.Ticket)
-	view, err := d.tangled.GetTicketView(ctx, ticketURI)
-	if err != nil {
-		if errors.Is(err, tangledclient.ErrRecordNotFound) {
-			return eventIgnored
-		}
-		d.logger.Warn("getTicketView failed for patch event", "ticket_uri", ticketURI, "err", err)
-		return eventRetryable
-	}
-	if view.Repo == nil || view.Author == nil || view.Repo.Owner == nil {
-		return eventIgnored
-	}
-	if view.Repo.Did != repoDID {
-		d.logger.Debug("ignoring patch event whose repo DID does not match canonical view",
-			"event_did", repoDID,
-			"view_repo_did", view.Repo.Did,
-			"ticket_uri", ticketURI,
-		)
-		return eventIgnored
+	view, viewOutcome := d.fetchCanonicalTicketView(ctx, ticketURI, repoDID, "patch event")
+	if viewOutcome != eventQueued {
+		return viewOutcome
 	}
 	if view.TargetBranch == nil || strings.TrimSpace(*view.TargetBranch) == "" {
 		return eventIgnored
@@ -368,48 +391,14 @@ func (d *Daemon) handleComment(ctx, jobCtx context.Context, ev *jetstream.Event,
 		return eventIgnored
 	}
 
-	ticketURI := ""
-	ticketRkey := ""
-	switch parsedSubject.Collection {
-	case lex.CollectionTicket:
-		ticketURI = parsedSubject.Raw
-		ticketRkey = parsedSubject.RKey
-	case lex.CollectionPatch:
-		patch, perr := d.tangled.GetPatch(ctx, subjectURI)
-		if perr != nil {
-			if errors.Is(perr, tangledclient.ErrRecordNotFound) {
-				return eventIgnored
-			}
-			d.logger.Warn("failed to resolve patch subject for comment mention", "patch_uri", subjectURI, "err", perr)
-			return eventRetryable
-		}
-		if patch == nil || patch.Ticket == "" {
-			return eventIgnored
-		}
-		ticketRkey = patch.Ticket
-		ticketURI = fmt.Sprintf("at://%s/%s/%s", parsedSubject.Authority, lex.CollectionTicket, ticketRkey)
-	default:
-		return eventIgnored
+	ticketURI, ticketRkey, subjectOutcome := d.resolveCommentSubjectTicket(ctx, subjectURI, parsedSubject)
+	if subjectOutcome != eventQueued {
+		return subjectOutcome
 	}
 
-	view, err := d.tangled.GetTicketView(ctx, ticketURI)
-	if err != nil {
-		if errors.Is(err, tangledclient.ErrRecordNotFound) {
-			return eventIgnored
-		}
-		d.logger.Warn("getTicketView failed for comment mention", "ticket_uri", ticketURI, "err", err)
-		return eventRetryable
-	}
-	if view.Repo == nil || view.Author == nil || view.Repo.Owner == nil {
-		return eventIgnored
-	}
-	if view.Repo.Did != ev.DID {
-		d.logger.Debug("ignoring comment mention whose repo DID does not match canonical PR repo",
-			"event_did", ev.DID,
-			"view_repo_did", view.Repo.Did,
-			"ticket_uri", ticketURI,
-		)
-		return eventIgnored
+	view, viewOutcome := d.fetchCanonicalTicketView(ctx, ticketURI, ev.DID, "comment mention")
+	if viewOutcome != eventQueued {
+		return viewOutcome
 	}
 	if view.TargetBranch == nil || strings.TrimSpace(*view.TargetBranch) == "" {
 		return eventIgnored
@@ -430,20 +419,12 @@ func (d *Daemon) handleComment(ctx, jobCtx context.Context, ev *jetstream.Event,
 		MentionedDIDs:    mentionDIDs,
 		MentionedHandles: mentionHandles,
 	}
-	dec := d.matcher.Evaluate(facts)
-	if dec.NeedsCollaborator {
-		isCollab, cerr := d.checkCollaborator(ctx, view.Repo.Did, view.Repo.Owner.Did, editorDID)
-		if cerr != nil {
-			d.logger.Warn("collaborator lookup failed for comment mention", "repo_did", view.Repo.Did, "actor_did", editorDID, "err", cerr)
-			return eventRetryable
+	dec, scopeOutcome := d.evaluateEventScope(ctx, facts, "comment mention")
+	if scopeOutcome != eventQueued {
+		if scopeOutcome == eventIgnored {
+			d.logger.Debug("ignoring @mention comment", "comment_uri", commentURI, "reason", dec.Reason)
 		}
-		facts.ActorIsCollaborator = isCollab
-		facts.CollaboratorKnown = true
-		dec = d.matcher.Evaluate(facts)
-	}
-	if !dec.ShouldReview {
-		d.logger.Debug("ignoring @mention comment", "comment_uri", commentURI, "reason", dec.Reason)
-		return eventIgnored
+		return scopeOutcome
 	}
 
 	eventKey := "comment:" + commentURI + ":" + ev.Commit.CID
@@ -461,6 +442,29 @@ func (d *Daemon) handleComment(ctx, jobCtx context.Context, ev *jetstream.Event,
 		MentionCommand:    cmd,
 		CreateRkey:        stableCreateRkey(eventKey, eventTimestampUS(ev)),
 	}, batch)
+}
+
+func (d *Daemon) resolveCommentSubjectTicket(ctx context.Context, subjectURI string, parsedSubject atpref.ATURI) (string, string, eventOutcome) {
+	switch parsedSubject.Collection {
+	case lex.CollectionTicket:
+		return parsedSubject.Raw, parsedSubject.RKey, eventQueued
+	case lex.CollectionPatch:
+		patch, perr := d.tangled.GetPatch(ctx, subjectURI)
+		if perr != nil {
+			if errors.Is(perr, tangledclient.ErrRecordNotFound) {
+				return "", "", eventIgnored
+			}
+			d.logger.Warn("failed to resolve patch subject for comment mention", "patch_uri", subjectURI, "err", perr)
+			return "", "", eventRetryable
+		}
+		if patch == nil || patch.Ticket == "" {
+			return "", "", eventIgnored
+		}
+		ticketURI := fmt.Sprintf("at://%s/%s/%s", parsedSubject.Authority, lex.CollectionTicket, patch.Ticket)
+		return ticketURI, patch.Ticket, eventQueued
+	default:
+		return "", "", eventIgnored
+	}
 }
 
 // resolveCommentEditorForCID resolves the editor DID bound specifically to

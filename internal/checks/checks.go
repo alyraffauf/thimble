@@ -171,7 +171,7 @@ func (r *Runner) Run(ctx context.Context, req Request) Report {
 		r.logger.Warn("static analysis skipped: open worktree", "err", err)
 		return Report{}
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	files := analyzableFiles(root, req.Files)
 	type plan struct {
@@ -292,7 +292,7 @@ func (r *Runner) runExternal(ctx context.Context, ws *scratch, an analyzer, file
 	}
 	findings, perr := an.parse(out.Stdout)
 	if perr != nil {
-		return nil, fmt.Errorf("%w: %v (exit %d; stderr: %s)", errBadOutput, perr, out.ExitCode, tail(out.Stderr, 300))
+		return nil, fmt.Errorf("%w: %w (exit %d; stderr: %s)", errBadOutput, perr, out.ExitCode, tail(out.Stderr, 300))
 	}
 	for i := range findings {
 		findings[i].Path = normalizeFindingPath(findings[i].Path, ws.src)
@@ -418,7 +418,7 @@ func copyFromRoot(root *os.Root, rel, dst string, budget int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 	info, err := src.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return 0, errors.New("not a regular file")
@@ -426,9 +426,10 @@ func copyFromRoot(root *os.Root, rel, dst string, budget int) (int, error) {
 	if info.Size() > int64(budget) {
 		return 0, errors.New("over budget")
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return 0, err
 	}
+	//nolint:gosec // dst is a validated path inside thimble's private scratch mirror
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return 0, err
@@ -446,7 +447,7 @@ func readFromRoot(root *os.Root, rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return io.ReadAll(io.LimitReader(f, maxFileBytes))
 }
 

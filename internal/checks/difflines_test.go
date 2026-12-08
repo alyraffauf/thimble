@@ -72,7 +72,7 @@ func TestPropUnifiedZeroDiffRoundTrip(t *testing.T) {
 func gitQuote(p string) string {
 	var b strings.Builder
 	quoted := false
-	for i := 0; i < len(p); i++ {
+	for i := range len(p) {
 		c := p[i]
 		switch {
 		case c == '\t':

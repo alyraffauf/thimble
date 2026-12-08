@@ -10,12 +10,13 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bluesky-social/indigo/atproto/atclient"
+	"github.com/bluesky-social/indigo/atproto/syntax"
+
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	"github.com/alyraffauf/thimble/internal/xrpcclient"
-	"github.com/bluesky-social/indigo/atproto/atclient"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 const (
@@ -185,7 +186,7 @@ func (c *Client) GetCommentByURI(ctx context.Context, commentURI string) (*Comme
 // GetRecordEditor resolves who authored (oldest=true) or last edited (oldest=false)
 // a knot-hosted record using org.tangled.repo.listRecordVersions, returning both
 // the validated editor DID and that version's CID.
-func (c *Client) GetRecordEditor(ctx context.Context, recordURI string, oldest bool) (editorDID string, cid string, err error) {
+func (c *Client) GetRecordEditor(ctx context.Context, recordURI string, oldest bool) (editorDID, cid string, err error) {
 	order := "desc"
 	if oldest {
 		order = "asc"
@@ -220,7 +221,7 @@ func (c *Client) IsCollaborator(ctx context.Context, repoDID, actorDID string) (
 	}
 	cursor := ""
 	seen := make(map[string]struct{})
-	for page := 0; page < maxCollaboratorScanPages; page++ {
+	for range maxCollaboratorScanPages {
 		out, err := tangled.RepoListCollaborators(ctx, c.apiClient, cursor, collaboratorScanPageSize, 0, "asc", repoDID)
 		if err != nil {
 			return false, fmt.Errorf("listCollaborators %s: %w", repoDID, err)
@@ -260,7 +261,7 @@ func (c *Client) formatPatch(ctx context.Context, repoDID, base, head string, ma
 	if err != nil {
 		return nil, false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		var errBody atclient.ErrorBody

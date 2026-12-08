@@ -11,7 +11,7 @@ import (
 
 // Resolver is the narrow lookup contract required for scope canonicalization.
 type Resolver interface {
-	ResolveAccount(ctx context.Context, handleOrDID string) (did string, handle string, err error)
+	ResolveAccount(ctx context.Context, handleOrDID string) (did, handle string, err error)
 }
 
 // Resolve canonicalizes configured account and repo DIDs without

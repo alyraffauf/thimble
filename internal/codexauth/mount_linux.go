@@ -46,20 +46,16 @@ func verifySameMountID(path, dir string) error {
 		}
 		return nil
 	}
-	isMountPoint, err := isMountPointPath(path)
-	if err != nil {
-		// Without mount information, fall back to the st_dev check alone.
-		return nil
-	}
-	if isMountPoint {
+	if isMountPointPath(path) {
 		return separateMountError(path)
 	}
 	return nil
 }
 
 // isMountPointPath reports whether path itself appears as a mount point in
-// the mount table.
-func isMountPointPath(path string) (bool, error) {
+// the mount table. Returns false if the mount table cannot be read so callers
+// fall back to the st_dev check alone.
+func isMountPointPath(path string) bool {
 	target := path
 	if abs, err := filepath.Abs(path); err == nil {
 		target = abs
@@ -69,9 +65,9 @@ func isMountPointPath(path string) (bool, error) {
 	}
 	f, err := os.Open(mountInfoPath)
 	if err != nil {
-		return false, err
+		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -81,10 +77,10 @@ func isMountPointPath(path string) (bool, error) {
 			continue
 		}
 		if unescapeMountInfo(fields[4]) == target {
-			return true, nil
+			return true
 		}
 	}
-	return false, scanner.Err()
+	return false
 }
 
 // unescapeMountInfo decodes the \ooo octal escapes the kernel uses for

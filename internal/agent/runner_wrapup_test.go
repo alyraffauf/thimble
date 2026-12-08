@@ -32,8 +32,10 @@ func (p *explorerProvider) Chat(_ context.Context, req llm.ChatRequest) (llm.Cha
 	id := fmt.Sprintf("tc_%d", len(p.reqs))
 	call := llm.ContentBlock{Type: llm.BlockToolUse, ID: id, Name: "read_file", Input: json.RawMessage(`{"path":"secret.txt"}`)}
 	if p.postWhenCornered && len(req.Tools) == 1 {
-		call = llm.ContentBlock{Type: llm.BlockToolUse, ID: id, Name: "comment_on_pull_request",
-			Input: json.RawMessage(`{"repo":"alice/demo","rkey":"pr1","body":"Partial review."}`)}
+		call = llm.ContentBlock{
+			Type: llm.BlockToolUse, ID: id, Name: "comment_on_pull_request",
+			Input: json.RawMessage(`{"repo":"alice/demo","rkey":"pr1","body":"Partial review."}`),
+		}
 	}
 	return llm.ChatResponse{StopReason: llm.StopToolUse, Content: []llm.ContentBlock{call}}, nil
 }
@@ -41,7 +43,7 @@ func (p *explorerProvider) Chat(_ context.Context, req llm.ChatRequest) (llm.Cha
 func runExplorer(t *testing.T, prov *explorerProvider, maxTurns int) (*fakeTangledService, error) {
 	t.Helper()
 	wsDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(wsDir, "secret.txt"), []byte("file-contents-marker\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsDir, "secret.txt"), []byte("file-contents-marker\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tangled := &fakeTangledService{}

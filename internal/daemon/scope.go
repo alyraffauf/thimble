@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"log/slog"
 
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/scope"
@@ -18,10 +17,6 @@ func (a scopeResolverAdapter) ResolveAccount(ctx context.Context, handleOrDID st
 
 // resolveScope canonicalizes configured account and repo DIDs for daemon
 // startup.
-func resolveScope(ctx context.Context, cfg config.Config, api TangledAPI, logger *slog.Logger) (scope.Resolved, error) {
-	if logger == nil {
-		logger = slog.Default()
-	}
-
+func resolveScope(ctx context.Context, cfg config.Config, api TangledAPI) (scope.Resolved, error) {
 	return scope.Resolve(ctx, cfg, scopeResolverAdapter{api: api})
 }

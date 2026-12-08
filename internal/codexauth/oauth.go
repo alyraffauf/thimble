@@ -19,7 +19,7 @@ import (
 const (
 	ClientID            = "app_EMoamEEZ73f0CkXaXp7hrann"
 	DefaultAuthorizeURL = "https://auth.openai.com/oauth/authorize"
-	DefaultTokenURL     = "https://auth.openai.com/oauth/token"
+	DefaultTokenURL     = "https://auth.openai.com/oauth/token" //nolint:gosec // OAuth token endpoint URL, not a credential
 	DefaultRedirectURI  = "http://127.0.0.1:1455/auth/callback"
 	CallbackAddr        = "127.0.0.1:1455"
 	CallbackPath        = "/auth/callback"
@@ -58,7 +58,7 @@ type Credentials struct {
 	UserID       string    `json:"user_id,omitempty"`
 	Email        string    `json:"email,omitempty"`
 	Plan         string    `json:"plan,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at,omitzero"`
 }
 
 // IsExpired reports whether the access token is expired or within skew of expiry.

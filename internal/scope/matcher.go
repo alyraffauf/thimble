@@ -1,6 +1,7 @@
 package scope
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -269,7 +270,7 @@ func (s *orderedSet) add(item string) {
 // ExtractMentions collects mentioned user DIDs and handles from a Tangled
 // markdown block. It reads both structured mentionUser facets and plain
 // `@handle` tokens outside fenced and inline code blocks.
-func ExtractMentions(md *tangled.MarkupMarkdown) (dids []string, handles []string) {
+func ExtractMentions(md *tangled.MarkupMarkdown) (dids, handles []string) {
 	if md == nil {
 		return nil, nil
 	}
@@ -298,7 +299,7 @@ func ExtractMentions(md *tangled.MarkupMarkdown) (dids []string, handles []strin
 func ExtractTextHandles(text string) []string {
 	var handles orderedSet
 	prose := markdown.StripCode(text)
-	for _, line := range strings.Split(prose, "\n") {
+	for line := range strings.SplitSeq(prose, "\n") {
 		scanLineHandles(line, &handles)
 	}
 	return handles.items
@@ -344,10 +345,5 @@ func isPlausibleHandle(candidate string) bool {
 	if len(candidate) < 3 || !strings.Contains(candidate, ".") {
 		return false
 	}
-	for _, label := range strings.Split(candidate, ".") {
-		if label == "" {
-			return false
-		}
-	}
-	return true
+	return !slices.Contains(strings.Split(candidate, "."), "")
 }

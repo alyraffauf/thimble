@@ -51,7 +51,7 @@ func genValidDID(t *rapid.T) string {
 func genHandle(t *rapid.T) string {
 	nLabels := rapid.IntRange(2, 3).Draw(t, "n_labels")
 	labels := make([]string, nLabels)
-	for i := 0; i < nLabels-1; i++ {
+	for i := range nLabels - 1 {
 		labels[i] = rapid.StringMatching(`[a-z][a-z0-9-]{0,8}[a-z0-9]`).Draw(t, fmt.Sprintf("hl_%d", i))
 	}
 	labels[nLabels-1] = rapid.SampledFrom([]string{"social", "org", "dev", "codes", "net", "io"}).Draw(t, "tld")
@@ -106,7 +106,8 @@ func genValidListenAddr(t *rapid.T) string {
 	}
 }
 
-func genDIDSlice(t *rapid.T, label string, minLen, maxLen int) []string {
+func genDIDSlice(t *rapid.T, label string, minLen int) []string {
+	const maxLen = 3
 	n := rapid.IntRange(minLen, maxLen).Draw(t, label+"_len")
 	if n == 0 {
 		return nil
@@ -191,10 +192,10 @@ func genValidConfig(t *rapid.T) Config {
 			Timeout:    time.Duration(rapid.IntRange(1, 120).Draw(t, "tangled_timeout_s")) * time.Second,
 		},
 		Scope: ScopeConfig{
-			Owners:        genDIDSlice(t, "owners", 0, 3),
+			Owners:        genDIDSlice(t, "owners", 0),
 			Repos:         repos,
-			Authors:       genDIDSlice(t, "authors", 0, 3),
-			IgnoreAuthors: genDIDSlice(t, "ignore_authors", 0, 3),
+			Authors:       genDIDSlice(t, "authors", 0),
+			IgnoreAuthors: genDIDSlice(t, "ignore_authors", 0),
 		},
 		Triggers: TriggersConfig{
 			OnNewPR:    rapid.Bool().Draw(t, "on_new_pr"),
@@ -202,10 +203,10 @@ func genValidConfig(t *rapid.T) Config {
 		},
 		Mentions: MentionsConfig{
 			Enabled:        mentionsEnabled,
-			Accounts:       genDIDSlice(t, "mention_accounts", 0, 3),
+			Accounts:       genDIDSlice(t, "mention_accounts", 0),
 			Scope:          rapid.SampledFrom(allMentionScopes).Draw(t, "mention_scope"),
 			AllowedCallers: allowedCallers,
-			Allowlist:      genDIDSlice(t, "allowlist", minAllowlist, 3),
+			Allowlist:      genDIDSlice(t, "allowlist", minAllowlist),
 		},
 		Agent: AgentConfig{
 			Provider:        provider,

@@ -10,11 +10,12 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bluesky-social/indigo/atproto/atclient"
+	"github.com/bluesky-social/indigo/atproto/syntax"
+
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/alyraffauf/thimble/internal/netpolicy"
 	"github.com/alyraffauf/thimble/internal/xrpcclient"
-	"github.com/bluesky-social/indigo/atproto/atclient"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 // CapabilitySocialWrites is advertised by knots that accept native ATProto
@@ -202,5 +203,5 @@ type serviceBearer string
 
 func (token serviceBearer) DoWithAuth(client *http.Client, req *http.Request, _ syntax.NSID) (*http.Response, error) {
 	req.Header.Set("Authorization", "Bearer "+string(token))
-	return client.Do(req)
+	return client.Do(req) //nolint:gosec // client enforces netpolicy safe dialer and redirects; host validated by normalizeHost
 }

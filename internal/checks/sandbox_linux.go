@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
@@ -90,10 +91,10 @@ func handledAccess(abi int) rulesetAttr {
 func sandboxAvailable() error {
 	abi, err := landlockABI()
 	if err != nil {
-		return fmt.Errorf("Landlock not supported by this kernel or seccomp policy: %w", err)
+		return fmt.Errorf("landlock not supported by this kernel or seccomp policy: %w", err)
 	}
 	if abi < 1 {
-		return errors.New("Landlock not enabled")
+		return errors.New("landlock not enabled")
 	}
 	return nil
 }
@@ -127,9 +128,8 @@ func setProcessGroup(cmd *exec.Cmd) {
 // SandboxExecMain is the helper entry point. It applies the sandbox described
 // by args[0] to this process and execs the analyzer. It never returns.
 func SandboxExecMain(args []string) {
-	if err := sandboxExec(args); err != nil {
-		fmt.Fprintf(os.Stderr, "thimble sandbox: %v\n", err)
-	}
+	err := sandboxExec(args)
+	fmt.Fprintf(os.Stderr, "thimble sandbox: %v\n", err)
 	os.Exit(sandboxSetupExitCode)
 }
 
@@ -177,12 +177,13 @@ func restrictSelf(spec sandboxSpec) error {
 		return fmt.Errorf("landlock ABI: %w", err)
 	}
 	attr := handledAccess(abi)
+	//nolint:gosec // Linux landlock_create_ruleset syscall requires pointer to rulesetAttr
 	fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
 	if errno != 0 {
 		return fmt.Errorf("landlock_create_ruleset: %w", errno)
 	}
 	ruleset := int(fd)
-	defer unix.Close(ruleset)
+	defer func() { _ = unix.Close(ruleset) }()
 
 	read := uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR)
 	groups := []struct {
@@ -219,7 +220,7 @@ func addPathRule(ruleset int, p string, access uint64) error {
 		}
 		return fmt.Errorf("open %s: %w", p, err)
 	}
-	defer unix.Close(fd)
+	defer func() { _ = unix.Close(fd) }()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return fmt.Errorf("stat %s: %w", p, err)
@@ -230,7 +231,11 @@ func addPathRule(ruleset int, p string, access uint64) error {
 	if access == 0 {
 		return nil
 	}
+	if fd < 0 || fd > math.MaxInt32 {
+		return fmt.Errorf("open %s: fd %d out of int32 range", p, fd)
+	}
 	rule := unix.LandlockPathBeneathAttr{Allowed_access: access, Parent_fd: int32(fd)}
+	//nolint:gosec // Linux landlock_add_rule syscall requires pointer to LandlockPathBeneathAttr
 	if _, _, errno := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, uintptr(ruleset), unix.LANDLOCK_RULE_PATH_BENEATH, uintptr(unsafe.Pointer(&rule)), 0, 0, 0); errno != 0 {
 		return fmt.Errorf("landlock_add_rule %s: %w", p, errno)
 	}

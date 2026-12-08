@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -39,13 +40,14 @@ func (d *Daemon) setReady(ready bool) {
 	d.metrics.SetJetstreamConnected(ready)
 }
 
-func (d *Daemon) startHealthServer() (net.Addr, func(), error) {
+func (d *Daemon) startHealthServer(ctx context.Context) (net.Addr, func(), error) {
 	addr := strings.TrimSpace(d.cfg.Daemon.HealthAddr)
 	if addr == "" {
 		return nil, func() {}, nil
 	}
 
-	ln, err := net.Listen("tcp", addr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen health server on %q: %w", addr, err)
 	}
@@ -68,7 +70,7 @@ func (d *Daemon) startHealthServer() (net.Addr, func(), error) {
 	stop := func() {
 		// Bounded by the shared shutdown deadline so health shutdown never
 		// extends the deployment's stop budget past drain + grace + 5s.
-		shutdownCtx, cancel := d.shutdownBudgetContext(healthShutdownTimeout)
+		shutdownCtx, cancel := d.shutdownBudgetContext(ctx, healthShutdownTimeout)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			d.logger.Warn("health server shutdown error", "err", err)

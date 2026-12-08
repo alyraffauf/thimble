@@ -9,10 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
-	"github.com/spf13/cobra"
 )
 
 func newAuthCmd(loadCfg func() (*config.Config, error), opts Options) *cobra.Command {

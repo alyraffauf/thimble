@@ -79,7 +79,7 @@ type Status struct {
 	AccountID     string    `json:"accountId,omitempty"`
 	Email         string    `json:"email,omitempty"`
 	Plan          string    `json:"plan,omitempty"`
-	ExpiresAt     time.Time `json:"expiresAt,omitempty"`
+	ExpiresAt     time.Time `json:"expiresAt,omitzero"`
 	Expired       bool      `json:"expired,omitempty"`
 }
 
@@ -217,28 +217,25 @@ func acquireResourceLocks(ctx context.Context, keys ...string) (func(), error) {
 	slices.Sort(unique)
 
 	unlocks := make([]func(), 0, len(unique))
+	releaseAll := func() {
+		for _, unlock := range slices.Backward(unlocks) {
+			unlock()
+		}
+	}
 	for _, k := range unique {
 		lp, err := lockPathForKey(k)
 		if err != nil {
-			for i := len(unlocks) - 1; i >= 0; i-- {
-				unlocks[i]()
-			}
+			releaseAll()
 			return nil, err
 		}
 		u, err := filelock.Acquire(ctx, lp, 0o600)
 		if err != nil {
-			for i := len(unlocks) - 1; i >= 0; i-- {
-				unlocks[i]()
-			}
+			releaseAll()
 			return nil, err
 		}
 		unlocks = append(unlocks, u)
 	}
-	return func() {
-		for i := len(unlocks) - 1; i >= 0; i-- {
-			unlocks[i]()
-		}
-	}, nil
+	return releaseAll, nil
 }
 
 // AccessToken returns a valid access token and ChatGPT account ID, refreshing
@@ -356,7 +353,7 @@ func (m *TokenManager) writableLockKeys() []string {
 // example the env override or a symlink changed in between), it retries and
 // finally returns errCredentialSourceChanged.
 func (m *TokenManager) withLoadedResourceLock(ctx context.Context, fn func(loadedResource) error) error {
-	for attempt := 0; attempt < 3; attempt++ {
+	for range 3 {
 		keys := m.writableLockKeys()
 		unlock, err := acquireResourceLocks(ctx, keys...)
 		if err != nil {
@@ -404,7 +401,7 @@ func (m *TokenManager) Save(ctx context.Context, creds Credentials, insecure boo
 		if path == "" {
 			return errors.New("data directory is required for --insecure codex auth storage")
 		}
-		if err := writeCredentialsFile(path, creds); err != nil {
+		if err = writeCredentialsFile(path, creds); err != nil {
 			return err
 		}
 		m.clearPending(fileLockKey(path))
@@ -777,11 +774,11 @@ func (m *TokenManager) resolveCodexCLIPath() string {
 }
 
 func readAuthFile(path string) (Credentials, credentialFormat, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // readAuthFile opens configured codex auth file path
 	if err != nil {
 		return Credentials{}, formatThimbleFlat, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxAuthFileBytes+1))
 	if err != nil {
@@ -858,7 +855,7 @@ func enrichCredentials(c Credentials) Credentials {
 // marshalKeyringCredentials serializes creds for the keyring, enforcing the
 // same size cap as the file reader so every stored form stays loadable.
 func marshalKeyringCredentials(creds Credentials) ([]byte, error) {
-	raw, err := json.Marshal(creds)
+	raw, err := json.Marshal(creds) //nolint:gosec // intentionally marshals OAuth credentials for keyring storage
 	if err != nil {
 		return nil, fmt.Errorf("marshal codex credentials: %w", err)
 	}
@@ -871,7 +868,7 @@ func marshalKeyringCredentials(creds Credentials) ([]byte, error) {
 // marshalCredentialsFile serializes creds for an auth file, refusing output
 // larger than readAuthFile accepts.
 func marshalCredentialsFile(creds Credentials) ([]byte, error) {
-	raw, err := json.MarshalIndent(creds, "", "  ")
+	raw, err := json.MarshalIndent(creds, "", "  ") //nolint:gosec // intentionally marshals OAuth credentials for auth file storage
 	if err != nil {
 		return nil, fmt.Errorf("marshal codex credentials: %w", err)
 	}

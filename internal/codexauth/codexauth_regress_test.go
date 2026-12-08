@@ -32,12 +32,6 @@ func (c *testClock) Now() time.Time {
 	return c.now
 }
 
-func (c *testClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	c.mu.Unlock()
-}
-
 func newCodexFixture(t *testing.T) *codexFixture {
 	t.Helper()
 	t.Setenv(EnvAuthFileVar, "")
@@ -161,9 +155,13 @@ func TestRefreshWaitsForAllWritableSourceLocks(t *testing.T) {
 		setup        func(t *testing.T, f *codexFixture, mgr *TokenManager, cliPath string)
 	}{
 		{"cli to file", false, func(t *testing.T, f *codexFixture, _ *TokenManager, cliPath string) {
-			raw, _ := json.Marshal(map[string]any{"tokens": map[string]any{
+			t.Helper()
+			raw, err := json.Marshal(map[string]any{"tokens": map[string]any{
 				"access_token": "cli-acc", "refresh_token": "cli-rt", "account_id": "acct-cli",
 			}})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := os.MkdirAll(filepath.Dir(cliPath), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -172,6 +170,7 @@ func TestRefreshWaitsForAllWritableSourceLocks(t *testing.T) {
 			}
 		}},
 		{"keyring to file", true, func(t *testing.T, f *codexFixture, mgr *TokenManager, _ string) {
+			t.Helper()
 			if err := mgr.Save(context.Background(), f.creds("rt-keyring", -time.Minute), false); err != nil {
 				t.Fatal(err)
 			}
@@ -201,24 +200,24 @@ func TestRefreshWaitsForAllWritableSourceLocks(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, _, err := mgr.ForceRefresh(ctx, "", "")
-				done <- err
+				_, _, refreshErr := mgr.ForceRefresh(ctx, "", "")
+				done <- refreshErr
 			}()
 			select {
-			case err := <-done:
+			case refreshErr := <-done:
 				unlock()
-				t.Fatalf("ForceRefresh finished (%v) while another writer held the source locks", err)
+				t.Fatalf("ForceRefresh finished (%v) while another writer held the source locks", refreshErr)
 			case <-time.After(200 * time.Millisecond):
 			}
 
 			// While locked, the writer moves credentials to the insecure file.
 			_ = f.keyring.Delete(keyringService, keyringAccount) // may already be absent
-			if err := writeCredentialsFile(mgr.FilePath(), f.creds("rt-file", -time.Minute)); err != nil {
+			if err = writeCredentialsFile(mgr.FilePath(), f.creds("rt-file", -time.Minute)); err != nil {
 				t.Fatal(err)
 			}
 			unlock()
 
-			if err := <-done; err != nil {
+			if err = <-done; err != nil {
 				t.Fatalf("ForceRefresh after source switch: %v", err)
 			}
 			got, _, err := readAuthFile(mgr.FilePath())
@@ -236,12 +235,18 @@ func TestRefreshWaitsForAllWritableSourceLocks(t *testing.T) {
 }
 
 func fileEncodingSize(c Credentials) int {
-	raw, _ := json.MarshalIndent(c, "", "  ")
+	raw, err := json.MarshalIndent(c, "", "  ") //nolint:gosec // test helper measures Credentials JSON size
+	if err != nil {
+		panic(err)
+	}
 	return len(raw) + 1
 }
 
 func keyringEncodingSize(c Credentials) int {
-	raw, _ := json.Marshal(c)
+	raw, err := json.Marshal(c) //nolint:gosec // test helper measures Credentials JSON size
+	if err != nil {
+		panic(err)
+	}
 	return len(raw)
 }
 
@@ -389,9 +394,7 @@ func TestMultiManagerConcurrentRefreshOneTimeTokens(t *testing.T) {
 			errs := make(chan error, 64)
 			for i, mgr := range managers {
 				for j := range 8 {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
+					wg.Go(func() {
 						var err error
 						if (i+j)%2 == 0 {
 							_, _, err = mgr.AccessToken(ctx)
@@ -401,7 +404,7 @@ func TestMultiManagerConcurrentRefreshOneTimeTokens(t *testing.T) {
 						if err != nil {
 							errs <- err
 						}
-					}()
+					})
 				}
 			}
 			wg.Wait()
@@ -447,7 +450,7 @@ func TestEnvAuthFileOverrideSource(t *testing.T) {
 	if keys := mgr.writableLockKeys(); len(keys) != 1 || keys[0] != fileLockKey(envPath) {
 		t.Fatalf("writable lock keys = %q, want only the env file", keys)
 	}
-	if _, _, err := mgr.AccessToken(ctx); err != nil {
+	if _, _, err = mgr.AccessToken(ctx); err != nil {
 		t.Fatalf("AccessToken from env file: %v", err)
 	}
 	got, _, err := readAuthFile(envPath)
@@ -460,7 +463,7 @@ func TestEnvAuthFileOverrideSource(t *testing.T) {
 
 	// A missing override is an error, never a silent fallback to the keyring.
 	t.Setenv(EnvAuthFileVar, filepath.Join(t.TempDir(), "missing.json"))
-	if _, _, err := mgr.AccessToken(ctx); err == nil || !strings.Contains(err.Error(), EnvAuthFileVar) {
+	if _, _, err = mgr.AccessToken(ctx); err == nil || !strings.Contains(err.Error(), EnvAuthFileVar) {
 		t.Fatalf("AccessToken with missing override err = %v", err)
 	}
 }

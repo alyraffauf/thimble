@@ -14,13 +14,14 @@ import (
 	"strings"
 	"testing"
 
+	"pgregory.net/rapid"
+
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/llm"
 	"github.com/alyraffauf/thimble/internal/metrics"
 	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
-	"pgregory.net/rapid"
 )
 
 type scriptedProvider struct {
@@ -65,27 +66,35 @@ type fakeTangledService struct {
 func (f *fakeTangledService) ViewRepo(context.Context, string) (*tangledclient.RepoView, error) {
 	return &tangledclient.RepoView{RepoDID: "did:plc:repo"}, nil
 }
+
 func (f *fakeTangledService) ViewPullRequest(context.Context, string, string) (*tangledclient.TicketDetailView, error) {
 	return &tangledclient.TicketDetailView{Rkey: "pr1"}, nil
 }
+
 func (f *fakeTangledService) DiffPullRequest(context.Context, string, string) (*tangledclient.PullDiffView, error) {
 	return &tangledclient.PullDiffView{Rkey: "pr1", Patch: "+hello"}, nil
 }
+
 func (f *fakeTangledService) ListIssues(context.Context, string, tangledclient.ListItemsOptions) (*tangledclient.TicketListView, error) {
 	return &tangledclient.TicketListView{}, nil
 }
+
 func (f *fakeTangledService) ViewIssue(context.Context, string, string) (*tangledclient.TicketDetailView, error) {
 	return &tangledclient.TicketDetailView{}, nil
 }
+
 func (f *fakeTangledService) ListPipelines(context.Context, string, int) (*tangledclient.PipelineListView, error) {
 	return &tangledclient.PipelineListView{}, nil
 }
+
 func (f *fakeTangledService) ViewPipeline(context.Context, string, string) (*spindle.Pipeline, error) {
 	return &spindle.Pipeline{}, nil
 }
+
 func (f *fakeTangledService) PipelineStatus(context.Context, string) (*tangledclient.PipelineStatusView, error) {
 	return &tangledclient.PipelineStatusView{}, nil
 }
+
 func (f *fakeTangledService) CollectPipelineLogs(context.Context, string, string, spindle.LogCollectionOptions) (*spindle.LogCollectionResult, error) {
 	return &spindle.LogCollectionResult{}, nil
 }
@@ -119,9 +128,9 @@ func (f *fakeTangledService) CommentOnPullRequest(_ context.Context, repoRef, rk
 	}, nil
 }
 
-func scrapeMetricsText(m *metrics.Metrics) string {
+func scrapeMetricsText(ctx context.Context, m *metrics.Metrics) string {
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", http.NoBody)
 	m.Handler().ServeHTTP(rec, req)
 	return rec.Body.String()
 }
@@ -137,14 +146,14 @@ func scrapeMetricsText(m *metrics.Metrics) string {
 func TestRunnerRunReviewPropertySuite(t *testing.T) {
 	wsDir := t.TempDir()
 	// Create a small readable file and a large ~30KB file so 4 reads in one turn overflow the 96KB per-turn budget.
-	if err := os.WriteFile(filepath.Join(wsDir, "small.go"), []byte("package demo\nfunc Foo() {}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsDir, "small.go"), []byte("package demo\nfunc Foo() {}\n"), 0o600); err != nil {
 		t.Fatalf("write small.go: %v", err)
 	}
 	var bigBuf strings.Builder
-	for i := 0; i < 290; i++ {
+	for i := range 290 {
 		fmt.Fprintf(&bigBuf, "// line %03d %s\n", i+1, strings.Repeat("a", 95))
 	}
-	if err := os.WriteFile(filepath.Join(wsDir, "big.go"), []byte(bigBuf.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsDir, "big.go"), []byte(bigBuf.String()), 0o600); err != nil {
 		t.Fatalf("write big.go: %v", err)
 	}
 
@@ -204,7 +213,7 @@ func TestRunnerRunReviewPropertySuite(t *testing.T) {
 		}
 		if triggerBudgetOverflow {
 			// 5 reads of ~30KB big.go => exceeds maxTurnToolResultBytes (96KB).
-			for i := 0; i < 5; i++ {
+			for range 5 {
 				turn1Blocks = append(turn1Blocks, llm.ContentBlock{
 					Type:  llm.BlockToolUse,
 					ID:    nextID(),
@@ -358,7 +367,7 @@ func TestRunnerRunReviewPropertySuite(t *testing.T) {
 		}
 
 		// 2. Check unknown tool metric label invariant & never leaking raw unknown tool name.
-		metricsText := scrapeMetricsText(m)
+		metricsText := scrapeMetricsText(ctx, m)
 		if strings.Contains(metricsText, unknownName) {
 			rt.Fatalf("untrusted unknown tool name %q leaked into Prometheus metrics:\n%s", unknownName, metricsText)
 		}
@@ -524,11 +533,11 @@ func TestRunReviewRejectsOversizedPromptBeforeProvider(t *testing.T) {
 func TestRunReviewRequestsStayWithinEncodedLimits(t *testing.T) {
 	wsDir := t.TempDir()
 	var heavy strings.Builder
-	for i := 0; i < maxReadFileLines; i++ {
+	for range maxReadFileLines {
 		heavy.WriteString(strings.Repeat("<&>\x01", 30))
 		heavy.WriteString("\n")
 	}
-	if err := os.WriteFile(filepath.Join(wsDir, "heavy.txt"), []byte(heavy.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsDir, "heavy.txt"), []byte(heavy.String()), 0o600); err != nil {
 		t.Fatalf("write heavy.txt: %v", err)
 	}
 
@@ -536,10 +545,10 @@ func TestRunReviewRequestsStayWithinEncodedLimits(t *testing.T) {
 		nTurns := rapid.IntRange(1, 6).Draw(rt, "turns")
 		var turns []llm.ChatResponse
 		id := 0
-		for turn := 0; turn < nTurns; turn++ {
+		for range nTurns {
 			calls := rapid.IntRange(1, 5).Draw(rt, "calls")
 			var blocks []llm.ContentBlock
-			for c := 0; c < calls; c++ {
+			for range calls {
 				id++
 				start := rapid.IntRange(1, maxReadFileLines).Draw(rt, "start_line")
 				blocks = append(blocks, llm.ContentBlock{

@@ -7,9 +7,10 @@ import (
 	"io"
 	"text/tabwriter"
 
+	"github.com/spf13/cobra"
+
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
-	"github.com/spf13/cobra"
 )
 
 type authLoginOutput struct {
@@ -47,13 +48,14 @@ type errWriter struct {
 	err error
 }
 
-func (ew *errWriter) writeln(a ...any) {
+func (ew *errWriter) writeln(line string) {
 	if ew.err != nil {
 		return
 	}
-	_, ew.err = fmt.Fprintln(ew.w, a...)
+	_, ew.err = fmt.Fprintln(ew.w, line)
 }
 
+//nolint:forbidigo // variadic fmt.Fprintf wrapper
 func (ew *errWriter) writef(format string, a ...any) {
 	if ew.err != nil {
 		return
@@ -61,6 +63,7 @@ func (ew *errWriter) writef(format string, a ...any) {
 	_, ew.err = fmt.Fprintf(ew.w, format, a...)
 }
 
+//nolint:forbidigo // generic type constraint for typed CLI command output
 func outputCommand[T any](cmd *cobra.Command, data T, human func(T) error) error {
 	if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
 		return writeJSON(cmd.OutOrStdout(), data)
@@ -68,6 +71,7 @@ func outputCommand[T any](cmd *cobra.Command, data T, human func(T) error) error
 	return human(data)
 }
 
+//nolint:forbidigo // JSON serialization boundary for typed CLI output structs
 func writeJSON(w io.Writer, value any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)

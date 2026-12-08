@@ -32,7 +32,7 @@ func HasEnvAppPassword() bool {
 // or THIMBLE_APP_PASSWORD (in that precedence order).
 func ResolveEnvAppPassword() (string, error) {
 	if path := strings.TrimSpace(os.Getenv(EnvAppPasswordFileVar)); path != "" {
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(path) //nolint:gosec // reads password file explicitly configured via THIMBLE_APP_PASSWORD_FILE
 		if err != nil {
 			return "", fmt.Errorf("read %s %q: %w", EnvAppPasswordFileVar, path, err)
 		}

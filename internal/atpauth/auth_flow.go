@@ -10,10 +10,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 // ErrOAuthStateMismatch is returned when an OAuth callback's state parameter
@@ -90,7 +91,7 @@ func (a *OAuthAttempt) finishOnce(ctx context.Context, query url.Values) error {
 
 	// Validate required scopes strictly in memory BEFORE writing to persistent
 	// storage so a rejected login can never wipe a previously working session.
-	if err := checkOAuthScopes(Account{DID: did, Handle: handle}, session.Scopes); err != nil {
+	if err = checkOAuthScopes(Account{DID: did, Handle: handle}, session.Scopes); err != nil {
 		return err
 	}
 
@@ -253,9 +254,9 @@ func (m *SessionManager) CurrentDID(ctx context.Context) (syntax.DID, error) {
 		return did, nil
 	}
 	if account.Method == AuthMethodOAuth {
-		session, err := m.resumeOAuthSessionReadOnly(ctx, account, source)
-		if err != nil {
-			return "", err
+		session, resumeErr := m.resumeOAuthSessionReadOnly(ctx, account, source)
+		if resumeErr != nil {
+			return "", resumeErr
 		}
 		return session.Data.AccountDID, nil
 	}
@@ -330,9 +331,9 @@ func (m *SessionManager) AccessToken(ctx context.Context) (string, error) {
 	defer unlock()
 
 	if account.Method == AuthMethodOAuth {
-		session, err := m.resumeOAuthSessionLocked(ctx, account, source, true)
-		if err != nil {
-			return "", fmt.Errorf("resume OAuth session: %w", err)
+		session, resumeErr := m.resumeOAuthSessionLocked(ctx, account, source, true)
+		if resumeErr != nil {
+			return "", fmt.Errorf("resume OAuth session: %w", resumeErr)
 		}
 		token, _ := session.GetHostAccessData()
 		if token == "" {
@@ -538,6 +539,7 @@ func (m *SessionManager) storedSessionStatus(ctx context.Context) (Status, error
 			}, fmt.Errorf("OAuth client identity does not match the stored session; run \"thimble auth login\" once to persist it: %w", getErr)
 		case indigoRefreshExpired:
 			state = SessionStatusExpired
+		case indigoRefreshOther:
 		}
 	}
 	return Status{
@@ -667,7 +669,13 @@ func (m *SessionManager) resumeOAuthSessionLocked(
 
 func (m *SessionManager) oauthStore(source sessionSource) oauth.ClientAuthStore {
 	if source == sessionSourceInsecureFile {
+		if m.insecureStore == nil {
+			return nil
+		}
 		return m.insecureStore
+	}
+	if m.store == nil {
+		return nil
 	}
 	return m.store
 }

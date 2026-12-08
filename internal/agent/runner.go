@@ -111,18 +111,37 @@ func NewRunner(opts RunnerOptions) (*Runner, error) {
 	}, nil
 }
 
-// RunReview runs a bounded multi-turn tool-calling review session against the
-// checked-out workspace and returns the ReviewResult expected by daemon.Daemon.
-func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult, error) {
+type reviewSession struct {
+	runner        *Runner
+	req           ReviewRequest
+	sub           *submissionState
+	agentName     string
+	resolvedModel string
+	sessionID     string
+	resumed       bool
+	messages      []llm.Message
+	systemPrompt  string
+	maxTurns      int
+	maxTokens     int
+	toolDefs      []llm.ToolDef
+	toolMap       map[string]ToolHandler
+	submitTool    Tool
+	totalUsage    llm.Usage
+	stopReason    string
+	nudged        bool
+	wrappingUp    bool
+	turnsUsed     int
+}
+
+func (r *Runner) newReviewSession(ctx context.Context, req ReviewRequest) (*reviewSession, *localToolbox, error) {
 	if req.BuildPrompt == nil {
-		return ReviewResult{}, errors.New("BuildPrompt callback is required")
+		return nil, nil, errors.New("BuildPrompt callback is required")
 	}
 
 	localBox, err := newLocalToolbox(req.WorkspaceDir, req.BaseOID, req.HeadOID)
 	if err != nil {
-		return ReviewResult{}, fmt.Errorf("init local review tools: %w", err)
+		return nil, nil, fmt.Errorf("init local review tools: %w", err)
 	}
-	defer func() { _ = localBox.Close() }()
 	localTools := localBox.tools()
 
 	agentName := "thimble/" + r.provider.Name()
@@ -168,274 +187,286 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 		UpdateSummaryRkey: req.UpdateSummaryRkey,
 	}
 
-	resolvedModel := r.cfg.Model
+	s := &reviewSession{
+		runner:        r,
+		req:           req,
+		sub:           sub,
+		agentName:     agentName,
+		resolvedModel: r.cfg.Model,
+		systemPrompt:  r.buildSystemPrompt(),
+		maxTurns:      r.cfg.MaxTurns,
+		maxTokens:     r.cfg.MaxTokens,
+		stopReason:    llm.StopMaxTurns,
+	}
+	if s.maxTurns < 1 {
+		s.maxTurns = 24
+	}
+	if s.maxTokens < 256 {
+		s.maxTokens = 8192
+	}
+
 	browseBox := newTangledBrowseToolbox(r.tangled, sessionCtx)
 	submitBox := newTangledSubmitToolbox(r.tangled, sessionCtx, sub, func() string {
-		return resolvedModel
+		return s.resolvedModel
 	})
 
 	allTools := make([]Tool, 0, len(localTools)+10)
 	allTools = append(allTools, localTools...)
 	allTools = append(allTools, browseBox.tools()...)
-	submitTool := submitBox.tool()
-	allTools = append(allTools, submitTool)
+	s.submitTool = submitBox.tool()
+	allTools = append(allTools, s.submitTool)
 
-	toolDefs := make([]llm.ToolDef, 0, len(allTools))
-	toolMap := make(map[string]ToolHandler, len(allTools))
+	s.toolDefs = make([]llm.ToolDef, 0, len(allTools))
+	s.toolMap = make(map[string]ToolHandler, len(allTools))
 	for _, t := range allTools {
-		toolDefs = append(toolDefs, t.Def)
-		toolMap[t.Def.Name] = t.Handler
+		s.toolDefs = append(s.toolDefs, t.Def)
+		s.toolMap[t.Def.Name] = t.Handler
 	}
 
-	sessionID, messages, resumed := r.loadOrStartSession(ctx, req.ResumeSessionID)
-	promptText := req.BuildPrompt(resumed)
-	messages = append(messages, llm.Message{
+	s.sessionID, s.messages, s.resumed = r.loadOrStartSession(ctx, req.ResumeSessionID)
+	promptText := req.BuildPrompt(s.resumed)
+	s.messages = append(s.messages, llm.Message{
 		Role:    llm.RoleUser,
 		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: promptText}},
 	})
+	return s, localBox, nil
+}
 
-	systemPrompt := r.buildSystemPrompt()
-	maxTurns := r.cfg.MaxTurns
-	if maxTurns < 1 {
-		maxTurns = 24
+func (s *reviewSession) buildResult() ReviewResult {
+	return ReviewResult{
+		SessionID:       s.sessionID,
+		Resumed:         s.resumed,
+		StopReason:      s.stopReason,
+		Provider:        s.runner.provider.Name(),
+		Turns:           s.turnsUsed,
+		Usage:           s.totalUsage,
+		MetricsRecorded: s.runner.metrics != nil,
+		Metadata: SessionMetadata{
+			AgentName: s.agentName,
+			ModelID:   s.resolvedModel,
+		},
+		PostedComments: s.sub.receipts(),
+		PostedFindings: s.sub.findings,
 	}
-	maxTokens := r.cfg.MaxTokens
-	if maxTokens < 256 {
-		maxTokens = 8192
-	}
+}
 
+// persist saves the transcript unless the caller opted out. When a save was
+// attempted but did not persist this run's history, the session ID is cleared
+// so the daemon never records a dangling or stale resume pointer (it overwrites
+// pr_sessions with whatever SessionID we return).
+//
+//nolint:contextcheck // CleanupContext intentionally supplies a detached shutdown-budget context when the review context is cancelled
+func (s *reviewSession) persist(ctx context.Context) {
+	if s.req.SkipConversationSave {
+		return
+	}
 	var (
-		totalUsage llm.Usage
-		stopReason = llm.StopMaxTurns
-		nudged     bool
-		wrappingUp bool
-		turnsUsed  int
+		saveCtx    context.Context
+		cancelSave context.CancelFunc
 	)
-
-	buildResult := func() ReviewResult {
-		return ReviewResult{
-			SessionID:       sessionID,
-			Resumed:         resumed,
-			StopReason:      stopReason,
-			Provider:        r.provider.Name(),
-			Turns:           turnsUsed,
-			Usage:           totalUsage,
-			MetricsRecorded: r.metrics != nil,
-			Metadata: SessionMetadata{
-				AgentName: agentName,
-				ModelID:   resolvedModel,
-			},
-			PostedComments: sub.receipts(),
-			PostedFindings: sub.findings,
-		}
+	if s.req.CleanupContext != nil {
+		saveCtx, cancelSave = s.req.CleanupContext(saveSessionTimeout)
+	} else {
+		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), saveSessionTimeout)
 	}
+	defer cancelSave()
+	saved := s.runner.saveSession(saveCtx, s.sessionID, s.req.TicketURI, s.messages)
+	if !saved {
+		s.sessionID = ""
+	}
+}
 
-	// persistSession saves the transcript unless the caller opted out. When a
-	// save was attempted but did not persist this run's history, the session
-	// ID is cleared so the daemon never records a dangling or stale resume
-	// pointer (it overwrites pr_sessions with whatever SessionID we return).
-	persistSession := func() {
-		if req.SkipConversationSave {
-			return
-		}
-		newSaveCtx := req.CleanupContext
-		if newSaveCtx == nil {
-			newSaveCtx = func(timeout time.Duration) (context.Context, context.CancelFunc) {
-				return context.WithTimeout(context.Background(), timeout)
+// failTurn handles a turn that cannot complete. If comment_on_pull_request
+// already succeeded on an earlier turn, it preserves the receipt and returns
+// success so replay never posts a duplicate review.
+func (s *reviewSession) failTurn(ctx context.Context, err error) (ReviewResult, error) {
+	if s.sub.status == submissionPosted {
+		s.runner.logger.Warn("agent turn failed after comment was already posted; completing review to avoid duplicate posts",
+			"turn", s.turnsUsed,
+			"provider", s.runner.provider.Name(),
+			"comments_posted", len(s.sub.receipts()),
+			"err", err,
+		)
+		s.persist(ctx)
+		return s.buildResult(), nil
+	}
+	if s.sub.status == submissionAmbiguous {
+		s.persist(ctx)
+		return s.buildResult(), fmt.Errorf("%w: %w", ErrSubmissionAmbiguous, s.sub.ambiguous)
+	}
+	return s.buildResult(), fmt.Errorf("agent turn %d (%s): %w", s.turnsUsed, s.runner.provider.Name(), err)
+}
+
+func (s *reviewSession) executeToolUses(
+	ctx context.Context,
+	turnToolMap map[string]ToolHandler,
+	toolUses []llm.ContentBlock,
+) ([]llm.ContentBlock, bool, ReviewResult, error) {
+	results := make([]llm.ContentBlock, 0, len(toolUses))
+	turnResultBytes := 0
+	for idx, call := range toolUses {
+		if ctx.Err() != nil {
+			if s.sub.status == submissionPosted {
+				s.runner.logger.Warn("review context cancelled after comment was already posted; completing review to avoid duplicate posts",
+					"comments_posted", len(s.sub.receipts()),
+					"err", ctx.Err(),
+				)
+				s.persist(ctx)
+				return nil, true, s.buildResult(), nil
 			}
+			if s.sub.status == submissionAmbiguous {
+				s.persist(ctx)
+				return nil, true, s.buildResult(), fmt.Errorf("%w: %w", ErrSubmissionAmbiguous, s.sub.ambiguous)
+			}
+			return nil, true, s.buildResult(), ctx.Err()
 		}
-		saveCtx, cancelSave := newSaveCtx(saveSessionTimeout)
-		saved := r.saveSession(saveCtx, sessionID, req.TicketURI, messages)
-		cancelSave()
-		if !saved {
-			sessionID = ""
+
+		metricToolName := "unknown"
+		if _, known := turnToolMap[call.Name]; known {
+			metricToolName = call.Name
+		}
+
+		if idx >= maxToolCallsPerTurn {
+			s.runner.metrics.IncToolCall(metricToolName, false)
+			results = append(results, llm.ContentBlock{
+				Type:      llm.BlockToolResult,
+				ToolUseID: call.ID,
+				IsError:   true,
+				Content:   fmt.Sprintf("Error: too many tool calls in a single turn (max %d)", maxToolCallsPerTurn),
+			})
+			continue
+		}
+
+		block := s.runToolCall(ctx, turnToolMap, call, &turnResultBytes)
+		s.runner.metrics.IncToolCall(metricToolName, !block.IsError)
+		results = append(results, block)
+
+		if s.sub.status == submissionAmbiguous {
+			break
 		}
 	}
 
-	// failTurn handles a turn that cannot complete. If comment_on_pull_request
-	// already succeeded on an earlier turn, it preserves the receipt and
-	// returns success so replay never posts a duplicate review.
-	failTurn := func(err error) (ReviewResult, error) {
-		if sub.status == submissionPosted {
-			r.logger.Warn("agent turn failed after comment was already posted; completing review to avoid duplicate posts",
-				"turn", turnsUsed,
-				"provider", r.provider.Name(),
-				"comments_posted", len(sub.receipts()),
-				"err", err,
-			)
-			persistSession()
-			return buildResult(), nil
-		}
-		if sub.status == submissionAmbiguous {
-			persistSession()
-			return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
-		}
-		return buildResult(), fmt.Errorf("agent turn %d (%s): %w", turnsUsed, r.provider.Name(), err)
+	if s.sub.status == submissionAmbiguous {
+		s.persist(ctx)
+		return nil, true, s.buildResult(), fmt.Errorf("%w: %w", ErrSubmissionAmbiguous, s.sub.ambiguous)
 	}
+	return results, false, ReviewResult{}, nil
+}
+
+func (s *reviewSession) runToolCall(
+	ctx context.Context,
+	turnToolMap map[string]ToolHandler,
+	call llm.ContentBlock,
+	turnResultBytes *int,
+) llm.ContentBlock {
+	out, toolErr := executeValidatedTool(ctx, turnToolMap, call)
+	block := llm.ContentBlock{
+		Type:      llm.BlockToolResult,
+		ToolUseID: call.ID,
+		Content:   out,
+	}
+	if toolErr != nil {
+		block.IsError = true
+		block.Content = "Error: " + toolErr.Error()
+		s.runner.logger.Debug("agent tool returned error",
+			"tool", call.Name,
+			"err", toolErr,
+		)
+	} else if call.Name != "comment_on_pull_request" {
+		// Budget by JSON-encoded size: escapes for control characters, <>&,
+		// and invalid UTF-8 can inflate raw bytes up to 6x on the wire.
+		remaining := maxTurnToolResultBytes - *turnResultBytes
+		if remaining < minTurnToolResultClipBytes {
+			block.IsError = true
+			block.Content = "Error: per-turn tool result byte budget exceeded; call fewer or narrower tools per turn"
+		} else if jsonStringLen(block.Content) > remaining {
+			block.Content = clipStringToJSONBudget(block.Content, remaining, turnBudgetNotice)
+		}
+	}
+	*turnResultBytes += jsonStringLen(block.Content)
+	return block
+}
+
+// RunReview runs a bounded multi-turn tool-calling review session against the
+// checked-out workspace and returns the ReviewResult expected by daemon.Daemon.
+func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult, error) {
+	s, localBox, err := r.newReviewSession(ctx, req)
+	if err != nil {
+		return ReviewResult{}, err
+	}
+	defer func() { _ = localBox.Close() }()
 
 	for turn := 0; ; turn++ {
-		if turn >= maxTurns {
+		if turn >= s.maxTurns {
 			// The exploration budget is spent. If nothing has been posted
 			// yet, allow a few extra turns that can only post the review,
 			// so the work done so far reaches the pull request instead of
 			// being discarded.
-			if sub.status != submissionNone || turn >= maxTurns+wrapUpTurns {
+			if s.sub.status != submissionNone || turn >= s.maxTurns+wrapUpTurns {
 				break
 			}
-			if !wrappingUp {
-				wrappingUp = true
-				messages = appendUserText(messages, wrapUpText)
+			if !s.wrappingUp {
+				s.wrappingUp = true
+				s.messages = appendUserText(s.messages, wrapUpText)
 			}
 		}
-		turnsUsed = turn + 1
-		turnTools, turnToolMap := toolDefs, toolMap
-		if wrappingUp {
-			turnTools = []llm.ToolDef{submitTool.Def}
-			turnToolMap = map[string]ToolHandler{submitTool.Def.Name: submitTool.Handler}
+		s.turnsUsed = turn + 1
+		turnTools, turnToolMap := s.toolDefs, s.toolMap
+		if s.wrappingUp {
+			turnTools = []llm.ToolDef{s.submitTool.Def}
+			turnToolMap = map[string]ToolHandler{s.submitTool.Def.Name: s.submitTool.Handler}
 		}
-		reqMessages, err := boundMessagesForRequest(messages, maxRequestHistoryBytes)
+		reqMessages, err := boundMessagesForRequest(s.messages, maxRequestHistoryBytes)
 		if err != nil {
-			return failTurn(err)
+			return s.failTurn(ctx, err)
 		}
 		chatStart := time.Now()
 		resp, err := r.provider.Chat(ctx, llm.ChatRequest{
 			Model:           r.cfg.Model,
-			System:          systemPrompt,
+			System:          s.systemPrompt,
 			Messages:        reqMessages,
 			Tools:           turnTools,
-			MaxTokens:       maxTokens,
-			SessionID:       sessionID,
+			MaxTokens:       s.maxTokens,
+			SessionID:       s.sessionID,
 			ReasoningEffort: r.cfg.ReasoningEffort,
 		})
 		if err != nil {
-			r.metrics.ObserveLLMRequest(r.provider.Name(), resolvedModel, time.Since(chatStart), false)
-			return failTurn(err)
+			r.metrics.ObserveLLMRequest(r.provider.Name(), s.resolvedModel, time.Since(chatStart), false)
+			return s.failTurn(ctx, err)
 		}
 
-		if strings.TrimSpace(resp.Model) != "" {
-			resolvedModel = strings.TrimSpace(resp.Model)
-		}
-		r.metrics.ObserveLLMRequest(r.provider.Name(), resolvedModel, time.Since(chatStart), true)
-		r.metrics.AddLLMTokens(
-			r.provider.Name(),
-			resolvedModel,
-			resp.Usage.InputTokens,
-			resp.Usage.OutputTokens,
-			resp.Usage.CacheReadTokens,
-			resp.Usage.CacheCreateTokens,
-		)
-
-		totalUsage.InputTokens += resp.Usage.InputTokens
-		totalUsage.OutputTokens += resp.Usage.OutputTokens
-		totalUsage.CacheReadTokens += resp.Usage.CacheReadTokens
-		totalUsage.CacheCreateTokens += resp.Usage.CacheCreateTokens
+		s.recordChatResponse(resp, time.Since(chatStart))
 
 		// Preserve incomplete max_tokens outcomes BEFORE dispatching tool calls so
 		// truncated tool calls are never executed.
 		if resp.StopReason == llm.StopMaxTokens {
-			stopReason = llm.StopMaxTokens
+			s.stopReason = llm.StopMaxTokens
 			break
 		}
 
 		if len(resp.Content) > 0 {
-			messages = append(messages, llm.Message{
+			s.messages = append(s.messages, llm.Message{
 				Role:    llm.RoleAssistant,
 				Content: resp.Content,
 			})
 		}
 
-		var toolUses []llm.ContentBlock
-		for _, block := range resp.Content {
-			if block.Type == llm.BlockToolUse {
-				toolUses = append(toolUses, block)
-			}
-		}
-
+		toolUses := extractToolUses(resp.Content)
 		if len(toolUses) > 0 {
-			results := make([]llm.ContentBlock, 0, len(toolUses))
-			turnResultBytes := 0
-			for idx, call := range toolUses {
-				if ctx.Err() != nil {
-					if sub.status == submissionPosted {
-						r.logger.Warn("review context cancelled after comment was already posted; completing review to avoid duplicate posts",
-							"comments_posted", len(sub.receipts()),
-							"err", ctx.Err(),
-						)
-						persistSession()
-						return buildResult(), nil
-					}
-					if sub.status == submissionAmbiguous {
-						persistSession()
-						return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
-					}
-					return buildResult(), ctx.Err()
-				}
-
-				metricToolName := "unknown"
-				if _, known := turnToolMap[call.Name]; known {
-					metricToolName = call.Name
-				}
-
-				if idx >= maxToolCallsPerTurn {
-					r.metrics.IncToolCall(metricToolName, false)
-					results = append(results, llm.ContentBlock{
-						Type:      llm.BlockToolResult,
-						ToolUseID: call.ID,
-						IsError:   true,
-						Content:   fmt.Sprintf("Error: too many tool calls in a single turn (max %d)", maxToolCallsPerTurn),
-					})
-					continue
-				}
-
-				out, toolErr := executeValidatedTool(ctx, turnToolMap, call)
-				block := llm.ContentBlock{
-					Type:      llm.BlockToolResult,
-					ToolUseID: call.ID,
-					Content:   out,
-				}
-				if toolErr != nil {
-					block.IsError = true
-					block.Content = "Error: " + toolErr.Error()
-					r.logger.Debug("agent tool returned error",
-						"tool", call.Name,
-						"err", toolErr,
-					)
-				} else if call.Name != "comment_on_pull_request" {
-					// Budget by JSON-encoded size: escapes for control
-					// characters, <>&, and invalid UTF-8 can inflate raw
-					// bytes up to 6x on the wire.
-					remaining := maxTurnToolResultBytes - turnResultBytes
-					if remaining < minTurnToolResultClipBytes {
-						block.IsError = true
-						block.Content = "Error: per-turn tool result byte budget exceeded; call fewer or narrower tools per turn"
-					} else if jsonStringLen(block.Content) > remaining {
-						block.Content = clipStringToJSONBudget(block.Content, remaining, turnBudgetNotice)
-					}
-				}
-				r.metrics.IncToolCall(metricToolName, !block.IsError)
-				turnResultBytes += jsonStringLen(block.Content)
-				results = append(results, block)
-
-				if sub.status == submissionAmbiguous {
-					break
-				}
+			results, stopped, stopRes, stopErr := s.executeToolUses(ctx, turnToolMap, toolUses)
+			if stopped {
+				return stopRes, stopErr
 			}
-
-			if sub.status == submissionAmbiguous {
-				persistSession()
-				return buildResult(), fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
-			}
-
-			messages = append(messages, llm.Message{
+			s.messages = append(s.messages, llm.Message{
 				Role:    llm.RoleUser,
 				Content: results,
 			})
 			continue
 		}
 
-		if sub.status == submissionNone && !nudged && turn+1 < maxTurns {
-			nudged = true
-			messages = append(messages, llm.Message{
+		if s.sub.status == submissionNone && !s.nudged && turn+1 < s.maxTurns {
+			s.nudged = true
+			s.messages = append(s.messages, llm.Message{
 				Role: llm.RoleUser,
 				Content: []llm.ContentBlock{{
 					Type: llm.BlockText,
@@ -445,37 +476,66 @@ func (r *Runner) RunReview(ctx context.Context, req ReviewRequest) (ReviewResult
 			continue
 		}
 
-		stopReason = llm.StopEndTurn
+		s.stopReason = llm.StopEndTurn
 		break
 	}
 
-	persistSession()
+	s.persist(ctx)
 
 	r.logger.Info("review loop finished",
 		"provider", r.provider.Name(),
-		"model", resolvedModel,
-		"turns", turnsUsed,
-		"wrapped_up", wrappingUp,
-		"resumed", resumed,
-		"input_tokens", totalUsage.InputTokens,
-		"output_tokens", totalUsage.OutputTokens,
-		"cache_read_tokens", totalUsage.CacheReadTokens,
-		"cache_create_tokens", totalUsage.CacheCreateTokens,
-		"stop_reason", stopReason,
+		"model", s.resolvedModel,
+		"turns", s.turnsUsed,
+		"wrapped_up", s.wrappingUp,
+		"resumed", s.resumed,
+		"input_tokens", s.totalUsage.InputTokens,
+		"output_tokens", s.totalUsage.OutputTokens,
+		"cache_read_tokens", s.totalUsage.CacheReadTokens,
+		"cache_create_tokens", s.totalUsage.CacheCreateTokens,
+		"stop_reason", s.stopReason,
 	)
 
-	res := buildResult()
-	switch sub.status {
+	res := s.buildResult()
+	switch s.sub.status {
 	case submissionPosted:
 		return res, nil
 	case submissionAmbiguous:
-		return res, fmt.Errorf("%w: %v", ErrSubmissionAmbiguous, sub.ambiguous)
-	default:
-		return res, &NoSubmissionError{
-			StopReason: stopReason,
-			Turns:      turnsUsed,
+		return res, fmt.Errorf("%w: %w", ErrSubmissionAmbiguous, s.sub.ambiguous)
+	case submissionNone:
+	}
+	return res, &NoSubmissionError{
+		StopReason: s.stopReason,
+		Turns:      s.turnsUsed,
+	}
+}
+
+func (s *reviewSession) recordChatResponse(resp llm.ChatResponse, elapsed time.Duration) {
+	if strings.TrimSpace(resp.Model) != "" {
+		s.resolvedModel = strings.TrimSpace(resp.Model)
+	}
+	s.runner.metrics.ObserveLLMRequest(s.runner.provider.Name(), s.resolvedModel, elapsed, true)
+	s.runner.metrics.AddLLMTokens(
+		s.runner.provider.Name(),
+		s.resolvedModel,
+		resp.Usage.InputTokens,
+		resp.Usage.OutputTokens,
+		resp.Usage.CacheReadTokens,
+		resp.Usage.CacheCreateTokens,
+	)
+	s.totalUsage.InputTokens += resp.Usage.InputTokens
+	s.totalUsage.OutputTokens += resp.Usage.OutputTokens
+	s.totalUsage.CacheReadTokens += resp.Usage.CacheReadTokens
+	s.totalUsage.CacheCreateTokens += resp.Usage.CacheCreateTokens
+}
+
+func extractToolUses(blocks []llm.ContentBlock) []llm.ContentBlock {
+	var toolUses []llm.ContentBlock
+	for _, block := range blocks {
+		if block.Type == llm.BlockToolUse {
+			toolUses = append(toolUses, block)
 		}
 	}
+	return toolUses
 }
 
 func (r *Runner) buildSystemPrompt() string {
@@ -505,7 +565,7 @@ func executeValidatedTool(ctx context.Context, toolMap map[string]ToolHandler, c
 	if len(input) == 0 {
 		input = json.RawMessage(`{}`)
 	}
-	var obj map[string]any
+	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(input, &obj); err != nil || obj == nil {
 		return "", errors.New("malformed tool call: arguments must be a valid JSON object")
 	}

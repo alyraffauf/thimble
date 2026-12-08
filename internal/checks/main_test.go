@@ -1,9 +1,11 @@
 package checks
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -35,15 +37,19 @@ func runProbe(args []string) {
 		}
 		fmt.Printf("%s=ok\n", op)
 	}
+	//nolint:gosec // sandbox probe intentionally reads test-supplied allowed path
 	_, err := os.ReadFile(allowed)
 	report("read-allowed", err)
+	//nolint:gosec // sandbox probe intentionally attempts to read forbidden test path
 	_, err = os.ReadFile(secret)
 	report("read-secret", err)
-	report("write-readonly", os.WriteFile(roDir+"/new", []byte("x"), 0o600))
-	report("write-home", os.WriteFile(home+"/new", []byte("x"), 0o600))
-	conn, err := net.Dial("tcp", addr)
+	//nolint:gosec // sandbox probe intentionally attempts to write read-only test dir
+	report("write-readonly", os.WriteFile(filepath.Join(roDir, "new"), []byte("x"), 0o600))
+	//nolint:gosec // sandbox probe intentionally writes test scratch home
+	report("write-home", os.WriteFile(filepath.Join(home, "new"), []byte("x"), 0o600))
+	conn, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", addr)
 	if err == nil {
-		conn.Close()
+		_ = conn.Close()
 	}
 	report("connect", err)
 }

@@ -120,13 +120,14 @@ func (m *storeModel) failEvent(eventKey string, cause error, now time.Time) bool
 func (m *storeModel) requeuePending(now time.Time) int64 {
 	var count int64
 	for k, ev := range m.events {
-		if ev.Status == EventStatusPending {
-			ev.Status = EventStatusFailed
-			ev.Error = "interrupted by daemon restart"
-			ev.UpdatedAt = now
-			m.events[k] = ev
-			count++
+		if ev.Status != EventStatusPending {
+			continue
 		}
+		ev.Status = EventStatusFailed
+		ev.Error = "interrupted by daemon restart"
+		ev.UpdatedAt = now
+		m.events[k] = ev
+		count++
 	}
 	return count
 }
@@ -194,6 +195,8 @@ const (
 
 func (o completeOutcome) wantErr() error {
 	switch o {
+	case completeOK:
+		return nil
 	case completeNotPending:
 		return ErrEventNotPending
 	case completeTicketMismatch:
@@ -369,23 +372,24 @@ type storeMachine struct {
 	reopenCount int
 }
 
-func (sm *storeMachine) init(t *rapid.T, testingT *testing.T) {
-	sm.testingT = testingT
+func (sm *storeMachine) init(t *testing.T, rt *rapid.T) {
+	t.Helper()
+	sm.testingT = t
 	sm.profile = rapid.SampledFrom([]storeSwarmProfile{
 		swarmStoreMixed,
 		swarmStoreEventsAndAtomicity,
 		swarmStoreRetentionHeavy,
 		swarmStoreReopenHeavy,
-	}).Draw(t, "swarmProfile")
+	}).Draw(rt, "swarmProfile")
 
 	sm.clock = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	sm.model = newStoreModel()
 
-	nStreams := rapid.IntRange(1, 3).Draw(t, "nStreams")
-	nEvents := rapid.IntRange(2, 5).Draw(t, "nEvents")
-	nTickets := rapid.IntRange(2, 5).Draw(t, "nTickets")
-	nSessions := rapid.IntRange(2, 5).Draw(t, "nSessions")
-	nRepos := rapid.IntRange(2, 4).Draw(t, "nRepos")
+	nStreams := rapid.IntRange(1, 3).Draw(rt, "nStreams")
+	nEvents := rapid.IntRange(2, 5).Draw(rt, "nEvents")
+	nTickets := rapid.IntRange(2, 5).Draw(rt, "nTickets")
+	nSessions := rapid.IntRange(2, 5).Draw(rt, "nSessions")
+	nRepos := rapid.IntRange(2, 4).Draw(rt, "nRepos")
 
 	sm.streams = make([]string, nStreams)
 	for i := range nStreams {
@@ -413,12 +417,12 @@ func (sm *storeMachine) init(t *rapid.T, testingT *testing.T) {
 	}
 
 	if sm.profile == swarmStoreReopenHeavy {
-		dir := filepath.Join(testingT.TempDir(), "nested-store-dir")
+		dir := filepath.Join(t.TempDir(), "nested-store-dir")
 		sm.dbPath = filepath.Join(dir, "thimble.db")
-		sm.openStore(t, true)
+		sm.openStore(rt, true)
 	} else {
 		sm.dbPath = ":memory:"
-		sm.openStore(t, false)
+		sm.openStore(rt, false)
 	}
 }
 
@@ -918,7 +922,7 @@ func (sm *storeMachine) verifyAll(t *rapid.T) {
 	if err != nil {
 		t.Fatalf("query processed_events: %v", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	seen := 0
 	for rows.Next() {
 		var key, evType, ticketURI, status, errMsg, updatedAtRaw string
@@ -949,7 +953,7 @@ func TestStoreStateMachine(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		sm := &storeMachine{}
-		sm.init(rt, t)
+		sm.init(t, rt)
 		defer sm.cleanup()
 		rt.Repeat(rapid.StateMachineActions(sm))
 		sm.verifyAll(rt)
@@ -963,7 +967,7 @@ func TestStoreCursorMonotonicityAndOverflowProperty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(:memory:): %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	iter := 0
 	rapid.Check(t, func(rt *rapid.T) {
@@ -1061,7 +1065,7 @@ func FuzzStoreParsingAndRoundTrip(f *testing.F) {
 				}
 				for _, delta := range []time.Duration{time.Nanosecond, time.Microsecond, time.Second} {
 					later := formatTimestamp(ts.Add(delta))
-					if ts.Add(delta).UTC().Year() <= 9999 && !(stored < later) {
+					if ts.Add(delta).UTC().Year() <= 9999 && (stored >= later) {
 						t.Fatalf("fixed-width timestamps not lexically ordered: %q !< %q", stored, later)
 					}
 				}
@@ -1096,7 +1100,7 @@ func FuzzStoreParsingAndRoundTrip(f *testing.F) {
 				gotRepo.Slug, gotRepo.Visibility, gotRepo.Name, wantSlug, wantVis, name)
 		}
 
-		if err := s.SetTicketBodyCommand(ctx, "at://fuzz/pull/1", cmdSig, cid); err != nil {
+		if err = s.SetTicketBodyCommand(ctx, "at://fuzz/pull/1", cmdSig, cid); err != nil {
 			t.Fatalf("SetTicketBodyCommand: %v", err)
 		}
 		gotCmd, gotCID, err := s.GetTicketBodyCommand(ctx, "at://fuzz/pull/1")
@@ -1107,7 +1111,7 @@ func FuzzStoreParsingAndRoundTrip(f *testing.F) {
 			t.Fatalf("GetTicketBodyCommand = (%q, %q), want (%q, %q)", gotCmd, gotCID, cmdSig, cid)
 		}
 
-		if err := s.UpsertAgentConversation(ctx, AgentConversation{
+		if err = s.UpsertAgentConversation(ctx, AgentConversation{
 			SessionID:    "sess-fuzz",
 			TicketURI:    "at://fuzz/pull/1",
 			Provider:     "openai",

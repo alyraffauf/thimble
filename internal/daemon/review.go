@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/checks"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
@@ -16,7 +18,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
 	"github.com/alyraffauf/thimble/internal/workspace"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 type jobOutcome int
@@ -67,7 +68,7 @@ func (d *Daemon) enqueueJob(ctx, jobCtx context.Context, job reviewJob, batch *c
 	if !d.sched.admit(jobCtx, d, job, batch) {
 		d.metrics.IncReviewQueueRejected()
 		// Mark the claim failed so the retried (or replayed) event can re-claim it.
-		d.failEvent(job.EventKey, errQueueFull)
+		d.failEvent(ctx, job.EventKey, errQueueFull)
 		d.logger.Warn("review queue full after claim; waiting for capacity",
 			"ticket_uri", job.TicketURI,
 			"event_key", job.EventKey,
@@ -80,29 +81,29 @@ func (d *Daemon) enqueueJob(ctx, jobCtx context.Context, job reviewJob, batch *c
 // processQueuedJob runs one dequeued job. markStarted releases the job's
 // outstanding queue slot; it is called right after the global review slot is
 // acquired and (via defer) on every early-return or panic path.
-func (d *Daemon) processQueuedJob(item queuedJob, markStarted func()) {
+func (d *Daemon) processQueuedJob(ctx context.Context, item queuedJob, markStarted func()) {
 	defer d.sched.workerDone()
 	aborted := false
 	defer func() {
-		d.sched.finishBatchUnit(d, item.batchEntry, aborted)
+		d.sched.finishBatchUnit(ctx, d, item.batchEntry, aborted)
 	}()
 	defer markStarted()
 
 	job := item.job
-	if d.draining.Load() || item.ctx.Err() != nil {
+	if d.draining.Load() || ctx.Err() != nil {
 		aborted = true
-		d.failEvent(job.EventKey, context.Canceled)
+		d.failEvent(ctx, job.EventKey, context.Canceled)
 		return
 	}
 
 	// Acquire the cross-process PR file lock before consuming a global review
 	// worker slot so contention with a manual `thimble review` does not starve
 	// unrelated PRs. Hold the PR lock through the final SQLite commit.
-	unlockPR, err := acquirePRFileLock(item.ctx, d.prLockDir(), job.TicketURI)
+	unlockPR, err := acquirePRFileLock(ctx, d.prLockDir(), job.TicketURI)
 	if err != nil {
-		aborted = item.ctx.Err() != nil || d.draining.Load()
+		aborted = ctx.Err() != nil || d.draining.Load()
 		d.logger.Error("failed to acquire PR lock", "ticket_uri", job.TicketURI, "event_key", job.EventKey, "err", err)
-		d.failEvent(job.EventKey, err)
+		d.failEvent(ctx, job.EventKey, err)
 		return
 	}
 	defer unlockPR()
@@ -115,19 +116,19 @@ func (d *Daemon) processQueuedJob(item queuedJob, markStarted func()) {
 			d.metrics.DecReviewsInFlight()
 			<-d.sched.sem
 		}()
-	case <-item.ctx.Done():
+	case <-ctx.Done():
 		aborted = true
-		d.failEvent(job.EventKey, item.ctx.Err())
+		d.failEvent(ctx, job.EventKey, ctx.Err())
 		return
 	}
 
-	if d.draining.Load() || item.ctx.Err() != nil {
+	if d.draining.Load() || ctx.Err() != nil {
 		aborted = true
-		d.failEvent(job.EventKey, context.Canceled)
+		d.failEvent(ctx, job.EventKey, context.Canceled)
 		return
 	}
 
-	runCtx, cancel := context.WithTimeout(item.ctx, d.cfg.Daemon.ReviewTimeout)
+	runCtx, cancel := context.WithTimeout(ctx, d.cfg.Daemon.ReviewTimeout)
 	defer cancel()
 
 	d.logger.Info("starting PR review",
@@ -138,7 +139,7 @@ func (d *Daemon) processQueuedJob(item queuedJob, markStarted func()) {
 
 	outcome, err := d.executeAndPersistLocked(runCtx, job, true)
 	if err != nil {
-		aborted = item.ctx.Err() != nil || d.draining.Load()
+		aborted = ctx.Err() != nil || d.draining.Load()
 		d.logger.Error("PR review failed",
 			"ticket_uri", job.TicketURI,
 			"event_key", job.EventKey,
@@ -171,7 +172,7 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 	res, err := d.executeJob(ctx, job)
 	if err != nil {
 		if persistEvent {
-			d.failEvent(job.EventKey, err)
+			d.failEvent(ctx, job.EventKey, err)
 		}
 		d.metrics.ObserveReview(trigger, "error", time.Since(start))
 		return outcomeSkipped, err
@@ -179,7 +180,7 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 
 	// SQLite finalization runs after the review context may have expired, so
 	// it uses a cleanup context bounded by the shared shutdown deadline.
-	persistCtx, cancelPersist := d.cleanupContext(cleanupTimeout)
+	persistCtx, cancelPersist := d.cleanupContext(ctx, cleanupTimeout)
 	defer cancelPersist()
 
 	switch res.outcome {
@@ -197,7 +198,7 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 				res.pause.ticketRkey,
 				res.pause.paused,
 			); err != nil {
-				d.failEvent(job.EventKey, err)
+				d.failEvent(ctx, job.EventKey, err)
 				d.metrics.ObserveReview(trigger, "error", time.Since(start))
 				return outcomeSkipped, fmt.Errorf("persist pause state and complete event: %w", err)
 			}
@@ -227,7 +228,7 @@ func (d *Daemon) executeAndPersistLocked(ctx context.Context, job reviewJob, per
 	case outcomeSkipped, outcomeCompleted:
 		if persistEvent {
 			if err := d.store.CompleteEventWithSession(persistCtx, job.EventKey, res.session); err != nil {
-				d.failEvent(job.EventKey, err)
+				d.failEvent(ctx, job.EventKey, err)
 				d.metrics.ObserveReview(trigger, "error", time.Since(start))
 				return outcomeSkipped, fmt.Errorf("persist review state and mark event completed: %w", err)
 			}
@@ -259,7 +260,7 @@ func jobTriggerLabel(job reviewJob) string {
 func (d *Daemon) deliverPauseConfirmation(ctx context.Context, p *pauseAction) {
 	const maxAttempts = 2
 	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := range maxAttempts {
 		_, err := d.tangled.CommentOnPullRequest(ctx, p.repoTarget, p.ticketRkey, p.confirmMsg, p.opts)
 		if err == nil {
 			d.metrics.IncCommentPosted("pause_confirmation")
@@ -287,113 +288,28 @@ func (d *Daemon) deliverPauseConfirmation(ctx context.Context, p *pauseAction) {
 }
 
 func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, error) {
-	view, err := d.tangled.GetTicketView(ctx, job.TicketURI)
+	view, skip, err := d.fetchAndValidateTicketForJob(ctx, job)
 	if err != nil {
-		if errors.Is(err, tangledclient.ErrRecordNotFound) {
-			d.logger.Info("skipping job for deleted ticket", "ticket_uri", job.TicketURI)
-			return jobResult{outcome: outcomeSkipped}, nil
-		}
-		return jobResult{}, fmt.Errorf("fetch ticket view: %w", err)
+		return jobResult{}, err
 	}
-	if view == nil || view.Repo == nil || view.Repo.Owner == nil {
-		d.logger.Warn("skipping ticket missing repository metadata", "ticket_uri", job.TicketURI)
+	if skip {
 		return jobResult{outcome: outcomeSkipped}, nil
-	}
-
-	// Re-check live target branch and open state before executing automatic work
-	// so queued triggers on closed/merged PRs do not publish stale reviews.
-	if !job.Manual && (job.Trigger == scope.TriggerNewPR || job.Trigger == scope.TriggerNewPatch) {
-		if view.TargetBranch == nil || strings.TrimSpace(*view.TargetBranch) == "" {
-			d.logger.Info("skipping automatic trigger for ticket without target branch", "ticket_uri", job.TicketURI)
-			return jobResult{outcome: outcomeSkipped}, nil
-		}
-		if view.State != nil && *view.State != "open" {
-			d.logger.Info("skipping automatic trigger for non-open PR",
-				"ticket_uri", job.TicketURI,
-				"state", *view.State,
-			)
-			return jobResult{outcome: outcomeSkipped}, nil
-		}
 	}
 
 	repoTarget := formatRepoTarget(view.Repo)
 
 	// Revalidate queued mention commands against live records before execution.
 	if job.Trigger == scope.TriggerMention {
-		if strings.TrimSpace(job.TriggerCommentURI) != "" {
-			active, rerr := d.revalidateCommentCommand(ctx, &job, view)
-			if rerr != nil {
-				return jobResult{}, fmt.Errorf("revalidate comment command: %w", rerr)
-			}
-			if !active {
-				d.logger.Info("skipping superseded or unauthorized @mention comment command",
-					"ticket_uri", job.TicketURI,
-					"comment_uri", job.TriggerCommentURI,
-					"command", job.MentionCommand,
-				)
-				return jobResult{outcome: outcomeSkipped}, nil
-			}
-		} else {
-			active, rerr := d.revalidateTicketBodyCommand(ctx, &job, view)
-			if rerr != nil {
-				return jobResult{}, fmt.Errorf("revalidate ticket body command: %w", rerr)
-			}
-			if !active {
-				d.logger.Info("skipping superseded or unauthorized @mention ticket command",
-					"ticket_uri", job.TicketURI,
-					"command", job.MentionCommand,
-				)
-				return jobResult{outcome: outcomeSkipped}, nil
-			}
-		}
-
-		switch job.MentionCommand {
-		case scope.CommandPause, scope.CommandResume:
-			paused := job.MentionCommand == scope.CommandPause
-			msg := "Resumed automatic reviews on this PR."
-			if paused {
-				msg = "Paused automatic reviews on this PR. Mention me with `resume` to re-enable, or `review` to run a review on demand."
-			}
-			return jobResult{
-				outcome: outcomePaused,
-				pause: &pauseAction{
-					ticketURI:  job.TicketURI,
-					repoDID:    view.Repo.Did,
-					ticketRkey: job.TicketRkey,
-					repoTarget: repoTarget,
-					paused:     paused,
-					command:    job.MentionCommand,
-					confirmMsg: msg,
-					opts: tangledclient.CommentOptions{
-						ExpectedRepoDID: view.Repo.Did,
-						TicketURI:       view.Uri,
-						TicketCID:       view.Cid,
-						ReplyToURI:      strings.TrimSpace(job.TriggerCommentURI),
-						ReplyToCID:      strings.TrimSpace(job.TriggerCommentCID),
-						CreateRkey:      job.CreateRkey,
-					},
-				},
-			}, nil
-		case scope.CommandReview, scope.CommandWalkthrough:
-		default:
-			d.logger.Debug("ignoring unrecognized mention command",
-				"ticket_uri", job.TicketURI,
-				"command", job.MentionCommand,
-			)
-			return jobResult{outcome: outcomeSkipped}, nil
+		handled, mentionRes, merr := d.handleMentionJob(ctx, &job, view, repoTarget)
+		if merr != nil || handled {
+			return mentionRes, merr
 		}
 	}
 
-	var prevSession store.PRSession
-	saved, serr := d.store.GetPRSession(ctx, job.TicketURI)
-	switch {
-	case serr == nil:
-		prevSession = saved
-	case errors.Is(serr, store.ErrNotFound):
-	default:
-		return jobResult{}, fmt.Errorf("load PR session: %w", serr)
+	prevSession, err := d.loadPRSession(ctx, job.TicketURI)
+	if err != nil {
+		return jobResult{}, err
 	}
-
 	if !job.Manual &&
 		(job.Trigger == scope.TriggerNewPR || job.Trigger == scope.TriggerNewPatch) &&
 		prevSession.Paused {
@@ -416,6 +332,187 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		return jobResult{outcome: outcomeSkipped}, nil
 	}
 
+	wsReq, prepared, skipHead, cleanupWorkspace, err := d.prepareJobWorkspace(ctx, job, view, patchInfo, prevSession)
+	if err != nil {
+		return jobResult{}, err
+	}
+	if skipHead {
+		return jobResult{outcome: outcomeSkipped}, nil
+	}
+	defer cleanupWorkspace()
+
+	runnerKey := d.reviewRunnerKey()
+	resumeID := resolveResumeSessionID(d.cfg.Agent.ResumeSessions, job, prevSession, runnerKey, prepared.Dir)
+	triggerActor := d.resolveTriggerActorHandle(ctx, job.TriggerActor)
+
+	diffBaseURL := reviewDiffBaseURL(d.cfg.Tangled.GitHost, repoTarget, job.TicketRkey, patchRound, roundKnown)
+	title, body := ticketText(view)
+	linkedIssues := d.collectLinkedIssues(ctx, title, body, repoTarget, job.TicketURI, job.TicketRkey)
+	failingCI := d.collectFailingCI(ctx, repoTarget, prepared.HeadOID, wsReq.SourceBranch, wsReq.TargetBranch)
+	staticAnalysis := d.runStaticAnalysis(ctx, job, prepared)
+
+	reviewReq := buildReviewRequest(job, view, prepared, prevSession, repoTarget, resumeID, diffBaseURL)
+	reviewReq.CleanupContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
+		return d.cleanupContext(ctx, timeout)
+	}
+	reviewReq.BuildPrompt = d.makeReviewPromptBuilder(ctx, promptBuildContext{
+		job:             job,
+		view:            view,
+		wsReq:           wsReq,
+		patchInfo:       patchInfo,
+		prepared:        prepared,
+		prevSession:     prevSession,
+		repoTarget:      repoTarget,
+		diffBaseURL:     diffBaseURL,
+		title:           title,
+		body:            body,
+		triggerActor:    triggerActor,
+		linkedIssues:    linkedIssues,
+		failingCI:       failingCI,
+		staticAnalysis:  staticAnalysis,
+		skipWalkthrough: reviewReq.SkipWalkthrough,
+		updatingSummary: reviewReq.UpdateSummaryRkey != "",
+	})
+
+	res, err := d.runner.RunReview(ctx, reviewReq)
+	d.recordReviewSessionMetrics(res)
+	if err != nil {
+		return jobResult{}, fmt.Errorf("run review: %w", err)
+	}
+	if len(res.PostedComments) == 0 {
+		return jobResult{}, fmt.Errorf("review finished without posting a comment: %w", agent.ErrNoSubmission)
+	}
+
+	d.recordPostedComments(job, staticAnalysis, res)
+
+	return jobResult{
+		outcome: outcomeCompleted,
+		session: buildPRSession(job, view.Repo.Did, prepared, prevSession, res, runnerKey),
+	}, nil
+}
+
+func (d *Daemon) fetchAndValidateTicketForJob(ctx context.Context, job reviewJob) (*tangled.TrackDefs_TicketViewDetailed, bool, error) {
+	view, err := d.tangled.GetTicketView(ctx, job.TicketURI)
+	if err != nil {
+		if errors.Is(err, tangledclient.ErrRecordNotFound) {
+			d.logger.Info("skipping job for deleted ticket", "ticket_uri", job.TicketURI)
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("fetch ticket view: %w", err)
+	}
+	if view == nil || view.Repo == nil || view.Repo.Owner == nil {
+		d.logger.Warn("skipping ticket missing repository metadata", "ticket_uri", job.TicketURI)
+		return nil, true, nil
+	}
+
+	// Re-check live target branch and open state before executing automatic work
+	// so queued triggers on closed/merged PRs do not publish stale reviews.
+	if !job.Manual && (job.Trigger == scope.TriggerNewPR || job.Trigger == scope.TriggerNewPatch) {
+		if view.TargetBranch == nil || strings.TrimSpace(*view.TargetBranch) == "" {
+			d.logger.Info("skipping automatic trigger for ticket without target branch", "ticket_uri", job.TicketURI)
+			return nil, true, nil
+		}
+		if view.State != nil && *view.State != "open" {
+			d.logger.Info("skipping automatic trigger for non-open PR",
+				"ticket_uri", job.TicketURI,
+				"state", *view.State,
+			)
+			return nil, true, nil
+		}
+	}
+	return view, false, nil
+}
+
+func (d *Daemon) handleMentionJob(
+	ctx context.Context,
+	job *reviewJob,
+	view *tangled.TrackDefs_TicketViewDetailed,
+	repoTarget string,
+) (bool, jobResult, error) {
+	if strings.TrimSpace(job.TriggerCommentURI) != "" {
+		active, rerr := d.revalidateCommentCommand(ctx, job, view)
+		if rerr != nil {
+			return false, jobResult{}, fmt.Errorf("revalidate comment command: %w", rerr)
+		}
+		if !active {
+			d.logger.Info("skipping superseded or unauthorized @mention comment command",
+				"ticket_uri", job.TicketURI,
+				"comment_uri", job.TriggerCommentURI,
+				"command", job.MentionCommand,
+			)
+			return true, jobResult{outcome: outcomeSkipped}, nil
+		}
+	} else {
+		active, rerr := d.revalidateTicketBodyCommand(ctx, job, view)
+		if rerr != nil {
+			return false, jobResult{}, fmt.Errorf("revalidate ticket body command: %w", rerr)
+		}
+		if !active {
+			d.logger.Info("skipping superseded or unauthorized @mention ticket command",
+				"ticket_uri", job.TicketURI,
+				"command", job.MentionCommand,
+			)
+			return true, jobResult{outcome: outcomeSkipped}, nil
+		}
+	}
+
+	switch job.MentionCommand {
+	case scope.CommandPause, scope.CommandResume:
+		paused := job.MentionCommand == scope.CommandPause
+		msg := "Resumed automatic reviews on this PR."
+		if paused {
+			msg = "Paused automatic reviews on this PR. Mention me with `resume` to re-enable, or `review` to run a review on demand."
+		}
+		return true, jobResult{
+			outcome: outcomePaused,
+			pause: &pauseAction{
+				ticketURI:  job.TicketURI,
+				repoDID:    view.Repo.Did,
+				ticketRkey: job.TicketRkey,
+				repoTarget: repoTarget,
+				paused:     paused,
+				command:    job.MentionCommand,
+				confirmMsg: msg,
+				opts: tangledclient.CommentOptions{
+					ExpectedRepoDID: view.Repo.Did,
+					TicketURI:       view.Uri,
+					TicketCID:       view.Cid,
+					ReplyToURI:      strings.TrimSpace(job.TriggerCommentURI),
+					ReplyToCID:      strings.TrimSpace(job.TriggerCommentCID),
+					CreateRkey:      job.CreateRkey,
+				},
+			},
+		}, nil
+	case scope.CommandReview, scope.CommandWalkthrough:
+		return false, jobResult{}, nil
+	case scope.CommandNone:
+	}
+	d.logger.Debug("ignoring unrecognized mention command",
+		"ticket_uri", job.TicketURI,
+		"command", job.MentionCommand,
+	)
+	return true, jobResult{outcome: outcomeSkipped}, nil
+}
+
+func (d *Daemon) loadPRSession(ctx context.Context, ticketURI string) (store.PRSession, error) {
+	saved, err := d.store.GetPRSession(ctx, ticketURI)
+	switch {
+	case err == nil:
+		return saved, nil
+	case errors.Is(err, store.ErrNotFound):
+		return store.PRSession{}, nil
+	default:
+		return store.PRSession{}, fmt.Errorf("load PR session: %w", err)
+	}
+}
+
+func (d *Daemon) prepareJobWorkspace(
+	ctx context.Context,
+	job reviewJob,
+	view *tangled.TrackDefs_TicketViewDetailed,
+	patchInfo tangledclient.PatchInfo,
+	prevSession store.PRSession,
+) (workspace.Request, workspace.Prepared, bool, func(), error) {
 	targetCloneURL := d.repoCloneURL(view.Repo.Did, view.Repo.Owner.Handle, view.Repo.Slug)
 	sourceCloneURL := ""
 	if repo := forkSourceRepo(view, patchInfo.Patch); repo != "" {
@@ -432,24 +529,24 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 			"ticket_uri", job.TicketURI,
 			"head_oid", wsReq.HeadOID,
 		)
-		return jobResult{outcome: outcomeSkipped}, nil
+		return wsReq, workspace.Prepared{}, true, func() {}, nil
 	}
 
 	prepStart := time.Now()
 	prepared, err := d.workspace.Prepare(ctx, wsReq)
 	d.metrics.ObserveWorkspacePrepare(time.Since(prepStart), err == nil)
 	if err != nil {
-		return jobResult{}, fmt.Errorf("prepare workspace: %w", err)
+		return wsReq, workspace.Prepared{}, false, func() {}, fmt.Errorf("prepare workspace: %w", err)
 	}
+
 	releaseActiveDir := d.sched.markActiveDir(prepared.Dir)
-	defer releaseActiveDir()
-	if d.worktreeCleaner != nil {
-		repoDID := view.Repo.Did
-		ticketRkey := job.TicketRkey
-		defer func() {
+	repoDID := view.Repo.Did
+	ticketRkey := job.TicketRkey
+	cleanup := func() {
+		if d.worktreeCleaner != nil {
 			// Cleanup outlives review cancellation but shares the daemon's
 			// shutdown deadline instead of stacking a fresh timeout.
-			cleanCtx, cancelClean := d.cleanupContext(cleanupTimeout)
+			cleanCtx, cancelClean := d.cleanupContext(ctx, cleanupTimeout)
 			defer cancelClean()
 			if cerr := d.worktreeCleaner.RemoveWorktree(cleanCtx, repoDID, ticketRkey); cerr != nil {
 				d.logger.Warn("remove completed PR worktree failed",
@@ -458,11 +555,13 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 					"err", cerr,
 				)
 			}
-		}()
+		}
+		releaseActiveDir()
 	}
 
 	if wsReq.HeadOID != "" && !strings.EqualFold(strings.TrimSpace(prepared.HeadOID), strings.TrimSpace(wsReq.HeadOID)) {
-		return jobResult{}, fmt.Errorf("prepared workspace head %q does not match requested patch head %q", prepared.HeadOID, wsReq.HeadOID)
+		cleanup()
+		return wsReq, workspace.Prepared{}, false, func() {}, fmt.Errorf("prepared workspace head %q does not match requested patch head %q", prepared.HeadOID, wsReq.HeadOID)
 	}
 	if prepared.RepoConfigError != "" {
 		d.logger.Warn("ignoring invalid .thimble.toml on base commit",
@@ -476,39 +575,54 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 			"warnings", prepared.RepoPolicyWarnings,
 		)
 	}
+	return wsReq, prepared, false, cleanup, nil
+}
 
-	runnerKey := d.reviewRunnerKey()
-	resumeID := ""
-	if d.cfg.Agent.ResumeSessions &&
+func resolveResumeSessionID(resumeEnabled bool, job reviewJob, prevSession store.PRSession, runnerKey, workspaceDir string) string {
+	if resumeEnabled &&
 		job.MentionCommand != scope.CommandReview &&
 		prevSession.RunnerKey == runnerKey &&
-		prevSession.WorkspacePath == prepared.Dir &&
+		prevSession.WorkspacePath == workspaceDir &&
 		prevSession.SessionID != "" {
-		resumeID = prevSession.SessionID
+		return prevSession.SessionID
 	}
+	return ""
+}
 
-	triggerActor := job.TriggerActor
-	if triggerActor != "" {
-		if _, handle, err := d.tangled.ResolveAccount(ctx, triggerActor); err == nil && handle != "" {
-			triggerActor = handle
-		}
+func (d *Daemon) resolveTriggerActorHandle(ctx context.Context, triggerActor string) string {
+	if triggerActor == "" {
+		return ""
 	}
+	if _, handle, err := d.tangled.ResolveAccount(ctx, triggerActor); err == nil && handle != "" {
+		return handle
+	}
+	return triggerActor
+}
 
-	diffBaseURL := reviewDiffBaseURL(d.cfg.Tangled.GitHost, repoTarget, job.TicketRkey, patchRound, roundKnown)
-	title, body := ticketText(view)
-	linkedIssues := d.collectLinkedIssues(ctx, title, body, repoTarget, job.TicketURI, job.TicketRkey)
-	failingCI := d.collectFailingCI(ctx, repoTarget, prepared.HeadOID, wsReq.SourceBranch, wsReq.TargetBranch)
+type promptBuildContext struct {
+	job             reviewJob
+	view            *tangled.TrackDefs_TicketViewDetailed
+	wsReq           workspace.Request
+	patchInfo       tangledclient.PatchInfo
+	prepared        workspace.Prepared
+	prevSession     store.PRSession
+	repoTarget      string
+	diffBaseURL     string
+	title           string
+	body            string
+	triggerActor    string
+	linkedIssues    []prompt.LinkedIssueContext
+	failingCI       []prompt.FailingWorkflowContext
+	staticAnalysis  checks.Report
+	skipWalkthrough bool
+	updatingSummary bool
+}
 
-	staticAnalysis := d.runStaticAnalysis(ctx, job, prepared)
-
-	reviewReq := buildReviewRequest(job, view, prepared, prevSession, repoTarget, resumeID, diffBaseURL)
-	reviewReq.CleanupContext = d.cleanupContext
-	skipWalkthrough := reviewReq.SkipWalkthrough
-	updatingSummary := reviewReq.UpdateSummaryRkey != ""
-	reviewReq.BuildPrompt = func(resumed bool) string {
+func (d *Daemon) makeReviewPromptBuilder(ctx context.Context, p promptBuildContext) func(bool) string {
+	return func(resumed bool) string {
 		var promptComments []prompt.Comment
 		if !resumed {
-			if priorComments, cerr := d.tangled.ListComments(ctx, job.TicketURI, 50); cerr == nil {
+			if priorComments, cerr := d.tangled.ListComments(ctx, p.job.TicketURI, 50); cerr == nil {
 				promptComments = make([]prompt.Comment, 0, len(priorComments))
 				for _, c := range priorComments {
 					promptComments = append(promptComments, prompt.Comment{
@@ -518,59 +632,51 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 					})
 				}
 			} else {
-				d.logger.Debug("failed to fetch prior PR comments for prompt", "ticket_uri", job.TicketURI, "err", cerr)
+				d.logger.Debug("failed to fetch prior PR comments for prompt", "ticket_uri", p.job.TicketURI, "err", cerr)
 			}
 		}
 		return prompt.Build(prompt.ReviewInput{
-			Trigger:              job.Trigger,
-			MentionCommand:       job.MentionCommand,
-			RepoTarget:           repoTarget,
-			RepoDID:              view.Repo.Did,
-			TicketRkey:           job.TicketRkey,
-			TicketURI:            job.TicketURI,
-			DiffBaseURL:          diffBaseURL,
-			Title:                title,
-			Body:                 body,
-			Author:               ticketAuthor(view),
-			TargetBranch:         wsReq.TargetBranch,
-			SourceRepo:           forkSourceRepo(view, patchInfo.Patch),
-			SourceBranch:         wsReq.SourceBranch,
-			WorkspaceDir:         prepared.Dir,
-			BaseOID:              prepared.BaseOID,
-			PolicyOID:            prepared.PolicyOID,
-			HeadOID:              prepared.HeadOID,
-			PreviousHeadOID:      prevSession.LastReviewedHeadOID,
-			DiffStat:             prepared.DiffStat,
-			DiffPatch:            prepared.DiffPatch,
-			DiffTruncated:        prepared.DiffTruncated,
-			InterdiffStat:        prepared.InterdiffStat,
-			InterdiffPatch:       prepared.InterdiffPatch,
-			InterdiffTruncated:   prepared.InterdiffTruncated,
-			InterdiffUnavailable: prepared.InterdiffUnavailable,
-			IgnoredFiles:         prepared.IgnoredFiles,
-			RepoInstructions:     prepared.RepoInstructions,
-			PathInstructions:     prepared.PathInstructions,
-			LinkedIssues:         linkedIssues,
-			FailingCI:            failingCI,
-			StaticAnalysis:       staticAnalysis,
-			SkipWalkthrough:      skipWalkthrough,
-			UpdatingSummary:      updatingSummary,
-			TriggerActor:         triggerActor,
+			Trigger:              p.job.Trigger,
+			MentionCommand:       p.job.MentionCommand,
+			RepoTarget:           p.repoTarget,
+			RepoDID:              p.view.Repo.Did,
+			TicketRkey:           p.job.TicketRkey,
+			TicketURI:            p.job.TicketURI,
+			DiffBaseURL:          p.diffBaseURL,
+			Title:                p.title,
+			Body:                 p.body,
+			Author:               ticketAuthor(p.view),
+			TargetBranch:         p.wsReq.TargetBranch,
+			SourceRepo:           forkSourceRepo(p.view, p.patchInfo.Patch),
+			SourceBranch:         p.wsReq.SourceBranch,
+			WorkspaceDir:         p.prepared.Dir,
+			BaseOID:              p.prepared.BaseOID,
+			PolicyOID:            p.prepared.PolicyOID,
+			HeadOID:              p.prepared.HeadOID,
+			PreviousHeadOID:      p.prevSession.LastReviewedHeadOID,
+			DiffStat:             p.prepared.DiffStat,
+			DiffPatch:            p.prepared.DiffPatch,
+			DiffTruncated:        p.prepared.DiffTruncated,
+			InterdiffStat:        p.prepared.InterdiffStat,
+			InterdiffPatch:       p.prepared.InterdiffPatch,
+			InterdiffTruncated:   p.prepared.InterdiffTruncated,
+			InterdiffUnavailable: p.prepared.InterdiffUnavailable,
+			IgnoredFiles:         p.prepared.IgnoredFiles,
+			RepoInstructions:     p.prepared.RepoInstructions,
+			PathInstructions:     p.prepared.PathInstructions,
+			LinkedIssues:         p.linkedIssues,
+			FailingCI:            p.failingCI,
+			StaticAnalysis:       p.staticAnalysis,
+			SkipWalkthrough:      p.skipWalkthrough,
+			UpdatingSummary:      p.updatingSummary,
+			TriggerActor:         p.triggerActor,
 			PriorComments:        promptComments,
 			ResumedSession:       resumed,
 		})
 	}
+}
 
-	res, err := d.runner.RunReview(ctx, reviewReq)
-	d.recordReviewSessionMetrics(res)
-	if err != nil {
-		return jobResult{}, fmt.Errorf("run review: %w", err)
-	}
-
-	if len(res.PostedComments) == 0 {
-		return jobResult{}, fmt.Errorf("review finished without posting a comment: %w", agent.ErrNoSubmission)
-	}
-
+func (d *Daemon) recordPostedComments(job reviewJob, staticAnalysis checks.Report, res agent.ReviewResult) {
 	uris := make([]string, 0, len(res.PostedComments))
 	for _, c := range res.PostedComments {
 		if c.Updated {
@@ -591,11 +697,6 @@ func (d *Daemon) executeJob(ctx context.Context, job reviewJob) (jobResult, erro
 		"resumed", res.Resumed,
 	)
 	d.recordStaticAnalysisUptake(job, staticAnalysis, res.PostedFindings)
-
-	return jobResult{
-		outcome: outcomeCompleted,
-		session: buildPRSession(job, view.Repo.Did, prepared, prevSession, res, runnerKey),
-	}, nil
 }
 
 // runStaticAnalysis runs the analyzers for full reviews. Walkthroughs skip
@@ -793,7 +894,7 @@ func (d *Daemon) reviewRunnerKey() string {
 
 const patchPageLimit = 50
 
-func (d *Daemon) resolveLatestPatch(ctx context.Context, job reviewJob) (info tangledclient.PatchInfo, round int, roundKnown bool, superseded bool, err error) {
+func (d *Daemon) resolveLatestPatch(ctx context.Context, job reviewJob) (info tangledclient.PatchInfo, round int, roundKnown, superseded bool, err error) {
 	if job.Patch != nil {
 		list, lerr := d.tangled.ListPatches(ctx, job.TicketURI, patchPageLimit)
 		if lerr != nil {
@@ -825,7 +926,7 @@ func (d *Daemon) resolveLatestPatch(ctx context.Context, job reviewJob) (info ta
 	if job.Trigger == scope.TriggerNewPR {
 		attempts = 4
 	}
-	for i := 0; i < attempts; i++ {
+	for i := range attempts {
 		list, lerr := d.tangled.ListPatches(ctx, job.TicketURI, patchPageLimit)
 		if lerr == nil && list != nil && len(list.Items) > 0 {
 			round, roundKnown = latestPatchRound(list)

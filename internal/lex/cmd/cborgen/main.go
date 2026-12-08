@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"os"
 
-	tangled "github.com/alyraffauf/thimble/internal/lex/tangled"
 	cbg "github.com/whyrusleeping/cbor-gen"
+
+	tangled "github.com/alyraffauf/thimble/internal/lex/tangled"
 )
 
 func main() {

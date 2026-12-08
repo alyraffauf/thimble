@@ -52,7 +52,7 @@ func (c *Client) Get(ctx context.Context, endpoint syntax.NSID, params map[strin
 }
 
 // Post calls the XRPC procedure endpoint with a JSON body and decodes the response into out.
-func (c *Client) Post(ctx context.Context, endpoint syntax.NSID, body any, out any) error {
+func (c *Client) Post(ctx context.Context, endpoint syntax.NSID, body, out any) error {
 	bodyJSON, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -62,7 +62,7 @@ func (c *Client) Post(ctx context.Context, endpoint syntax.NSID, body any, out a
 
 // LexDo implements lexutil.LexClient so generated lexicon helpers use the
 // strict bounded decoder.
-func (c *Client) LexDo(ctx context.Context, method, inputEncoding, endpoint string, params map[string]any, bodyData any, out any) error {
+func (c *Client) LexDo(ctx context.Context, method, inputEncoding, endpoint string, params map[string]any, bodyData, out any) error {
 	nsid, err := syntax.ParseNSID(endpoint)
 	if err != nil {
 		return err
@@ -73,9 +73,9 @@ func (c *Client) LexDo(ctx context.Context, method, inputEncoding, endpoint stri
 		if rr, ok := bodyData.(io.Reader); ok {
 			body = rr
 		} else {
-			encoded, err := json.Marshal(bodyData)
-			if err != nil {
-				return err
+			encoded, marshalErr := json.Marshal(bodyData)
+			if marshalErr != nil {
+				return marshalErr
 			}
 			body = bytes.NewReader(encoded)
 			if inputEncoding == "" {
@@ -90,9 +90,9 @@ func (c *Client) LexDo(ctx context.Context, method, inputEncoding, endpoint stri
 		req.Headers.Set("Content-Type", inputEncoding)
 	}
 	if params != nil {
-		qp, err := atclient.ParseParams(params)
-		if err != nil {
-			return err
+		qp, parseErr := atclient.ParseParams(params)
+		if parseErr != nil {
+			return parseErr
 		}
 		req.QueryParams = qp
 	}
@@ -106,7 +106,7 @@ func (c *Client) LexDo(ctx context.Context, method, inputEncoding, endpoint stri
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := ReadBounded(resp.Body, c.maxBytes())
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300

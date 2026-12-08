@@ -8,9 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"pgregory.net/rapid"
+
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
-	"pgregory.net/rapid"
 )
 
 // --- Shared small universe for rich set intersections ---
@@ -374,7 +375,7 @@ func TestPropResolveDifferentialOracle(t *testing.T) {
 			n := rapid.IntRange(0, 3).Draw(t, label+"_n")
 			raw := make([]string, 0, n+1)
 			want := make(map[string]struct{}, n)
-			for i := 0; i < n; i++ {
+			for i := range n {
 				did := genValidDIDForScope(t, fmt.Sprintf("%s_%d", label, i))
 				want[did] = struct{}{}
 				if rapid.Bool().Draw(t, fmt.Sprintf("%s_pad_%d", label, i)) {
@@ -555,7 +556,7 @@ func TestPropParseMentionCommandConstructiveAndAdversarial(t *testing.T) {
 		afterList := false // an indented line after a list continues its last item
 
 		nBlocks := rapid.IntRange(1, 6).Draw(t, "n_blocks")
-		for i := 0; i < nBlocks; i++ {
+		for i := range nBlocks {
 			kind := rapid.IntRange(0, 9).Draw(t, fmt.Sprintf("blk_%d", i))
 			word := rapid.SampledFrom(cmdKeys).Draw(t, fmt.Sprintf("word_%d", i))
 			directive := "@" + botHandle + " " + word
@@ -683,7 +684,7 @@ func TestPropExtractMentionsAndTextHandles(t *testing.T) {
 		// Structured facets.
 		nFacets := rapid.IntRange(0, 3).Draw(t, "n_facets")
 		var facets []*tangled.MarkupMarkdown_Mentions_Elem
-		for i := 0; i < nFacets; i++ {
+		for i := range nFacets {
 			switch rapid.IntRange(0, 2).Draw(t, fmt.Sprintf("facet_kind_%d", i)) {
 			case 0: // nil or record mention (ignored)
 				if rapid.Bool().Draw(t, fmt.Sprintf("nil_facet_%d", i)) {
@@ -714,7 +715,7 @@ func TestPropExtractMentionsAndTextHandles(t *testing.T) {
 		// Markdown prose with real mentions, code-hidden mentions, emails (ASCII + Unicode), and emoji boundaries.
 		var textParts []string
 		nParts := rapid.IntRange(1, 5).Draw(t, "n_parts")
-		for i := 0; i < nParts; i++ {
+		for i := range nParts {
 			switch rapid.IntRange(0, 5).Draw(t, fmt.Sprintf("part_%d", i)) {
 			case 0: // Plain mention with ASCII or Unicode non-identifier boundary (including 🐵 whose last UTF-8 byte is 0xB5!)
 				h := genPlainHandle(fmt.Sprintf("p_h_%d", i))

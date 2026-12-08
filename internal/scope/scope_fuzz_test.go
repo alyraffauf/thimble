@@ -37,7 +37,7 @@ func FuzzParseMentionCommand(f *testing.F) {
 		// than any backtick run in text MUST suppress all commands.
 		maxTicks := 0
 		cur := 0
-		for i := 0; i < len(text); i++ {
+		for i := range len(text) {
 			if text[i] == '`' {
 				cur++
 				if cur > maxTicks {
@@ -112,7 +112,7 @@ func FuzzExtractMentions(f *testing.F) {
 		// Fenced code suppression invariant.
 		maxTicks := 0
 		cur := 0
-		for i := 0; i < len(text); i++ {
+		for i := range len(text) {
 			if text[i] == '`' {
 				cur++
 				if cur > maxTicks {

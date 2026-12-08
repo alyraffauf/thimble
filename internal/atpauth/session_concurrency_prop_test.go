@@ -210,9 +210,7 @@ func TestSessionManagerConcurrencyAndDeadlockFreedom(t *testing.T) {
 
 		for w := range workers {
 			ops := opMatrix[w]
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for _, op := range ops {
 					switch op {
 					case 0:
@@ -267,7 +265,7 @@ func TestSessionManagerConcurrencyAndDeadlockFreedom(t *testing.T) {
 						}
 					}
 				}
-			}()
+			})
 		}
 
 		go func() {
@@ -521,7 +519,7 @@ func TestOAuthAttemptFinishConcurrencyIdempotency(t *testing.T) {
 		// Every valid caller MUST observe the exact same error value.
 		firstErr := validErrs[0]
 		for i := 1; i < len(validErrs); i++ {
-			if validErrs[i] != firstErr {
+			if !errors.Is(validErrs[i], firstErr) {
 				rt.Fatalf("valid caller %d got %v, caller 0 got %v", i, validErrs[i], firstErr)
 			}
 		}

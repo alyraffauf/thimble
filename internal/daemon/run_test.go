@@ -21,6 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/coder/websocket"
+
 	"github.com/alyraffauf/thimble/internal/agent"
 	"github.com/alyraffauf/thimble/internal/config"
 	"github.com/alyraffauf/thimble/internal/filelock"
@@ -30,8 +33,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/scope"
 	"github.com/alyraffauf/thimble/internal/store"
 	"github.com/alyraffauf/thimble/internal/tangledclient"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/coder/websocket"
 )
 
 // fakeJetstream serves Jetstream v2 JSON commit frames over a websocket. It
@@ -54,8 +55,8 @@ type fakeFrame struct {
 	raw []byte
 }
 
-func newFakeJetstream(t testing.TB) *fakeJetstream {
-	t.Helper()
+func newFakeJetstream(tb testing.TB) *fakeJetstream {
+	tb.Helper()
 	j := &fakeJetstream{
 		subs:  make(map[chan fakeFrame]struct{}),
 		conns: make(map[*websocket.Conn]struct{}),
@@ -63,7 +64,7 @@ func newFakeJetstream(t testing.TB) *fakeJetstream {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/xrpc/network.bsky.jetstream.subscribeEvents", j.serve)
 	j.srv = httptest.NewServer(mux)
-	t.Cleanup(func() {
+	tb.Cleanup(func() {
 		j.dropAll()
 		j.srv.Close()
 	})
@@ -166,7 +167,7 @@ func (j *fakeJetstream) acceptedCount() int {
 	return j.accepted
 }
 
-func (j *fakeJetstream) publishTicketCreate(seq uint64, rkey string) {
+func (j *fakeJetstream) publishTicketCreate(seq uint32, rkey string) {
 	ts := time.Unix(1735689600+int64(seq), 0).UTC().Format(time.RFC3339Nano)
 	raw, err := json.Marshal(map[string]any{
 		"$type": "message",
@@ -194,7 +195,7 @@ func (j *fakeJetstream) publishTicketCreate(seq uint64, rkey string) {
 	if err != nil {
 		panic(err)
 	}
-	f := fakeFrame{seq: seq, raw: raw}
+	f := fakeFrame{seq: uint64(seq), raw: raw}
 	j.mu.Lock()
 	j.frames = append(j.frames, f)
 	for ch := range j.subs {
@@ -206,6 +207,7 @@ func (j *fakeJetstream) publishTicketCreate(seq uint64, rkey string) {
 // failingViews wraps stubTangledAPI so GetTicketView can be forced to fail.
 type failingViews struct {
 	*stubTangledAPI
+
 	fail atomic.Bool
 }
 
@@ -380,8 +382,9 @@ func (h *runHandle) stop(t *testing.T) error {
 	}
 }
 
-func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+func eventually(t *testing.T, desc string, cond func() bool) {
 	t.Helper()
+	const timeout = 5 * time.Second
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
@@ -403,7 +406,7 @@ func savedCursor(st *store.Store, d *Daemon) uint64 {
 func metricValue(t *testing.T, m *metrics.Metrics, name string) float64 {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	m.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))
 	sc := bufio.NewScanner(bytes.NewReader(rec.Body.Bytes()))
 	for sc.Scan() {
 		line := sc.Text()
@@ -430,10 +433,10 @@ func TestRunRetriesTransientEventFailureBeforeAdvancingCursor(t *testing.T) {
 	d := newRunTestDaemon(t, st, js, api, runTestOpts{runner: runner})
 
 	h := startRun(d)
-	eventually(t, 5*time.Second, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
+	eventually(t, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
 	js.publishTicketCreate(10, "3lf4retry0001")
 
-	eventually(t, 5*time.Second, "review and cursor commit", func() bool {
+	eventually(t, "review and cursor commit", func() bool {
 		return runner.count() >= 1 && savedCursor(st, d) == 10
 	})
 	if err := h.stop(t); err != nil {
@@ -460,11 +463,11 @@ func TestRunWaitsForQueueCapacityWithoutDroppingEvent(t *testing.T) {
 	d.sched.sem <- struct{}{} // hold the only review slot
 
 	h := startRun(d)
-	eventually(t, 5*time.Second, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
+	eventually(t, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
 	js.publishTicketCreate(10, "3lf4queue000a")
 	js.publishTicketCreate(11, "3lf4queue000b")
 
-	eventually(t, 5*time.Second, "second event deferred by full queue", func() bool {
+	eventually(t, "second event deferred by full queue", func() bool {
 		return metricValue(t, d.metrics, "thimble_review_queue_rejected_total") >= 1
 	})
 	if c := savedCursor(st, d); c != 0 {
@@ -472,7 +475,7 @@ func TestRunWaitsForQueueCapacityWithoutDroppingEvent(t *testing.T) {
 	}
 	<-d.sched.sem // free the slot; job A starts and releases queue capacity
 
-	eventually(t, 5*time.Second, "both reviews and cursor commit", func() bool {
+	eventually(t, "both reviews and cursor commit", func() bool {
 		return runner.count() == 2 && savedCursor(st, d) == 11
 	})
 	if err := h.stop(t); err != nil {
@@ -500,7 +503,7 @@ func TestRunReturnsErrorWhenEventRetriesExhaustedAndRestartReplays(t *testing.T)
 	d1 := newRunTestDaemon(t, st, js, api, runTestOpts{runner: runner, dataDir: dataDir})
 	d1.eventRetryAttempts = 3
 	h1 := startRun(d1)
-	eventually(t, 5*time.Second, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
+	eventually(t, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
 	js.publishTicketCreate(10, "3lf4outage001")
 
 	select {
@@ -522,7 +525,7 @@ func TestRunReturnsErrorWhenEventRetriesExhaustedAndRestartReplays(t *testing.T)
 	api.fail.Store(false)
 	d2 := newRunTestDaemon(t, st, js, api, runTestOpts{runner: runner, dataDir: dataDir})
 	h2 := startRun(d2)
-	eventually(t, 5*time.Second, "replayed review and cursor commit", func() bool {
+	eventually(t, "replayed review and cursor commit", func() bool {
 		return runner.count() >= 1 && savedCursor(st, d2) == 10
 	})
 	if err := h2.stop(t); err != nil {
@@ -603,7 +606,7 @@ func TestAdmitCountsJobsWaitingForReviewSlot(t *testing.T) {
 	lockDir := filepath.Join(dataDir, "pr-locks")
 	// Wait until every worker has dequeued its job and holds its PR lock
 	// while blocked on the review slot.
-	eventually(t, 5*time.Second, "workers dequeued and blocked on the review slot", func() bool {
+	eventually(t, "workers dequeued and blocked on the review slot", func() bool {
 		d.sched.prQueueMu.Lock()
 		defer d.sched.prQueueMu.Unlock()
 		for _, q := range d.sched.prQueues {
@@ -632,7 +635,7 @@ func TestAdmitCountsJobsWaitingForReviewSlot(t *testing.T) {
 	if g := runtime.NumGoroutine(); g > baseline+maxTotal+4 {
 		t.Fatalf("goroutines = %d, want <= baseline %d + %d workers + slack", g, baseline, maxTotal)
 	}
-	d.sched.endBatchDispatch(d, entry)
+	d.sched.endBatchDispatch(ctx, d, entry)
 
 	<-d.sched.sem
 	d.Wait()
@@ -657,12 +660,13 @@ func TestCursorQueueCoalescesBehindStalledHead(t *testing.T) {
 	s.resetStream("jetstream-v2-seq:coalesce")
 	d := &Daemon{store: st, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), metrics: metrics.New("test"), sched: s}
 
+	ctx := t.Context()
 	head := s.beginBatch(1, 1000)
 	s.retainBatchJob(head) // stalled job
-	s.endBatchDispatch(d, head)
+	s.endBatchDispatch(ctx, d, head)
 	for i := uint64(2); i <= 1000; i++ {
 		e := s.beginBatch(i, int64(i)*1000)
-		s.endBatchDispatch(d, e)
+		s.endBatchDispatch(ctx, d, e)
 	}
 	s.cursorMu.Lock()
 	n := len(s.cursorQueue)
@@ -670,19 +674,20 @@ func TestCursorQueueCoalescesBehindStalledHead(t *testing.T) {
 	if n > 2 {
 		t.Fatalf("cursor queue len = %d behind one stalled head, want <= 2", n)
 	}
-	if _, err := st.GetCursor(context.Background(), "jetstream-v2-seq:coalesce"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := st.GetCursor(ctx, "jetstream-v2-seq:coalesce"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("cursor committed past stalled head: %v", err)
 	}
-	s.finishBatchUnit(d, head, false)
-	c, err := st.GetCursor(context.Background(), "jetstream-v2-seq:coalesce")
+	s.finishBatchUnit(ctx, d, head, false)
+	c, err := st.GetCursor(ctx, "jetstream-v2-seq:coalesce")
 	if err != nil || c.Seq != 1000 || c.WitnessedAtUS != 1000*1000 {
 		t.Fatalf("cursor = (%+v, %v), want seq 1000 witnessed 1000000", c, err)
 	}
 }
 
-func readyStatus(d *Daemon) int {
+func readyStatus(t *testing.T, d *Daemon) int {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	d.HealthHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	d.HealthHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", http.NoBody))
 	return rec.Code
 }
 
@@ -696,35 +701,35 @@ func TestReadinessFollowsJetstreamConnection(t *testing.T) {
 
 	release := js.holdUpgrades()
 	h := startRun(d)
-	eventually(t, 5*time.Second, "client parked before upgrade", func() bool { return js.gatedCount() >= 1 })
-	if code := readyStatus(d); code != http.StatusServiceUnavailable {
+	eventually(t, "client parked before upgrade", func() bool { return js.gatedCount() >= 1 })
+	if code := readyStatus(t, d); code != http.StatusServiceUnavailable {
 		t.Fatalf("/readyz before upgrade = %d, want 503", code)
 	}
 	if got := metricValue(t, d.metrics, "thimble_jetstream_connected"); got != 0 {
 		t.Fatalf("jetstream_connected before upgrade = %v, want 0", got)
 	}
 	release()
-	eventually(t, 5*time.Second, "ready after upgrade", func() bool { return readyStatus(d) == http.StatusOK })
+	eventually(t, "ready after upgrade", func() bool { return readyStatus(t, d) == http.StatusOK })
 	if got := metricValue(t, d.metrics, "thimble_jetstream_connected"); got != 1 {
 		t.Fatalf("jetstream_connected after upgrade = %v, want 1", got)
 	}
 
 	releaseReconnect := js.holdUpgrades()
 	js.dropAll()
-	eventually(t, 5*time.Second, "not ready after drop", func() bool { return readyStatus(d) == http.StatusServiceUnavailable })
-	eventually(t, 5*time.Second, "reconnect parked before upgrade", func() bool { return js.gatedCount() >= 2 })
-	if code := readyStatus(d); code != http.StatusServiceUnavailable {
+	eventually(t, "not ready after drop", func() bool { return readyStatus(t, d) == http.StatusServiceUnavailable })
+	eventually(t, "reconnect parked before upgrade", func() bool { return js.gatedCount() >= 2 })
+	if code := readyStatus(t, d); code != http.StatusServiceUnavailable {
 		t.Fatalf("/readyz while reconnect awaits upgrade = %d, want 503", code)
 	}
 	releaseReconnect()
-	eventually(t, 5*time.Second, "ready after reconnect", func() bool {
-		return js.acceptedCount() >= 2 && readyStatus(d) == http.StatusOK
+	eventually(t, "ready after reconnect", func() bool {
+		return js.acceptedCount() >= 2 && readyStatus(t, d) == http.StatusOK
 	})
 
 	if err := h.stop(t); err != nil {
 		t.Fatalf("Run returned %v", err)
 	}
-	if code := readyStatus(d); code != http.StatusServiceUnavailable {
+	if code := readyStatus(t, d); code != http.StatusServiceUnavailable {
 		t.Fatalf("/readyz after shutdown = %d, want 503", code)
 	}
 }
@@ -762,7 +767,7 @@ func TestRunShutdownIsBoundedAndLeavesQueuedEventPending(t *testing.T) {
 	d.postCancelGrace = 200 * time.Millisecond
 
 	h := startRun(d)
-	eventually(t, 5*time.Second, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
+	eventually(t, "jetstream connect", func() bool { return js.acceptedCount() >= 1 })
 	js.publishTicketCreate(10, "3lf4shut0000a")
 	js.publishTicketCreate(11, "3lf4shut0000b")
 	select {
@@ -770,14 +775,14 @@ func TestRunShutdownIsBoundedAndLeavesQueuedEventPending(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("in-flight job never reached worktree cleanup")
 	}
-	eventually(t, 5*time.Second, "second job queued", func() bool { return d.sched.activeWorkers() == 2 })
+	eventually(t, "second job queued", func() bool { return d.sched.activeWorkers() == 2 })
 
 	start := time.Now()
 	h.cancel()
 	select {
-	case err := <-h.done:
-		if err != nil {
-			t.Fatalf("Run returned %v", err)
+	case runErr := <-h.done:
+		if runErr != nil {
+			t.Fatalf("Run returned %v", runErr)
 		}
 	case <-time.After(5 * time.Second):
 		close(cleaner.release)
@@ -789,7 +794,7 @@ func TestRunShutdownIsBoundedAndLeavesQueuedEventPending(t *testing.T) {
 	}
 
 	// The queued event must not be completed: after requeue it is claimable.
-	if _, err := st.RequeuePendingEvents(context.Background()); err != nil {
+	if _, err = st.RequeuePendingEvents(context.Background()); err != nil {
 		t.Fatalf("requeue: %v", err)
 	}
 	claimed, err := st.ClaimEvent(context.Background(), "ticket:"+uriB, string(scope.TriggerNewPR), uriB)
@@ -801,7 +806,7 @@ func TestRunShutdownIsBoundedAndLeavesQueuedEventPending(t *testing.T) {
 	}
 
 	// Late writes from the abandoned worker after store close must not panic.
-	if err := st.Close(); err != nil {
+	if err = st.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
 	}
 	close(cleaner.release)

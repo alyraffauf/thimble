@@ -70,8 +70,8 @@ func buildSpec(c sandboxCommand) sandboxSpec {
 	readExec := append([]string(nil), systemReadExec...)
 	for _, d := range append([]string{filepath.Dir(c.Path)}, c.PathDirs...) {
 		readExec = append(readExec, d)
-		if real, err := filepath.EvalSymlinks(d); err == nil && real != d {
-			readExec = append(readExec, real)
+		if resolved, err := filepath.EvalSymlinks(d); err == nil && resolved != d {
+			readExec = append(readExec, resolved)
 		}
 	}
 	env := []string{
@@ -97,7 +97,8 @@ func buildSpec(c sandboxCommand) sandboxSpec {
 
 // startHelper runs the sandbox helper with the encoded spec and collects
 // bounded output. The helper's process group is killed when ctx ends.
-func startHelper(ctx context.Context, executable string, specArg string, c sandboxCommand, env []string) (sandboxOutput, error) {
+func startHelper(ctx context.Context, executable, specArg string, c sandboxCommand, env []string) (sandboxOutput, error) {
+	//nolint:gosec // re-execs the thimble binary itself as the sandbox helper
 	cmd := exec.CommandContext(ctx, executable, SandboxExecArg, specArg)
 	cmd.Env = env
 	cmd.Dir = c.Dir

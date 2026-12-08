@@ -14,21 +14,22 @@ import (
 	"pgregory.net/rapid"
 )
 
-func initTestGitWorkspace(t testing.TB) (root string, outsideFile string, baseOID string, headOID string, files map[string]string) {
-	t.Helper()
-	parent := t.TempDir()
+func initTestGitWorkspace(tb testing.TB) (root, outsideFile, baseOID, headOID string, files map[string]string) {
+	tb.Helper()
+	parent := tb.TempDir()
 	outsideFile = filepath.Join(parent, "outside_secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("TOP_SECRET_OUTSIDE_DATA\n"), 0o600); err != nil {
-		t.Fatalf("write outside file: %v", err)
+		tb.Fatalf("write outside file: %v", err)
 	}
 
 	root = filepath.Join(parent, "repo")
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		t.Fatalf("mkdir repo: %v", err)
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		tb.Fatalf("mkdir repo: %v", err)
 	}
 
 	runGit := func(args ...string) string {
-		cmd := exec.Command("git", args...)
+		//nolint:gosec // test helper invokes fixed git binary in temporary repo
+		cmd := exec.CommandContext(tb.Context(), "git", args...)
 		cmd.Dir = root
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"),
@@ -41,22 +42,22 @@ func initTestGitWorkspace(t testing.TB) (root string, outsideFile string, baseOI
 		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			tb.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
 		return strings.TrimSpace(string(out))
 	}
 
 	runGit("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("line1\nline2\n"), 0o644); err != nil {
-		t.Fatalf("write README: %v", err)
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("line1\nline2\n"), 0o600); err != nil {
+		tb.Fatalf("write README: %v", err)
 	}
 	runGit("add", "README.md")
 	runGit("commit", "-m", "initial")
 	baseOID = runGit("rev-parse", "HEAD")
 
 	// Inject a recognizable sentinel inside .git so any glob/traversal leak is immediately detectable.
-	if err := os.WriteFile(filepath.Join(root, ".git", "thimble_secret_probe"), []byte("GIT_INTERNAL_SENTINEL_XYZ\n"), 0o644); err != nil {
-		t.Fatalf("write .git probe: %v", err)
+	if err := os.WriteFile(filepath.Join(root, ".git", "thimble_secret_probe"), []byte("GIT_INTERNAL_SENTINEL_XYZ\n"), 0o600); err != nil {
+		tb.Fatalf("write .git probe: %v", err)
 	}
 
 	files = map[string]string{
@@ -68,15 +69,15 @@ func initTestGitWorkspace(t testing.TB) (root string, outsideFile string, baseOI
 	}
 	for rel, content := range files {
 		full := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", rel, err)
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			tb.Fatalf("mkdir %s: %v", rel, err)
 		}
-		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-			t.Fatalf("write %s: %v", rel, err)
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			tb.Fatalf("write %s: %v", rel, err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(root, "bin.dat"), []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01, 0x02}, 0o644); err != nil {
-		t.Fatalf("write bin.dat: %v", err)
+	if err := os.WriteFile(filepath.Join(root, "bin.dat"), []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01, 0x02}, 0o600); err != nil {
+		tb.Fatalf("write bin.dat: %v", err)
 	}
 
 	runGit("add", "pkg/alpha.go", "pkg/crlf.txt", "pkg/nested/deep.md", "empty.txt")
@@ -93,19 +94,20 @@ func initTestGitWorkspace(t testing.TB) (root string, outsideFile string, baseOI
 }
 
 // openTestToolbox opens a localToolbox on root and closes it at test cleanup.
-func openTestToolbox(t testing.TB, root, base, head string) *localToolbox {
-	t.Helper()
-	tb, err := newLocalToolbox(root, base, head)
+func openTestToolbox(tb testing.TB, root, base, head string) *localToolbox {
+	tb.Helper()
+	box, err := newLocalToolbox(root, base, head)
 	if err != nil {
-		t.Fatalf("newLocalToolbox: %v", err)
+		tb.Fatalf("newLocalToolbox: %v", err)
 	}
-	t.Cleanup(func() { _ = tb.Close() })
-	return tb
+	tb.Cleanup(func() { _ = box.Close() })
+	return box
 }
 
 // Independent reference oracle for read_file built strictly on os.ReadFile.
 func oracleReadFile(root, relPath string, startLine, endLine int) (string, error) {
 	full := filepath.Join(root, filepath.FromSlash(relPath))
+	//nolint:gosec // test oracle reads file inside temporary test workspace
 	raw, err := os.ReadFile(full)
 	if err != nil {
 		return "", err
@@ -128,7 +130,7 @@ func oracleReadFile(root, relPath string, startLine, endLine int) (string, error
 	// Split raw bytes into logical lines matching readBoundedLine semantics.
 	var lines []string
 	data := string(raw)
-	for len(data) > 0 {
+	for data != "" {
 		idx := strings.IndexByte(data, '\n')
 		if idx < 0 {
 			lines = append(lines, strings.TrimRight(data, "\r\n"))
@@ -346,7 +348,7 @@ func TestLocalToolsSandboxingAndReadOracle(t *testing.T) {
 			eol := rapid.SampledFrom([]string{"\n", "\r\n"}).Draw(rt, "eol")
 			trailingNL := rapid.Bool().Draw(rt, "trailing_nl")
 			lines := make([]string, nLines)
-			for i := 0; i < nLines; i++ {
+			for i := range nLines {
 				lines[i] = rapid.StringMatching(`[a-zA-Z0-9 _\-\+\*]{0,40}`).Draw(rt, fmt.Sprintf("line_%d", i))
 			}
 			content := strings.Join(lines, eol)
@@ -356,10 +358,10 @@ func TestLocalToolsSandboxingAndReadOracle(t *testing.T) {
 
 			name := fmt.Sprintf("sub/gen_%d.txt", rapid.IntRange(0, 999999).Draw(rt, "id"))
 			full := filepath.Join(dynRoot, filepath.FromSlash(name))
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 				rt.Fatalf("mkdir: %v", err)
 			}
-			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
 				rt.Fatalf("write: %v", err)
 			}
 
@@ -521,15 +523,15 @@ func TestLocalToolsRootBlocksResolveOpenSwap(t *testing.T) {
 	outside := filepath.Join(parent, "outside")
 	sub := filepath.Join(root, "sub")
 	for _, dir := range []string{sub, outside} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
 	}
 	const secret = "OUTSIDE_SWAP_SECRET"
-	if err := os.WriteFile(filepath.Join(sub, "file.txt"), []byte("inside content\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(sub, "file.txt"), []byte("inside content\n"), 0o600); err != nil {
 		t.Fatalf("write inside file: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(outside, "file.txt"), []byte(secret+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outside, "file.txt"), []byte(secret+"\n"), 0o600); err != nil {
 		t.Fatalf("write outside file: %v", err)
 	}
 	if err := os.Symlink(outside, filepath.Join(parent, "symlink_probe")); err != nil {

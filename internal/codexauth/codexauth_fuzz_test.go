@@ -59,7 +59,7 @@ func FuzzParseAuthJSON(f *testing.F) {
 
 		// Round-trip idempotency: marshaling parsed Credentials as flat JSON and
 		// re-parsing must always succeed as formatThimbleFlat with identical fields.
-		encoded, merr := json.Marshal(creds)
+		encoded, merr := json.Marshal(creds) //nolint:gosec // fuzz test round-trips Credentials JSON
 		if merr != nil {
 			t.Fatalf("json.Marshal(parsed): %v", merr)
 		}

@@ -6,16 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
+
+	comatproto "github.com/bluesky-social/indigo/api/atproto"
+	"github.com/bluesky-social/indigo/atproto/atclient"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/alyraffauf/thimble/internal/knot"
 	"github.com/alyraffauf/thimble/internal/lex"
-	comatproto "github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atclient"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 const (
@@ -86,13 +89,13 @@ func (c *Client) ListPendingAttestations(ctx context.Context) (items []Attestati
 
 // RetryPendingAttestations replays any durably queued write attestations for
 // the active bot account.
-func (c *Client) RetryPendingAttestations(ctx context.Context) (retried int, remaining int, warnings []string, err error) {
+func (c *Client) RetryPendingAttestations(ctx context.Context) (retried, remaining int, warnings []string, err error) {
 	return c.RetryPendingAttestationsBatch(ctx, 0)
 }
 
 // RetryPendingAttestationsBatch replays up to maxItems (0 = unlimited) durably
 // queued write attestations for the active bot account.
-func (c *Client) RetryPendingAttestationsBatch(ctx context.Context, maxItems int) (retried int, remaining int, warnings []string, err error) {
+func (c *Client) RetryPendingAttestationsBatch(ctx context.Context, maxItems int) (retried, remaining int, warnings []string, err error) {
 	if c.attestations == nil || c.auth == nil {
 		return 0, 0, nil, nil
 	}
@@ -115,6 +118,281 @@ type storedCommentValue struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type commentKeyPlan struct {
+	replyURI   string
+	replyCID   string
+	updateRkey string
+	createRkey string
+}
+
+func (c *Client) prepareCommentKeys(ctx context.Context, opts CommentOptions) (commentKeyPlan, error) {
+	plan := commentKeyPlan{
+		replyURI:   strings.TrimSpace(opts.ReplyToURI),
+		replyCID:   strings.TrimSpace(opts.ReplyToCID),
+		updateRkey: strings.TrimSpace(opts.UpdateRkey),
+		createRkey: strings.TrimSpace(opts.CreateRkey),
+	}
+	if (plan.replyURI != "" || plan.replyCID != "") && (plan.replyURI == "" || plan.replyCID == "") {
+		return commentKeyPlan{}, errors.New("replyTo requires both ReplyToURI and ReplyToCID")
+	}
+	if plan.updateRkey != "" && plan.replyURI != "" {
+		return commentKeyPlan{}, errors.New("cannot specify both ReplyToURI and UpdateRkey")
+	}
+	if plan.updateRkey != "" && plan.createRkey != "" {
+		return commentKeyPlan{}, errors.New("cannot specify both CreateRkey and UpdateRkey")
+	}
+	if plan.updateRkey != "" {
+		if _, err := syntax.ParseRecordKey(plan.updateRkey); err != nil {
+			return commentKeyPlan{}, fmt.Errorf("invalid update comment rkey %q: %w", plan.updateRkey, err)
+		}
+		// Check putRecord OAuth grant before touching the knot so pre-upgrade
+		// OAuth sessions degrade cleanly without failing or signing out.
+		if hasScope, isOAuth, err := c.auth.OAuthSessionHasScope(ctx, atpauth.ScopePutRecord); err == nil && isOAuth && !hasScope {
+			return commentKeyPlan{}, fmt.Errorf("%w: OAuth session lacks %s (run \"thimble auth login\" to enable in-place updates)", ErrSummaryUpdateUnavailable, atpauth.ScopePutRecord)
+		}
+		return plan, nil
+	}
+
+	if plan.createRkey == "" {
+		rkey, err := NewRecordKey(c.now)
+		if err != nil {
+			return commentKeyPlan{}, fmt.Errorf("generate comment rkey: %w", err)
+		}
+		plan.createRkey = rkey
+		return plan, nil
+	}
+	if _, err := syntax.ParseRecordKey(plan.createRkey); err != nil {
+		return commentKeyPlan{}, fmt.Errorf("invalid create comment rkey %q: %w", plan.createRkey, err)
+	}
+	return plan, nil
+}
+
+func (c *Client) resolveVerifiedCommentKnot(ctx context.Context, repoRef, expectedRepoDID string) (RepoMeta, string, *knot.Client, error) {
+	meta, err := c.resolveRepoRef(ctx, repoRef)
+	if err != nil {
+		return RepoMeta{}, "", nil, err
+	}
+	if wantDID := strings.TrimSpace(expectedRepoDID); wantDID != "" && meta.RepoDID != wantDID {
+		return RepoMeta{}, "", nil, fmt.Errorf("resolved repository DID %q does not match pinned review target %q", meta.RepoDID, wantDID)
+	}
+	if meta.DeclarationURI == "" {
+		return RepoMeta{}, "", nil, fmt.Errorf("repository %s is missing an owner declaration URI; refusing unverified write", meta.RepoDID)
+	}
+	if verifyErr := c.verifyRepositoryClaim(ctx, meta); verifyErr != nil {
+		return RepoMeta{}, "", nil, verifyErr
+	}
+
+	// Resolve the authenticated write endpoint exclusively from the pinned
+	// repository DID document's tangled_knot service (never AppView metadata).
+	knotEndpoint, err := c.resolveRepoKnotWriteEndpoint(ctx, meta.RepoDID)
+	if err != nil {
+		return RepoMeta{}, "", nil, fmt.Errorf("resolve authoritative knot write endpoint for %s: %w", meta.RepoDID, err)
+	}
+	publicKnot, err := knot.NewPublic(knotEndpoint, c.knotOptions())
+	if err != nil {
+		return RepoMeta{}, "", nil, fmt.Errorf("configure knot client for %s: %w", knotEndpoint, err)
+	}
+	knotDesc, err := publicKnot.DescribeKnot(ctx)
+	if err != nil {
+		if errors.Is(err, knot.ErrDescribeNotSupported) {
+			return RepoMeta{}, "", nil, fmt.Errorf("knot %s does not advertise %s: %w", knotEndpoint, knot.CapabilitySocialWrites, err)
+		}
+		return RepoMeta{}, "", nil, fmt.Errorf("probe origin knot capabilities: %w", err)
+	}
+	if !knotDesc.SupportsSocialWrites() {
+		return RepoMeta{}, "", nil, fmt.Errorf("knot %s does not advertise %s", knotEndpoint, knot.CapabilitySocialWrites)
+	}
+	return meta, knotEndpoint, publicKnot, nil
+}
+
+type existingCommentState struct {
+	subjectURI     string
+	subjectCID     string
+	createdAt      string
+	swapRecord     string
+	preservedReply *comatproto.RepoStrongRef
+}
+
+func loadExistingCommentForUpdate(
+	ctx context.Context,
+	publicKnot *knot.Client,
+	repoDID, updateRkey, expectedSubjectURI, defaultCreatedAt string,
+) (existingCommentState, error) {
+	existing, err := publicKnot.GetRecord(ctx, repoDID, lex.CollectionComment, updateRkey)
+	if err != nil {
+		if isDefiniteHTTPClientError(err) {
+			return existingCommentState{}, fmt.Errorf("%w: fetch existing comment %s: %w", ErrSummaryUpdateUnavailable, updateRkey, err)
+		}
+		return existingCommentState{}, fmt.Errorf("fetch existing comment %s: %w", updateRkey, err)
+	}
+	if _, err := syntax.ParseCID(existing.CID); err != nil {
+		return existingCommentState{}, fmt.Errorf("%w: existing comment %s returned invalid CID %q: %w", ErrSummaryUpdateUnavailable, updateRkey, existing.CID, err)
+	}
+	var stored storedCommentValue
+	if err := json.Unmarshal(existing.Value, &stored); err != nil {
+		return existingCommentState{}, fmt.Errorf("%w: decode existing comment %s: %w", ErrSummaryUpdateUnavailable, updateRkey, err)
+	}
+	if stored.Subject == nil || strings.TrimSpace(stored.Subject.Uri) == "" || strings.TrimSpace(stored.Subject.Cid) == "" {
+		return existingCommentState{}, fmt.Errorf("%w: existing comment %s is missing subject strongRef", ErrSummaryUpdateUnavailable, updateRkey)
+	}
+	if stored.Subject.Uri != expectedSubjectURI {
+		return existingCommentState{}, fmt.Errorf("%w: existing comment %s targets %q, want %q", ErrSummaryUpdateUnavailable, updateRkey, stored.Subject.Uri, expectedSubjectURI)
+	}
+	if _, err := syntax.ParseCID(stored.Subject.Cid); err != nil {
+		return existingCommentState{}, fmt.Errorf("%w: existing comment %s has invalid subject CID %q", ErrSummaryUpdateUnavailable, updateRkey, stored.Subject.Cid)
+	}
+	state := existingCommentState{
+		subjectURI: stored.Subject.Uri,
+		subjectCID: stored.Subject.Cid,
+		createdAt:  defaultCreatedAt,
+		swapRecord: existing.CID,
+	}
+	if stored.ReplyTo != nil && stored.ReplyTo.Uri != "" && stored.ReplyTo.Cid != "" {
+		state.preservedReply = &comatproto.RepoStrongRef{
+			LexiconTypeID: "com.atproto.repo.strongRef",
+			Uri:           stored.ReplyTo.Uri,
+			Cid:           stored.ReplyTo.Cid,
+		}
+	}
+	if strings.TrimSpace(stored.CreatedAt) != "" {
+		state.createdAt = strings.TrimSpace(stored.CreatedAt)
+	}
+	return state, nil
+}
+
+func resolveReplyStrongRef(
+	ctx context.Context,
+	publicKnot *knot.Client,
+	repoDID, replyURI, replyCID string,
+) (*comatproto.RepoStrongRef, []string, error) {
+	parsedReply, err := atpref.ParseATURIWithCollection(replyURI, lex.CollectionComment)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid replyTo URI %q: %w", replyURI, err)
+	}
+	if parsedReply.Authority != repoDID {
+		return nil, nil, fmt.Errorf("replyTo %q belongs to a different repository", replyURI)
+	}
+	if _, err := syntax.ParseCID(replyCID); err != nil {
+		return nil, nil, fmt.Errorf("replyTo %q has invalid CID %q: %w", replyURI, replyCID, err)
+	}
+	if parentRec, gerr := publicKnot.GetRecord(ctx, repoDID, lex.CollectionComment, parsedReply.RKey); gerr == nil {
+		if _, cerr := syntax.ParseCID(parentRec.CID); cerr == nil {
+			replyCID = parentRec.CID
+		}
+	} else if isHTTPNotFound(gerr) {
+		warning := fmt.Sprintf("reply target %s no longer exists; posted unthreaded reply", replyURI)
+		return nil, []string{warning}, nil
+	}
+	return &comatproto.RepoStrongRef{
+		LexiconTypeID: "com.atproto.repo.strongRef",
+		Uri:           replyURI,
+		Cid:           replyCID,
+	}, nil, nil
+}
+
+type commentWriteSubmission struct {
+	procedure  string
+	targetRkey string
+	swapRecord string
+	subjectURI string
+	body       string
+	isUpdate   bool
+	input      map[string]any
+}
+
+func (c *Client) executeCommentWrite(
+	ctx context.Context,
+	authedKnot, publicKnot *knot.Client,
+	knotEndpoint, actorDID, repoDID string,
+	sub commentWriteSubmission,
+	preWriteWarning []string,
+) (*CreatedRecordResult, error) {
+	var receipt knot.Receipt
+	writeErr := authedKnot.Procedure(ctx, sub.procedure, sub.input, &receipt)
+	if !sub.isUpdate && isKnotMintsRkeyRejection(writeErr) {
+		// This knot refuses caller-assigned comment rkeys (definite 400, so
+		// nothing was committed). Resend without one and adopt the rkey the
+		// knot minted. Without a known rkey an ambiguous outcome cannot be
+		// reconciled, so it is reported as ambiguous rather than retried.
+		return c.createCommentWithKnotRkey(ctx, authedKnot, knotEndpoint, actorDID, repoDID, sub.input, preWriteWarning)
+	}
+
+	reconcile := func() (knot.Receipt, error) {
+		return c.reconcileCommentWrite(ctx, publicKnot, repoDID, sub.targetRkey, sub.subjectURI, sub.body, sub.swapRecord)
+	}
+	confirmed, err := confirmCommentReceipt(receipt, writeErr, repoDID, knotEndpoint, sub, reconcile)
+	if err != nil {
+		return nil, err
+	}
+
+	warnings := slices.Concat(preWriteWarning, c.finishWrite(ctx, actorDID, confirmed))
+	return &CreatedRecordResult{
+		URI:      confirmed.URI,
+		CID:      confirmed.CID,
+		Rkey:     sub.targetRkey,
+		Updated:  sub.isUpdate,
+		Warnings: warnings,
+	}, nil
+}
+
+func confirmCommentReceipt(
+	receipt knot.Receipt,
+	writeErr error,
+	repoDID, knotEndpoint string,
+	sub commentWriteSubmission,
+	reconcile func() (knot.Receipt, error),
+) (knot.Receipt, error) {
+	switch {
+	case writeErr == nil:
+		if verr := knot.ValidateReceipt(receipt, repoDID, lex.CollectionComment, sub.targetRkey); verr != nil {
+			// A 2xx with an unusable receipt may still have committed. Attest
+			// only what the origin knot confirms.
+			reconciled, rerr := reconcile()
+			if rerr != nil {
+				return knot.Receipt{}, fmt.Errorf("%w: knot %s returned invalid %s receipt: %w (reconcile: %s)", ErrWriteOutcomeAmbiguous, knotEndpoint, sub.procedure, verr, rerr.Error())
+			}
+			if reconciled.URI == receipt.URI {
+				reconciled.Change = receipt.Change
+			}
+			return reconciled, nil
+		}
+		return receipt, nil
+
+	case isWriteConflict(writeErr):
+		// A conflict on our caller-assigned rkey (or swap CID) usually means an
+		// earlier ambiguous attempt committed; confirm before declaring failure.
+		reconciled, rerr := reconcile()
+		switch {
+		case rerr == nil:
+			return reconciled, nil
+		case errors.Is(rerr, errReconcileMismatch):
+			return knot.Receipt{}, formatDefiniteWriteError(sub.isUpdate, knotEndpoint, sub.procedure, writeErr)
+		default:
+			return knot.Receipt{}, fmt.Errorf("%w: post PR comment to knot %s (%s): %w (reconcile: %s)", ErrWriteOutcomeAmbiguous, knotEndpoint, sub.procedure, writeErr, rerr.Error())
+		}
+
+	case isDefiniteHTTPClientError(writeErr):
+		return knot.Receipt{}, formatDefiniteWriteError(sub.isUpdate, knotEndpoint, sub.procedure, writeErr)
+
+	default:
+		// Ambiguous outcome (timeout, network error, 5xx, or receipt decode
+		// failure): the knot may commit now or later, so only a confirmed
+		// matching record resolves it.
+		reconciled, rerr := reconcile()
+		if rerr != nil {
+			return knot.Receipt{}, fmt.Errorf("%w: post PR comment to knot %s (%s): %w (reconcile: %s)", ErrWriteOutcomeAmbiguous, knotEndpoint, sub.procedure, writeErr, rerr.Error())
+		}
+		return reconciled, nil
+	}
+}
+
+func formatDefiniteWriteError(isUpdate bool, knotEndpoint, procedure string, writeErr error) error {
+	if isUpdate {
+		return fmt.Errorf("%w: post PR comment to knot %s (%s): %w", ErrSummaryUpdateUnavailable, knotEndpoint, procedure, writeErr)
+	}
+	return fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, writeErr)
+}
+
 // CommentOnPullRequest posts (or updates in place when opts.UpdateRkey is set)
 // an authenticated org.tangled.feed.comment record targeting pull request
 // ticket rkey in repoRef.
@@ -130,72 +408,14 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 		return nil, err
 	}
 
-	replyURI := strings.TrimSpace(opts.ReplyToURI)
-	replyCID := strings.TrimSpace(opts.ReplyToCID)
-	updateRkey := strings.TrimSpace(opts.UpdateRkey)
-	createRkey := strings.TrimSpace(opts.CreateRkey)
-	if (replyURI != "" || replyCID != "") && (replyURI == "" || replyCID == "") {
-		return nil, errors.New("replyTo requires both ReplyToURI and ReplyToCID")
-	}
-	if updateRkey != "" && replyURI != "" {
-		return nil, errors.New("cannot specify both ReplyToURI and UpdateRkey")
-	}
-	if updateRkey != "" && createRkey != "" {
-		return nil, errors.New("cannot specify both CreateRkey and UpdateRkey")
-	}
-	if updateRkey != "" {
-		if _, err := syntax.ParseRecordKey(updateRkey); err != nil {
-			return nil, fmt.Errorf("invalid update comment rkey %q: %w", updateRkey, err)
-		}
-		// Check putRecord OAuth grant before touching the knot so pre-upgrade
-		// OAuth sessions degrade cleanly without failing or signing out.
-		if hasScope, isOAuth, err := c.auth.OAuthSessionHasScope(ctx, atpauth.ScopePutRecord); err == nil && isOAuth && !hasScope {
-			return nil, fmt.Errorf("%w: OAuth session lacks %s (run \"thimble auth login\" to enable in-place updates)", ErrSummaryUpdateUnavailable, atpauth.ScopePutRecord)
-		}
-	} else {
-		if createRkey == "" {
-			createRkey, err = NewRecordKey(c.now)
-			if err != nil {
-				return nil, fmt.Errorf("generate comment rkey: %w", err)
-			}
-		} else if _, err := syntax.ParseRecordKey(createRkey); err != nil {
-			return nil, fmt.Errorf("invalid create comment rkey %q: %w", createRkey, err)
-		}
-	}
-
-	meta, err := c.resolveRepoRef(ctx, repoRef)
+	keys, err := c.prepareCommentKeys(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	if wantDID := strings.TrimSpace(opts.ExpectedRepoDID); wantDID != "" && meta.RepoDID != wantDID {
-		return nil, fmt.Errorf("resolved repository DID %q does not match pinned review target %q", meta.RepoDID, wantDID)
-	}
-	if meta.DeclarationURI == "" {
-		return nil, fmt.Errorf("repository %s is missing an owner declaration URI; refusing unverified write", meta.RepoDID)
-	}
-	if err := c.verifyRepositoryClaim(ctx, meta); err != nil {
-		return nil, err
-	}
 
-	// Resolve the authenticated write endpoint exclusively from the pinned
-	// repository DID document's tangled_knot service (never AppView metadata).
-	knotEndpoint, err := c.resolveRepoKnotWriteEndpoint(ctx, meta.RepoDID)
+	meta, knotEndpoint, publicKnot, err := c.resolveVerifiedCommentKnot(ctx, repoRef, opts.ExpectedRepoDID)
 	if err != nil {
-		return nil, fmt.Errorf("resolve authoritative knot write endpoint for %s: %w", meta.RepoDID, err)
-	}
-	publicKnot, err := knot.NewPublic(knotEndpoint, c.knotOptions())
-	if err != nil {
-		return nil, fmt.Errorf("configure knot client for %s: %w", knotEndpoint, err)
-	}
-	knotDesc, err := publicKnot.DescribeKnot(ctx)
-	if err != nil {
-		if errors.Is(err, knot.ErrDescribeNotSupported) {
-			return nil, fmt.Errorf("knot %s does not advertise %s: %w", knotEndpoint, knot.CapabilitySocialWrites, err)
-		}
-		return nil, fmt.Errorf("probe origin knot capabilities: %w", err)
-	}
-	if !knotDesc.SupportsSocialWrites() {
-		return nil, fmt.Errorf("knot %s does not advertise %s", knotEndpoint, knot.CapabilitySocialWrites)
+		return nil, err
 	}
 
 	subjectURI, subjectCID, err := c.resolveCommentTicketTarget(ctx, meta.RepoDID, rkey, opts)
@@ -209,44 +429,16 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 		preservedReply  *comatproto.RepoStrongRef
 		preWriteWarning []string
 	)
-
-	if updateRkey != "" {
-		existing, err := publicKnot.GetRecord(ctx, meta.RepoDID, lex.CollectionComment, updateRkey)
-		if err != nil {
-			if isDefiniteHTTPClientError(err) {
-				return nil, fmt.Errorf("%w: fetch existing comment %s: %w", ErrSummaryUpdateUnavailable, updateRkey, err)
-			}
-			return nil, fmt.Errorf("fetch existing comment %s: %w", updateRkey, err)
+	if keys.updateRkey != "" {
+		state, loadErr := loadExistingCommentForUpdate(ctx, publicKnot, meta.RepoDID, keys.updateRkey, subjectURI, createdAt)
+		if loadErr != nil {
+			return nil, loadErr
 		}
-		if _, err := syntax.ParseCID(existing.CID); err != nil {
-			return nil, fmt.Errorf("%w: existing comment %s returned invalid CID %q: %w", ErrSummaryUpdateUnavailable, updateRkey, existing.CID, err)
-		}
-		var stored storedCommentValue
-		if err := json.Unmarshal(existing.Value, &stored); err != nil {
-			return nil, fmt.Errorf("%w: decode existing comment %s: %w", ErrSummaryUpdateUnavailable, updateRkey, err)
-		}
-		if stored.Subject == nil || strings.TrimSpace(stored.Subject.Uri) == "" || strings.TrimSpace(stored.Subject.Cid) == "" {
-			return nil, fmt.Errorf("%w: existing comment %s is missing subject strongRef", ErrSummaryUpdateUnavailable, updateRkey)
-		}
-		if stored.Subject.Uri != subjectURI {
-			return nil, fmt.Errorf("%w: existing comment %s targets %q, want %q", ErrSummaryUpdateUnavailable, updateRkey, stored.Subject.Uri, subjectURI)
-		}
-		if _, err := syntax.ParseCID(stored.Subject.Cid); err != nil {
-			return nil, fmt.Errorf("%w: existing comment %s has invalid subject CID %q", ErrSummaryUpdateUnavailable, updateRkey, stored.Subject.Cid)
-		}
-		subjectURI = stored.Subject.Uri
-		subjectCID = stored.Subject.Cid
-		if stored.ReplyTo != nil && stored.ReplyTo.Uri != "" && stored.ReplyTo.Cid != "" {
-			preservedReply = &comatproto.RepoStrongRef{
-				LexiconTypeID: "com.atproto.repo.strongRef",
-				Uri:           stored.ReplyTo.Uri,
-				Cid:           stored.ReplyTo.Cid,
-			}
-		}
-		if strings.TrimSpace(stored.CreatedAt) != "" {
-			createdAt = strings.TrimSpace(stored.CreatedAt)
-		}
-		swapRecord = existing.CID
+		subjectURI = state.subjectURI
+		subjectCID = state.subjectCID
+		createdAt = state.createdAt
+		swapRecord = state.swapRecord
+		preservedReply = state.preservedReply
 	}
 
 	record := map[string]any{
@@ -265,32 +457,14 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 
 	if preservedReply != nil {
 		record["replyTo"] = preservedReply
-	} else if replyURI != "" {
-		parsedReply, err := atpref.ParseATURIWithCollection(replyURI, lex.CollectionComment)
-		if err != nil {
-			return nil, fmt.Errorf("invalid replyTo URI %q: %w", replyURI, err)
+	} else if keys.replyURI != "" {
+		replyRef, warnings, replyErr := resolveReplyStrongRef(ctx, publicKnot, meta.RepoDID, keys.replyURI, keys.replyCID)
+		if replyErr != nil {
+			return nil, replyErr
 		}
-		if parsedReply.Authority != meta.RepoDID {
-			return nil, fmt.Errorf("replyTo %q belongs to a different repository", replyURI)
-		}
-		if _, err := syntax.ParseCID(replyCID); err != nil {
-			return nil, fmt.Errorf("replyTo %q has invalid CID %q: %w", replyURI, replyCID, err)
-		}
-		attachReply := true
-		if parentRec, gerr := publicKnot.GetRecord(ctx, meta.RepoDID, lex.CollectionComment, parsedReply.RKey); gerr == nil {
-			if _, cerr := syntax.ParseCID(parentRec.CID); cerr == nil {
-				replyCID = parentRec.CID
-			}
-		} else if isHTTPNotFound(gerr) {
-			attachReply = false
-			preWriteWarning = append(preWriteWarning, fmt.Sprintf("reply target %s no longer exists; posted unthreaded reply", replyURI))
-		}
-		if attachReply {
-			record["replyTo"] = &comatproto.RepoStrongRef{
-				LexiconTypeID: "com.atproto.repo.strongRef",
-				Uri:           replyURI,
-				Cid:           replyCID,
-			}
+		preWriteWarning = append(preWriteWarning, warnings...)
+		if replyRef != nil {
+			record["replyTo"] = replyRef
 		}
 	}
 
@@ -298,31 +472,37 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 	if err != nil {
 		return nil, fmt.Errorf("encode comment record: %w", err)
 	}
-	if err := c.validator.ValidateJSON(lex.CollectionComment, encodedRecord); err != nil {
-		return nil, fmt.Errorf("validate comment record: %w", err)
+	if valErr := c.validator.ValidateJSON(lex.CollectionComment, encodedRecord); valErr != nil {
+		return nil, fmt.Errorf("validate comment record: %w", valErr)
 	}
 
-	procedure := "com.atproto.repo.createRecord"
-	targetRkey := createRkey
-	input := map[string]any{
-		"repo":       meta.RepoDID,
-		"collection": lex.CollectionComment,
-		"rkey":       createRkey,
-		"record":     record,
+	sub := commentWriteSubmission{
+		procedure:  "com.atproto.repo.createRecord",
+		targetRkey: keys.createRkey,
+		swapRecord: swapRecord,
+		subjectURI: subjectURI,
+		body:       body,
+		isUpdate:   keys.updateRkey != "",
+		input: map[string]any{
+			"repo":       meta.RepoDID,
+			"collection": lex.CollectionComment,
+			"rkey":       keys.createRkey,
+			"record":     record,
+		},
 	}
-	if updateRkey != "" {
-		procedure = "com.atproto.repo.putRecord"
-		targetRkey = updateRkey
-		input["rkey"] = updateRkey
-		input["swapRecord"] = swapRecord
+	if sub.isUpdate {
+		sub.procedure = "com.atproto.repo.putRecord"
+		sub.targetRkey = keys.updateRkey
+		sub.input["rkey"] = keys.updateRkey
+		sub.input["swapRecord"] = swapRecord
 	}
 
-	serviceToken, err := c.auth.GetServiceAuth(ctx, meta.RepoDID, procedure)
+	serviceToken, err := c.auth.GetServiceAuth(ctx, meta.RepoDID, sub.procedure)
 	if err != nil {
-		if updateRkey != "" && isDefiniteHTTPClientError(err) {
-			return nil, fmt.Errorf("%w: authorize %s: %w", ErrSummaryUpdateUnavailable, procedure, err)
+		if sub.isUpdate && isDefiniteHTTPClientError(err) {
+			return nil, fmt.Errorf("%w: authorize %s: %w", ErrSummaryUpdateUnavailable, sub.procedure, err)
 		}
-		return nil, fmt.Errorf("authorize %s; renew OAuth grants with thimble auth login if needed: %w", procedure, err)
+		return nil, fmt.Errorf("authorize %s; renew OAuth grants with thimble auth login if needed: %w", sub.procedure, err)
 	}
 
 	authedKnot, err := knot.New(knotEndpoint, serviceToken, c.knotOptions())
@@ -330,71 +510,7 @@ func (c *Client) CommentOnPullRequest(ctx context.Context, repoRef, rkey, body s
 		return nil, fmt.Errorf("configure authenticated knot client for %s: %w", knotEndpoint, err)
 	}
 
-	reconcile := func() (knot.Receipt, error) {
-		return c.reconcileCommentWrite(ctx, publicKnot, meta.RepoDID, targetRkey, subjectURI, body, swapRecord)
-	}
-	var receipt knot.Receipt
-	writeErr := authedKnot.Procedure(ctx, procedure, input, &receipt)
-	if updateRkey == "" && isKnotMintsRkeyRejection(writeErr) {
-		// This knot refuses caller-assigned comment rkeys (definite 400, so
-		// nothing was committed). Resend without one and adopt the rkey the
-		// knot minted. Without a known rkey an ambiguous outcome cannot be
-		// reconciled, so it is reported as ambiguous rather than retried.
-		return c.createCommentWithKnotRkey(ctx, authedKnot, knotEndpoint, actorDID.String(), meta.RepoDID, input, preWriteWarning)
-	}
-	switch {
-	case writeErr == nil:
-		if verr := knot.ValidateReceipt(receipt, meta.RepoDID, lex.CollectionComment, targetRkey); verr != nil {
-			// A 2xx with an unusable receipt may still have committed. Attest
-			// only what the origin knot confirms.
-			reconciled, rerr := reconcile()
-			if rerr != nil {
-				return nil, fmt.Errorf("%w: knot %s returned invalid %s receipt: %w (reconcile: %v)", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, verr, rerr)
-			}
-			if reconciled.URI == receipt.URI {
-				reconciled.Change = receipt.Change
-			}
-			receipt = reconciled
-		}
-	case isWriteConflict(writeErr):
-		// A conflict on our caller-assigned rkey (or swap CID) usually means an
-		// earlier ambiguous attempt committed; confirm before declaring failure.
-		reconciled, rerr := reconcile()
-		switch {
-		case rerr == nil:
-			receipt = reconciled
-		case errors.Is(rerr, errReconcileMismatch):
-			if updateRkey != "" {
-				return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w", ErrSummaryUpdateUnavailable, knotEndpoint, procedure, writeErr)
-			}
-			return nil, fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, writeErr)
-		default:
-			return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w (reconcile: %v)", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, writeErr, rerr)
-		}
-	case isDefiniteHTTPClientError(writeErr):
-		if updateRkey != "" {
-			return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w", ErrSummaryUpdateUnavailable, knotEndpoint, procedure, writeErr)
-		}
-		return nil, fmt.Errorf("post PR comment to knot %s (%s): %w", knotEndpoint, procedure, writeErr)
-	default:
-		// Ambiguous outcome (timeout, network error, 5xx, or receipt decode
-		// failure): the knot may commit now or later, so only a confirmed
-		// matching record resolves it.
-		reconciled, rerr := reconcile()
-		if rerr != nil {
-			return nil, fmt.Errorf("%w: post PR comment to knot %s (%s): %w (reconcile: %v)", ErrWriteOutcomeAmbiguous, knotEndpoint, procedure, writeErr, rerr)
-		}
-		receipt = reconciled
-	}
-
-	warnings := append(preWriteWarning, c.finishWrite(ctx, actorDID.String(), receipt)...)
-	return &CreatedRecordResult{
-		URI:      receipt.URI,
-		CID:      receipt.CID,
-		Rkey:     targetRkey,
-		Updated:  updateRkey != "",
-		Warnings: warnings,
-	}, nil
+	return c.executeCommentWrite(ctx, authedKnot, publicKnot, knotEndpoint, actorDID.String(), meta.RepoDID, sub, preWriteWarning)
 }
 
 // reconcileCommentWrite polls the origin knot for targetRkey (bounded by
@@ -468,10 +584,10 @@ func isWriteConflict(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	if apiErr.StatusCode == 409 {
+	if apiErr.StatusCode == http.StatusConflict {
 		return true
 	}
-	if apiErr.StatusCode != 400 {
+	if apiErr.StatusCode != http.StatusBadRequest {
 		return false
 	}
 	switch strings.ToLower(apiErr.Name) {
@@ -486,7 +602,7 @@ func isWriteConflict(err error) bool {
 // themselves and reject an explicit one with 400 InvalidRequest).
 func isKnotMintsRkeyRejection(err error) bool {
 	var apiErr *atclient.APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 {
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 		return false
 	}
 	msg := strings.ToLower(apiErr.Message)
@@ -523,7 +639,7 @@ func (c *Client) createCommentWithKnotRkey(
 	if err != nil {
 		return nil, fmt.Errorf("%w: knot %s returned unparseable receipt URI %q: %w", ErrWriteOutcomeAmbiguous, knotEndpoint, receipt.URI, err)
 	}
-	warnings := append(preWriteWarning, c.finishWrite(ctx, actorDID, receipt)...)
+	warnings := slices.Concat(preWriteWarning, c.finishWrite(ctx, actorDID, receipt))
 	return &CreatedRecordResult{
 		URI:      receipt.URI,
 		CID:      receipt.CID,
@@ -542,11 +658,11 @@ func isHTTPNotFound(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	if apiErr.StatusCode == 404 {
+	if apiErr.StatusCode == http.StatusNotFound {
 		return true
 	}
 	name := strings.ToLower(apiErr.Name)
-	return apiErr.StatusCode == 400 && (name == "recordnotfound" || name == "notfound")
+	return apiErr.StatusCode == http.StatusBadRequest && (name == "recordnotfound" || name == "notfound")
 }
 
 func (c *Client) resolveCommentTicketTarget(ctx context.Context, repoDID, rkey string, opts CommentOptions) (string, string, error) {

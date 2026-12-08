@@ -105,6 +105,33 @@ type anthropicResponse struct {
 
 // Chat sends a Messages API turn and returns the normalized ChatResponse.
 func (p *AnthropicProvider) Chat(ctx context.Context, req ChatRequest) (ChatResponse, error) {
+	body := buildAnthropicRequest(req)
+
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("marshal anthropic request: %w", err)
+	}
+
+	endpoint := p.endpoint()
+	headers := map[string]string{
+		"anthropic-version": anthropicAPIVersion,
+	}
+	if p.apiKey != "" {
+		headers["x-api-key"] = p.apiKey
+	}
+
+	status, raw, err := doJSONRequest(ctx, p.client, endpoint, headers, payload)
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("anthropic request: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return ChatResponse{}, formatProviderAPIError("anthropic", status, raw)
+	}
+
+	return parseAnthropicResponse(status, raw)
+}
+
+func buildAnthropicRequest(req ChatRequest) anthropicRequest {
 	ephemeral := &anthropicCacheControl{Type: "ephemeral"}
 
 	body := anthropicRequest{
@@ -167,28 +194,10 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req ChatRequest) (ChatResp
 			Content: blocks,
 		})
 	}
+	return body
+}
 
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return ChatResponse{}, fmt.Errorf("marshal anthropic request: %w", err)
-	}
-
-	endpoint := p.endpoint()
-	headers := map[string]string{
-		"anthropic-version": anthropicAPIVersion,
-	}
-	if p.apiKey != "" {
-		headers["x-api-key"] = p.apiKey
-	}
-
-	status, raw, err := doJSONRequest(ctx, p.client, endpoint, headers, payload)
-	if err != nil {
-		return ChatResponse{}, fmt.Errorf("anthropic request: %w", err)
-	}
-	if status < 200 || status >= 300 {
-		return ChatResponse{}, formatProviderAPIError("anthropic", status, raw)
-	}
-
+func parseAnthropicResponse(status int, raw []byte) (ChatResponse, error) {
 	var parsed anthropicResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return ChatResponse{}, fmt.Errorf("decode anthropic response: %w", err)

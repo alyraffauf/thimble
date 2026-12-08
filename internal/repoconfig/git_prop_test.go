@@ -19,7 +19,8 @@ import (
 
 func runTestGit(tb testing.TB, dir string, args ...string) string {
 	tb.Helper()
-	cmd := exec.Command("git", args...)
+	//nolint:gosec // test helper runs fixed git binary
+	cmd := exec.CommandContext(tb.Context(), "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=Test",
@@ -53,7 +54,7 @@ type modelNode struct {
 // targets exceeding maxSymlinkTargetBytes).
 func oracleResolveNode(tree map[string]modelNode, relPath string) ([]byte, bool) {
 	cur := relPath
-	for hop := 0; hop < 4; hop++ {
+	for range 4 {
 		node, ok := tree[cur]
 		if !ok {
 			return nil, false
@@ -83,11 +84,10 @@ func oracleResolveNode(tree map[string]modelNode, relPath string) ([]byte, bool)
 func oracleLoadBundle(tree map[string]modelNode, changedFiles []string) (wantCfg Config, wantCfgErr bool, wantDocs []InstructionDoc) {
 	if _, exists := tree[ConfigFileName]; exists {
 		raw, ok := oracleResolveNode(tree, ConfigFileName)
-		if !ok {
+		switch {
+		case !ok, len(raw) > maxConfigFileBytes:
 			wantCfgErr = true
-		} else if len(raw) > maxConfigFileBytes {
-			wantCfgErr = true
-		} else {
+		default:
 			cfg, err := ParseConfig(raw)
 			if err != nil {
 				wantCfgErr = true
@@ -152,7 +152,7 @@ func oracleLoadBundle(tree map[string]modelNode, changedFiles []string) (wantCfg
 		truncated := len(raw) > budget
 		clippedRaw := raw
 		if truncated {
-			s, _ := oracleClipUTF8(string(raw), budget)
+			s := oracleClipUTF8(string(raw), budget)
 			clippedRaw = []byte(s)
 		}
 		content := strings.TrimSpace(string(clippedRaw))
@@ -165,7 +165,7 @@ func oracleLoadBundle(tree map[string]modelNode, changedFiles []string) (wantCfg
 		}
 		seen[sum] = struct{}{}
 		if len(content) > budget {
-			content, _ = oracleClipUTF8(content, budget)
+			content = oracleClipUTF8(content, budget)
 			truncated = true
 		}
 		totalBytes += len(content)
@@ -190,7 +190,7 @@ type loadFromGitSM struct {
 func (sm *loadFromGitSM) writeAndCommit(relPath string, node modelNode) {
 	sm.tb.Helper()
 	full := filepath.Join(sm.repoDir, filepath.FromSlash(relPath))
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 		sm.tb.Fatalf("mkdir %s: %v", full, err)
 	}
 	_ = os.Remove(full)
@@ -199,7 +199,7 @@ func (sm *loadFromGitSM) writeAndCommit(relPath string, node modelNode) {
 			sm.tb.Fatalf("symlink %s -> %s: %v", full, string(node.content), err)
 		}
 	} else {
-		if err := os.WriteFile(full, node.content, 0o644); err != nil {
+		if err := os.WriteFile(full, node.content, 0o600); err != nil {
 			sm.tb.Fatalf("write %s: %v", full, err)
 		}
 	}
@@ -296,7 +296,7 @@ func (sm *loadFromGitSM) InstallReplaceRefSpoof(t *rapid.T) {
 	// Build a minimal tree containing spoofed .thimble.toml and AGENTS.md via git plumbing
 	// so we never disturb the working tree or HEAD.
 	writeBlob := func(body string) string {
-		cmd := exec.Command("git", "hash-object", "-w", "--stdin")
+		cmd := exec.CommandContext(sm.tb.Context(), "git", "hash-object", "-w", "--stdin")
 		cmd.Dir = sm.repoDir
 		cmd.Stdin = strings.NewReader(body)
 		out, err := cmd.CombinedOutput()
@@ -308,7 +308,7 @@ func (sm *loadFromGitSM) InstallReplaceRefSpoof(t *rapid.T) {
 	cfgOID := writeBlob("ignore_paths = [\"**\"]\n")
 	agOID := writeBlob("SPOOFED ATTACKER INSTRUCTIONS")
 	mktreeIn := fmt.Sprintf("100644 blob %s\t.thimble.toml\n100644 blob %s\tAGENTS.md\n", cfgOID, agOID)
-	mktreeCmd := exec.Command("git", "mktree")
+	mktreeCmd := exec.CommandContext(sm.tb.Context(), "git", "mktree")
 	mktreeCmd.Dir = sm.repoDir
 	mktreeCmd.Stdin = strings.NewReader(mktreeIn)
 	treeOut, err := mktreeCmd.CombinedOutput()
@@ -451,16 +451,16 @@ func TestLoadFromGitSecurityAndBatchEdgeCases(t *testing.T) {
 	// - git replace ref attempting to spoof both .thimble.toml and AGENTS.md
 	mustWrite := func(rel, body string) {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	mustSymlink := func(rel, target string) {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(target, full); err != nil {
@@ -522,20 +522,20 @@ func TestLoadFromGitSecurityAndBatchEdgeCases(t *testing.T) {
 	}
 }
 
-func commitTree(t *testing.T, repo string, files map[string]string, symlinks map[string]string) string {
+func commitTree(t *testing.T, repo string, files, symlinks map[string]string) string {
 	t.Helper()
 	for rel, body := range files {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for rel, target := range symlinks {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(target, full); err != nil {
@@ -550,14 +550,13 @@ func commitTree(t *testing.T, repo string, files map[string]string, symlinks map
 // Symlink targets are stored byte-for-byte by Git, so a leading space or
 // trailing newline names a different file than the trimmed target.
 func TestLoadFromGitSymlinkTargetWhitespaceIsSignificant(t *testing.T) {
-	ctx := context.Background()
-
 	t.Run("leading space resolves to the exact file", func(t *testing.T) {
 		repo := initTempGitRepo(t)
+		const leadingSpace = " real.md"
 		head := commitTree(t, repo,
-			map[string]string{"real.md": "trimmed target", " real.md": "exact target"},
-			map[string]string{"AGENTS.md": " real.md"})
-		b := LoadFromGit(ctx, repo, head, nil)
+			map[string]string{"real.md": "trimmed target", leadingSpace: "exact target"},
+			map[string]string{"AGENTS.md": leadingSpace})
+		b := LoadFromGit(t.Context(), repo, head, nil)
 		want := []InstructionDoc{{Path: "AGENTS.md", Content: "exact target"}}
 		if !slices.Equal(b.Instructions, want) {
 			t.Fatalf("Instructions = %+v, want %+v", b.Instructions, want)
@@ -569,7 +568,7 @@ func TestLoadFromGitSymlinkTargetWhitespaceIsSignificant(t *testing.T) {
 		head := commitTree(t, repo,
 			map[string]string{"real.md": "trimmed target"},
 			map[string]string{"AGENTS.md": " real.md"})
-		b := LoadFromGit(ctx, repo, head, nil)
+		b := LoadFromGit(t.Context(), repo, head, nil)
 		if len(b.Instructions) != 0 {
 			t.Fatalf("dangling whitespace symlink loaded %+v", b.Instructions)
 		}
@@ -580,7 +579,7 @@ func TestLoadFromGitSymlinkTargetWhitespaceIsSignificant(t *testing.T) {
 		head := commitTree(t, repo,
 			map[string]string{"real.md": "trimmed target"},
 			map[string]string{"CLAUDE.md": "real.md\n"})
-		b := LoadFromGit(ctx, repo, head, nil)
+		b := LoadFromGit(t.Context(), repo, head, nil)
 		if len(b.Instructions) != 0 {
 			t.Fatalf("symlink to %q loaded trimmed target: %+v", "real.md\n", b.Instructions)
 		}

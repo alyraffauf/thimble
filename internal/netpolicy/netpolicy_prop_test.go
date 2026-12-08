@@ -116,9 +116,11 @@ func TestIsPublicAddrRangeBoundaries(t *testing.T) {
 			check(a)
 		}
 	}
-	for _, s := range []string{"1.1.1.1", "8.8.8.8", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0",
+	for _, s := range []string{
+		"1.1.1.1", "8.8.8.8", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0",
 		"172.15.255.255", "172.32.0.0", "192.0.1.255", "192.88.98.255", "192.88.100.0", "223.255.255.255",
-		"2606:4700:4700::1111", "2001:4860:4860::8888", "2001:200::1", "2003::1", "3fff:1000::1", "5eff::1"} {
+		"2606:4700:4700::1111", "2001:4860:4860::8888", "2001:200::1", "2003::1", "3fff:1000::1", "5eff::1",
+	} {
 		addr := netip.MustParseAddr(s)
 		if !IsPublicAddr(addr) || !refIsPublic(addr) {
 			t.Fatalf("expected %s to be public (prod=%v ref=%v)", s, IsPublicAddr(addr), refIsPublic(addr))
@@ -276,7 +278,10 @@ func TestPropNewHTTPClientPolicy(t *testing.T) {
 		if built == base || built.Timeout != base.Timeout {
 			t.Fatalf("NewHTTPClient must return a copy preserving Timeout")
 		}
-		req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.com", http.NoBody)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext failed: %v", err)
+		}
 		if err := built.CheckRedirect(req, nil); !errors.Is(err, ErrDestinationBlocked) {
 			t.Fatalf("redirects must be refused with ErrDestinationBlocked, got %v", err)
 		}
@@ -290,7 +295,9 @@ func TestPropNewHTTPClientPolicy(t *testing.T) {
 			return
 		}
 		tr, ok := built.Transport.(*http.Transport)
-		if !ok || tr == origTransport || tr.Proxy != nil || tr.DialTLSContext != nil || tr.DialTLS != nil || tr.DialContext == nil {
+		if !ok || tr == origTransport || tr.Proxy != nil || tr.DialTLSContext != nil ||
+			tr.DialTLS != nil || //nolint:staticcheck // verify deprecated DialTLS hook is cleared
+			tr.DialContext == nil {
 			t.Fatalf("strict transport must be a clone with Proxy/DialTLS cleared and DialContext set: %+v", tr)
 		}
 	})
@@ -313,12 +320,28 @@ func TestNewHTTPClientBlocksLoopbackAndRedirects(t *testing.T) {
 
 	strict := NewHTTPClient(nil, false)
 	for _, u := range []string{target.URL, strings.Replace(target.URL, "127.0.0.1", "[::ffff:127.0.0.1]", 1), strings.Replace(target.URL, "127.0.0.1", "localhost", 1)} {
-		if _, err := strict.Get(u); !errors.Is(err, ErrDestinationBlocked) {
+		req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, u, http.NoBody)
+		if reqErr != nil {
+			t.Fatalf("NewRequestWithContext %s: %v", u, reqErr)
+		}
+		resp, err := strict.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, ErrDestinationBlocked) {
 			t.Fatalf("strict GET %s: want ErrDestinationBlocked, got %v", u, err)
 		}
 	}
 	permissive := NewHTTPClient(nil, true)
-	if _, err := permissive.Get(redirector.URL); !errors.Is(err, ErrDestinationBlocked) {
+	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, redirector.URL, http.NoBody)
+	if reqErr != nil {
+		t.Fatalf("NewRequestWithContext %s: %v", redirector.URL, reqErr)
+	}
+	resp, err := permissive.Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, ErrDestinationBlocked) {
 		t.Fatalf("redirect: want ErrDestinationBlocked, got %v", err)
 	}
 	if n := targetHits.Load(); n != 0 {
@@ -381,7 +404,7 @@ func FuzzCheckEndpoint(f *testing.F) {
 			t.Fatalf("CheckEndpoint(%q, %v) returned unsafe URL %q", raw, allow, got)
 		}
 		scheme := strings.ToLower(u.Scheme)
-		if scheme != "https" && !(allow && scheme == "http" && IsLoopbackHost(u.Hostname())) {
+		if scheme != "https" && (!allow || scheme != "http" || !IsLoopbackHost(u.Hostname())) {
 			t.Fatalf("CheckEndpoint(%q, %v) allowed scheme %q", raw, allow, scheme)
 		}
 		if !allow && IsDisallowedHostname(u.Hostname()) {

@@ -242,6 +242,8 @@ func truncateText(s string, maxBytes int) string {
 // decodeToolArgs decodes raw JSON object tool input into dst. When strict is
 // true, unknown fields are rejected. Trailing non-whitespace tokens are always
 // rejected.
+//
+//nolint:forbidigo // JSON decoding boundary accepting caller-typed tool argument structs
 func decodeToolArgs(raw json.RawMessage, dst any, strict bool) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -257,7 +259,7 @@ func decodeToolArgs(raw json.RawMessage, dst any, strict bool) error {
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	var trailing any
+	var trailing json.RawMessage
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return errors.New("unexpected trailing JSON data in arguments")
 	}

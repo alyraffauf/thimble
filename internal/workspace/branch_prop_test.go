@@ -16,7 +16,8 @@ import (
 // so the tests compare against it instead of a hand-copied oracle.
 func gitAcceptsBranch(tb testing.TB, name string) bool {
 	tb.Helper()
-	cmd := exec.Command("git", "check-ref-format", "refs/heads/"+name)
+	//nolint:gosec // test oracle invokes fixed git binary with generated branch name
+	cmd := exec.CommandContext(tb.Context(), "git", "check-ref-format", "refs/heads/"+name)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -47,7 +48,7 @@ func genValidBranchSegment(t *rapid.T) string {
 	var b strings.Builder
 	b.WriteString(first)
 	chars := []string{"a", "b", "z", "0", "9", "-", "_", ".", "@", "é"}
-	for i := 0; i < bodyLen; i++ {
+	for range bodyLen {
 		ch := rapid.SampledFrom(chars).Draw(t, "segCh")
 		prev := b.String()
 		if ch == "." && strings.HasSuffix(prev, ".") {
@@ -256,12 +257,12 @@ func FuzzIsValidBranchName(f *testing.F) {
 			strings.ContainsAny(name, ":^~?*[\\ \t\r\n") {
 			t.Fatalf("accepted branch name %q violated security invariant", name)
 		}
-		for i := 0; i < len(name); i++ {
+		for i := range len(name) {
 			if name[i] <= 0x20 || name[i] == 0x7f {
 				t.Fatalf("accepted branch name %q contains control/space byte 0x%02x", name, name[i])
 			}
 		}
-		for _, seg := range strings.Split(name, "/") {
+		for seg := range strings.SplitSeq(name, "/") {
 			if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
 				t.Fatalf("accepted branch name %q has illegal segment %q", name, seg)
 			}

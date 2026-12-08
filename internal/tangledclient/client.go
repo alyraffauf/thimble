@@ -10,6 +10,11 @@ import (
 	"strings"
 	"time"
 
+	comatproto "github.com/bluesky-social/indigo/api/atproto"
+	"github.com/bluesky-social/indigo/atproto/atclient"
+	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/bluesky-social/indigo/atproto/syntax"
+
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/alyraffauf/thimble/internal/knot"
@@ -18,10 +23,6 @@ import (
 	"github.com/alyraffauf/thimble/internal/netpolicy"
 	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/alyraffauf/thimble/internal/xrpcclient"
-	comatproto "github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atclient"
-	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 const defaultMaxJSONResponseBytes int64 = 16 << 20
@@ -181,7 +182,7 @@ func (c *Client) spindleOptions() spindle.Options {
 }
 
 // ResolveAccount resolves an ATProto handle or DID to its canonical DID and handle.
-func (c *Client) ResolveAccount(ctx context.Context, raw string) (did string, handle string, err error) {
+func (c *Client) ResolveAccount(ctx context.Context, raw string) (did, handle string, err error) {
 	clean := strings.TrimPrefix(strings.TrimSpace(raw), "@")
 	if clean == "" {
 		return "", "", errors.New("empty account identifier")
@@ -209,16 +210,16 @@ func (c *Client) resolveRepoRef(ctx context.Context, raw string) (RepoMeta, erro
 		return RepoMeta{}, err
 	}
 	if ref.IsDID() {
-		meta, err := c.getRepoByDID(ctx, ref.DID)
-		if err == nil {
+		meta, getErr := c.getRepoByDID(ctx, ref.DID)
+		if getErr == nil {
 			return meta, nil
 		}
 		if ctx.Err() != nil {
-			return RepoMeta{}, err
+			return RepoMeta{}, getErr
 		}
 		manifest, merr := c.GetRepoManifest(ctx, ref.DID)
 		if merr != nil {
-			return RepoMeta{}, errors.Join(err, merr)
+			return RepoMeta{}, errors.Join(getErr, merr)
 		}
 		return manifest, nil
 	}
@@ -369,8 +370,7 @@ func shouldFallbackToKnot(ctx context.Context, err error) bool {
 	if errors.Is(err, ErrResponseDecode) || errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, ErrResponseTooLarge) {
 		return false
 	}
-	var apiErr *atclient.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*atclient.APIError](err); ok {
 		if apiErr.StatusCode >= 500 || apiErr.StatusCode == http.StatusNotFound {
 			return true
 		}
@@ -392,11 +392,11 @@ func queryWithKnotFallback[T any](ctx context.Context, c *Client, repoDID string
 	}
 	knotClient, resolveErr := c.knotAPIClient(ctx, repoDID)
 	if resolveErr != nil {
-		return out, fmt.Errorf("resolve knot fallback: %w (appview: %v)", resolveErr, appErr)
+		return out, fmt.Errorf("resolve knot fallback: %w (appview: %s)", resolveErr, appErr.Error())
 	}
 	out, knotErr := query(knotClient)
 	if knotErr != nil {
-		return out, fmt.Errorf("from knot: %w (appview: %v)", knotErr, appErr)
+		return out, fmt.Errorf("from knot: %w (appview: %s)", knotErr, appErr.Error())
 	}
 	return out, nil
 }

@@ -13,14 +13,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/coder/websocket"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 )
 
 // countingConn counts bytes the client pulls off the socket.
 type countingConn struct {
 	net.Conn
+
 	read *atomic.Int64
 }
 
@@ -36,17 +38,18 @@ func (c countingConn) Read(p []byte) (int, error) {
 func TestPropCollectLogsWireConsumptionBounded(t *testing.T) {
 	t.Parallel()
 
-	var frames atomic.Value
-	frames.Store([][]byte(nil))
+	var frames atomic.Pointer[[][]byte]
+	var emptyFrames [][]byte
+	frames.Store(&emptyFrames)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
-		defer conn.CloseNow()
+		defer func() { _ = conn.CloseNow() }()
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		for _, f := range frames.Load().([][]byte) {
+		for _, f := range *frames.Load() {
 			if err := conn.Write(ctx, websocket.MessageBinary, f); err != nil {
 				return
 			}
@@ -91,7 +94,7 @@ func TestPropCollectLogsWireConsumptionBounded(t *testing.T) {
 		big := append(encodeUnknownFrame("#blob"), bytes.Repeat([]byte{0}, bigLen)...)
 		script = append(script, big)
 		maxRead := smallTotal + rapid.IntRange(1, 4096).Draw(t, "budget_slack")
-		frames.Store(script)
+		frames.Store(&script)
 
 		consumed.Store(0)
 		res, err := client.CollectLogs(context.Background(), "did:plc:repo", "pipe", LogCollectionOptions{
@@ -119,7 +122,10 @@ func TestPropCollectLogsWireConsumptionBounded(t *testing.T) {
 // and chunked encodings, and expects rejection through the public API.
 func TestQueryPipelinesRejectsPaddedResponses(t *testing.T) {
 	t.Parallel()
-	valid, _ := json.Marshal(QueryPipelinesOutput{Pipelines: []Pipeline{{ID: "p1", Commit: "abc", Workflows: []Workflow{}}}, Total: 1})
+	valid, err := json.Marshal(QueryPipelinesOutput{Pipelines: []Pipeline{{ID: "p1", Commit: "abc", Workflows: []Workflow{}}}, Total: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
 	const limit = 1024
 	cases := []struct {
 		name string
@@ -139,7 +145,9 @@ func TestQueryPipelinesRejectsPaddedResponses(t *testing.T) {
 					return
 				}
 				_, _ = w.Write(tc.body[:len(tc.body)/2])
-				w.(http.Flusher).Flush()
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
 				_, _ = w.Write(tc.body[len(tc.body)/2:])
 			}))
 			client, err := New(srv.URL, Options{AllowPrivateDestinations: true, MaxResponseBytes: limit})

@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+
+	"github.com/alyraffauf/thimble/internal/spindle"
 )
 
 const (

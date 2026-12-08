@@ -6,8 +6,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/alyraffauf/thimble/internal/spindle"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/spindle"
 )
 
 func TestExtractIssueCandidatesInvariants(t *testing.T) {
@@ -65,7 +66,7 @@ func TestFormatLogTailUTF8AndBoundInvariants(t *testing.T) {
 		nEvents := rapid.IntRange(1, 20).Draw(rt, "n_events")
 		maxBytes := rapid.IntRange(20, 400).Draw(rt, "max_bytes")
 		events := make([]spindle.PipelineLogEvent, nEvents)
-		for i := 0; i < nEvents; i++ {
+		for i := range nEvents {
 			line := fmt.Sprintf("step-%d: %s — ✓", i, rapid.StringMatching(`[a-z0-9 ]{5,40}`).Draw(rt, fmt.Sprintf("line_%d", i)))
 			events[i] = spindle.PipelineLogEvent{
 				Data: &spindle.PipelineLogData{Content: line},

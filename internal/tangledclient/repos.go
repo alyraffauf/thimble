@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/alyraffauf/thimble/internal/spindle"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+
+	"github.com/alyraffauf/thimble/internal/spindle"
 )
 
 const (
@@ -141,7 +142,7 @@ func fetchAllPages[T any](ctx context.Context, maxItems int, fetch func(context.
 	var all []T
 	cursor := ""
 	seen := make(map[string]struct{})
-	for page := 0; page < maxPaginationPages; page++ {
+	for range maxPaginationPages {
 		items, nextCursor, err := fetch(ctx, cursor)
 		if err != nil {
 			return nil, err

@@ -8,10 +8,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+
 	"github.com/alyraffauf/thimble/internal/gitcmd"
 	"github.com/alyraffauf/thimble/internal/lex"
 	"github.com/alyraffauf/thimble/internal/lex/tangled"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 // ListItemsOptions configures list_issues filtering.
@@ -180,6 +181,107 @@ func (c *Client) DiffPullRequest(ctx context.Context, repoRef, rkey string) (*Pu
 	}, nil
 }
 
+type rawTicketItem struct {
+	summary   TicketSummary
+	labelKeys []string
+}
+
+type ticketListQuery struct {
+	method            string
+	repoDID           string
+	authorDID         string
+	order             string
+	state             string
+	labels            []string
+	isPull            bool
+	filteringByLabels bool
+	labelByKey        map[string]string
+}
+
+func (c *Client) loadLabelMap(ctx context.Context, repoDID string) (map[string]string, error) {
+	labelDefs, err := c.listLabelDefinitions(ctx, repoDID)
+	if err != nil {
+		return nil, err
+	}
+	labelByKey := make(map[string]string, len(labelDefs))
+	for _, def := range labelDefs {
+		labelByKey[def.Key] = def.Name
+	}
+	return labelByKey, nil
+}
+
+func (c *Client) fetchTicketPage(ctx context.Context, q ticketListQuery, cursor string) ([]rawTicketItem, string, error) {
+	params := map[string]any{"subject": q.repoDID, "limit": 100, "order": q.order}
+	if state := q.state; state != "" {
+		if q.isPull {
+			if state == "merged" {
+				state = "completed"
+			}
+			params["status"] = state
+		} else {
+			params["state"] = state
+		}
+	}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
+	var page struct {
+		Items []struct {
+			Author       string          `json:"author"`
+			URI          string          `json:"uri"`
+			CID          string          `json:"cid"`
+			Value        json.RawMessage `json:"value"`
+			State        string          `json:"state"`
+			CommentCount int64           `json:"commentCount"`
+		} `json:"items"`
+		Cursor string `json:"cursor"`
+	}
+	if err := c.apiClient.Get(ctx, syntax.NSID(q.method), params, &page); err != nil {
+		return nil, "", err
+	}
+	out := make([]rawTicketItem, 0, len(page.Items))
+	for _, item := range page.Items {
+		if q.authorDID != "" && item.Author != q.authorDID {
+			continue
+		}
+		rec, ok := decodeWireTicket(item.Value)
+		if !ok {
+			continue
+		}
+		var names []string
+		if q.filteringByLabels {
+			names = resolveLabelNames(rec.LabelKeys, q.labelByKey)
+			if !hasAllLabels(names, q.labels) {
+				continue
+			}
+		}
+		state := item.State
+		if q.isPull && state == "completed" {
+			state = "merged"
+		}
+		parsed, err := syntax.ParseATURI(item.URI)
+		if err != nil {
+			continue
+		}
+		out = append(out, rawTicketItem{
+			summary: TicketSummary{
+				URI:          item.URI,
+				CID:          item.CID,
+				Rkey:         parsed.RecordKey().String(),
+				Title:        rec.Title,
+				State:        state,
+				AuthorDID:    item.Author,
+				TargetBranch: rec.TargetBranch,
+				Labels:       names,
+				CommentCount: item.CommentCount,
+				CreatedAt:    rec.CreatedAt,
+			},
+			labelKeys: rec.LabelKeys,
+		})
+	}
+	return out, page.Cursor, nil
+}
+
 func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItemsOptions, isPull bool) (*TicketListView, error) {
 	meta, err := c.resolveRepoRef(ctx, repoRef)
 	if err != nil {
@@ -199,13 +301,9 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 	var labelByKey map[string]string
 	filteringByLabels := len(opts.Labels) > 0
 	if filteringByLabels {
-		labelDefs, lerr := c.listLabelDefinitions(ctx, meta.RepoDID)
-		if lerr != nil {
-			return nil, fmt.Errorf("load label definitions for %s: %w", meta.RepoDID, lerr)
-		}
-		labelByKey = make(map[string]string, len(labelDefs))
-		for _, def := range labelDefs {
-			labelByKey[def.Key] = def.Name
+		labelByKey, err = c.loadLabelMap(ctx, meta.RepoDID)
+		if err != nil {
+			return nil, fmt.Errorf("load label definitions for %s: %w", meta.RepoDID, err)
 		}
 	}
 
@@ -216,86 +314,24 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 	if limit > 100 {
 		limit = 100
 	}
-	order := normalizeOrder(opts.Order)
 	method := "org.tangled.repo.listIssues"
 	if isPull {
 		method = "org.tangled.repo.listPulls"
 	}
 
-	type rawTicketItem struct {
-		summary   TicketSummary
-		labelKeys []string
+	query := ticketListQuery{
+		method:            method,
+		repoDID:           meta.RepoDID,
+		authorDID:         authorDID,
+		order:             normalizeOrder(opts.Order),
+		state:             strings.TrimSpace(opts.State),
+		labels:            opts.Labels,
+		isPull:            isPull,
+		filteringByLabels: filteringByLabels,
+		labelByKey:        labelByKey,
 	}
 	rawItems, err := fetchAllPages(ctx, limit, func(ctx context.Context, cursor string) ([]rawTicketItem, string, error) {
-		params := map[string]any{"subject": meta.RepoDID, "limit": 100, "order": order}
-		if state := strings.TrimSpace(opts.State); state != "" {
-			if isPull {
-				if state == "merged" {
-					state = "completed"
-				}
-				params["status"] = state
-			} else {
-				params["state"] = state
-			}
-		}
-		if cursor != "" {
-			params["cursor"] = cursor
-		}
-		var page struct {
-			Items []struct {
-				Author       string          `json:"author"`
-				URI          string          `json:"uri"`
-				CID          string          `json:"cid"`
-				Value        json.RawMessage `json:"value"`
-				State        string          `json:"state"`
-				CommentCount int64           `json:"commentCount"`
-			} `json:"items"`
-			Cursor string `json:"cursor"`
-		}
-		if err := c.apiClient.Get(ctx, syntax.NSID(method), params, &page); err != nil {
-			return nil, "", err
-		}
-		out := make([]rawTicketItem, 0, len(page.Items))
-		for _, item := range page.Items {
-			if authorDID != "" && item.Author != authorDID {
-				continue
-			}
-			rec, ok := decodeWireTicket(item.Value)
-			if !ok {
-				continue
-			}
-			var names []string
-			if filteringByLabels {
-				names = resolveLabelNames(rec.LabelKeys, labelByKey)
-				if !hasAllLabels(names, opts.Labels) {
-					continue
-				}
-			}
-			state := item.State
-			if isPull && state == "completed" {
-				state = "merged"
-			}
-			parsed, err := syntax.ParseATURI(item.URI)
-			if err != nil {
-				continue
-			}
-			out = append(out, rawTicketItem{
-				summary: TicketSummary{
-					URI:          item.URI,
-					CID:          item.CID,
-					Rkey:         parsed.RecordKey().String(),
-					Title:        rec.Title,
-					State:        state,
-					AuthorDID:    item.Author,
-					TargetBranch: rec.TargetBranch,
-					Labels:       names,
-					CommentCount: item.CommentCount,
-					CreatedAt:    rec.CreatedAt,
-				},
-				labelKeys: rec.LabelKeys,
-			})
-		}
-		return out, page.Cursor, nil
+		return c.fetchTicketPage(ctx, query, cursor)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list %s in %s: %w", method, meta.RepoDID, err)
@@ -303,21 +339,9 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 
 	// For unfiltered lists, resolve label names lazily only when at least one
 	// returned ticket actually carries labels.
-	if !filteringByLabels {
-		anyLabels := false
-		for _, item := range rawItems {
-			if len(item.labelKeys) > 0 {
-				anyLabels = true
-				break
-			}
-		}
-		if anyLabels {
-			if defs, lerr := c.listLabelDefinitions(ctx, meta.RepoDID); lerr == nil {
-				labelByKey = make(map[string]string, len(defs))
-				for _, def := range defs {
-					labelByKey[def.Key] = def.Name
-				}
-			}
+	if !filteringByLabels && hasAnyLabelKeys(rawItems) {
+		if defs, lerr := c.loadLabelMap(ctx, meta.RepoDID); lerr == nil {
+			labelByKey = defs
 		}
 	}
 
@@ -330,6 +354,15 @@ func (c *Client) listTickets(ctx context.Context, repoRef string, opts ListItems
 		items = append(items, summary)
 	}
 	return &TicketListView{Repo: meta.RepoDID, Items: items}, nil
+}
+
+func hasAnyLabelKeys(items []rawTicketItem) bool {
+	for _, item := range items {
+		if len(item.labelKeys) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) viewTicketDetail(ctx context.Context, repoRef, rkey string, isPull bool) (*TicketDetailView, error) {

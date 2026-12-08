@@ -90,7 +90,7 @@ func FuzzFormat(f *testing.F) {
 		if !ok {
 			t.Fatalf("Format output missing header separator: %q", out)
 		}
-		for _, line := range strings.Split(header, "\n") {
+		for line := range strings.SplitSeq(header, "\n") {
 			if !strings.HasPrefix(line, "> ") {
 				t.Fatalf("Format header escaped blockquote: %q", line)
 			}

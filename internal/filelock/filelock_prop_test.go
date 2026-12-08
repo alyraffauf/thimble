@@ -172,12 +172,8 @@ func (sm *fileLockSM) Check(t *rapid.T) {
 
 func TestPropFileLock_StateMachine(t *testing.T) {
 	t.Parallel()
-	baseDir := t.TempDir()
 	rapid.Check(t, func(rt *rapid.T) {
-		dir, err := os.MkdirTemp(baseDir, "sm-*")
-		if err != nil {
-			rt.Fatalf("MkdirTemp: %v", err)
-		}
+		dir := t.TempDir()
 		defer func() { _ = os.RemoveAll(dir) }()
 		sm := newFileLockSM(dir)
 		defer sm.cleanup()
@@ -187,14 +183,10 @@ func TestPropFileLock_StateMachine(t *testing.T) {
 
 func TestPropFileLock_ConcurrentMutualExclusion(t *testing.T) {
 	t.Parallel()
-	baseDir := t.TempDir()
 	rapid.Check(t, func(rt *rapid.T) {
 		workers := rapid.IntRange(2, 4).Draw(rt, "workers")
 		rounds := rapid.IntRange(1, 2).Draw(rt, "rounds")
-		dir, err := os.MkdirTemp(baseDir, "mutex-*")
-		if err != nil {
-			rt.Fatalf("MkdirTemp: %v", err)
-		}
+		dir := t.TempDir()
 		defer func() { _ = os.RemoveAll(dir) }()
 		lockPath := filepath.Join(dir, "shared.lock")
 
@@ -204,11 +196,9 @@ func TestPropFileLock_ConcurrentMutualExclusion(t *testing.T) {
 		errCh := make(chan error, workers)
 
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for r := 0; r < rounds; r++ {
+		for range workers {
+			wg.Go(func() {
+				for range rounds {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					rel, err := Acquire(ctx, lockPath, 0o600)
 					cancel()
@@ -224,7 +214,7 @@ func TestPropFileLock_ConcurrentMutualExclusion(t *testing.T) {
 					active.Add(-1)
 					rel()
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		close(errCh)
@@ -250,14 +240,10 @@ func TestPropFileLock_ConcurrentMutualExclusion(t *testing.T) {
 
 func TestPropFileLock_ContentionAndCancellation(t *testing.T) {
 	t.Parallel()
-	baseDir := t.TempDir()
 	rapid.Check(t, func(rt *rapid.T) {
 		numCancel := rapid.IntRange(1, 3).Draw(rt, "num_cancel")
 		numWait := rapid.IntRange(1, 2).Draw(rt, "num_wait")
-		dir, err := os.MkdirTemp(baseDir, "contend-*")
-		if err != nil {
-			rt.Fatalf("MkdirTemp: %v", err)
-		}
+		dir := t.TempDir()
 		defer func() { _ = os.RemoveAll(dir) }()
 		lockPath := filepath.Join(dir, "contend.lock")
 
@@ -270,25 +256,21 @@ func TestPropFileLock_ContentionAndCancellation(t *testing.T) {
 		cancelCtx, cancelAll := context.WithCancel(context.Background())
 		canceledErrs := make(chan error, numCancel)
 		var cancelWG sync.WaitGroup
-		for i := 0; i < numCancel; i++ {
-			cancelWG.Add(1)
-			go func() {
-				defer cancelWG.Done()
+		for range numCancel {
+			cancelWG.Go(func() {
 				rel, err := Acquire(cancelCtx, lockPath, 0o600)
 				if rel != nil {
 					rel()
 				}
 				canceledErrs <- err
-			}()
+			})
 		}
 
 		var waitersSucceeded atomic.Int32
 		waiterErrs := make(chan error, numWait)
 		var waitWG sync.WaitGroup
-		for i := 0; i < numWait; i++ {
-			waitWG.Add(1)
-			go func() {
-				defer waitWG.Done()
+		for range numWait {
+			waitWG.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				rel, err := Acquire(ctx, lockPath, 0o600)
@@ -298,7 +280,7 @@ func TestPropFileLock_ContentionAndCancellation(t *testing.T) {
 				}
 				waitersSucceeded.Add(1)
 				rel()
-			}()
+			})
 		}
 
 		// Cancel the cancelable waiters while lock is still held.

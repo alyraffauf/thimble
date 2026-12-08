@@ -197,8 +197,10 @@ func NewHTTPClient(base *http.Client, allowPrivate bool) *http.Client {
 	var tr *http.Transport
 	if existing, ok := client.Transport.(*http.Transport); ok && existing != nil {
 		tr = existing.Clone()
+	} else if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		tr = def.Clone()
 	} else {
-		tr = http.DefaultTransport.(*http.Transport).Clone()
+		tr = &http.Transport{}
 	}
 	dialer := &net.Dialer{
 		Timeout:   15 * time.Second,

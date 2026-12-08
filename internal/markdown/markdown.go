@@ -41,7 +41,7 @@ func (f *FenceTracker) Step(line string) bool {
 // code block.
 func HasUnclosedFence(text string) bool {
 	var ft FenceTracker
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		ft.Step(line)
 	}
 	return ft.InFence()
@@ -58,7 +58,7 @@ func WrapFence(content, info string) string {
 	b.WriteString(info)
 	b.WriteByte('\n')
 	b.WriteString(content)
-	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+	if content != "" && !strings.HasSuffix(content, "\n") {
 		b.WriteByte('\n')
 	}
 	b.WriteString(fence)
@@ -70,7 +70,7 @@ func WrapFence(content, info string) string {
 // when s starts or ends with a backtick or space.
 func InlineCodeSpan(s string) string {
 	fence := strings.Repeat("`", maxBacktickRun(s)+1)
-	if len(s) > 0 && (s[0] == '`' || s[len(s)-1] == '`' || (s[0] == ' ' && s[len(s)-1] == ' ' && strings.Trim(s, " ") != "")) {
+	if s != "" && (s[0] == '`' || s[len(s)-1] == '`' || (s[0] == ' ' && s[len(s)-1] == ' ' && strings.Trim(s, " ") != "")) {
 		return fence + " " + s + " " + fence
 	}
 	return fence + s + fence
@@ -129,7 +129,7 @@ func skipIndent(line string, maxSpaces int) int {
 
 func maxBacktickRun(s string) int {
 	best, cur := 0, 0
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] == '`' {
 			cur++
 			if cur > best {

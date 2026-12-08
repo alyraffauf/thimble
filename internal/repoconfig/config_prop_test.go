@@ -13,12 +13,12 @@ import (
 
 // oracleClipUTF8 independently clips s to at most maxBytes without splitting
 // multi-byte UTF-8 runes (does not call gitcmd.ClipUTF8).
-func oracleClipUTF8(s string, maxBytes int) (string, bool) {
+func oracleClipUTF8(s string, maxBytes int) string {
 	if maxBytes <= 0 {
-		return "", len(s) > 0
+		return ""
 	}
 	if len(s) <= maxBytes {
-		return s, false
+		return s
 	}
 	cut := 0
 	for i, r := range s {
@@ -31,7 +31,7 @@ func oracleClipUTF8(s string, maxBytes int) (string, bool) {
 		}
 		cut = i + sz
 	}
-	return s[:cut], true
+	return s[:cut]
 }
 
 type generatedTOMLConfig struct {
@@ -101,7 +101,7 @@ func genValidTOMLConfig(t *rapid.T) generatedTOMLConfig {
 		ti := strings.TrimSpace(instr)
 		if tp != "" && ti != "" {
 			if len(ti) > maxPathInstructionBytes {
-				clipped, _ := oracleClipUTF8(ti, maxPathInstructionBytes)
+				clipped := oracleClipUTF8(ti, maxPathInstructionBytes)
 				ti = clipped + "\n...[truncated]"
 			}
 			wantRules = append(wantRules, PathInstruction{Path: tp, Instructions: ti})
@@ -242,8 +242,8 @@ func TestParseConfigExactBoundaries(t *testing.T) {
 	if !slices.Equal(cfg.IgnorePaths, []string{"*.go"}) {
 		t.Fatalf("unexpected IgnorePaths at exact limit: %q", cfg.IgnorePaths)
 	}
-	over := append(exact, 'b')
-	if _, err := ParseConfig(over); err == nil {
+	over := append(slices.Clone(exact), 'b')
+	if _, overErr := ParseConfig(over); overErr == nil {
 		t.Fatalf("ParseConfig at maxConfigFileBytes+1 should fail")
 	}
 

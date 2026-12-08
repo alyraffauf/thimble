@@ -114,9 +114,15 @@ func (p *fakePDS) counts() (reuses, creates int) {
 	return p.reuses, p.creates
 }
 
+func writeJSON(w http.ResponseWriter, v map[string]string) {
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
 func writeXRPCError(w http.ResponseWriter, name string) {
 	w.WriteHeader(http.StatusBadRequest)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": name, "message": name})
+	writeJSON(w, map[string]string{"error": name, "message": name})
 }
 
 func (p *fakePDS) serve(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +134,7 @@ func (p *fakePDS) serve(w http.ResponseWriter, r *http.Request) {
 		p.creates++
 		acc, ref := p.issueLocked(p.newAccessUses())
 		p.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, map[string]string{
 			"did": p.did.String(), "handle": p.handle.String(), "accessJwt": acc, "refreshJwt": ref,
 		})
 	case "/xrpc/com.atproto.server.refreshSession":
@@ -149,7 +155,7 @@ func (p *fakePDS) serve(w http.ResponseWriter, r *http.Request) {
 			p.spentRefresh[bearer] = true
 			acc, ref := p.issueLocked(p.newAccessUses())
 			p.mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			writeJSON(w, map[string]string{
 				"did": p.did.String(), "handle": p.handle.String(), "accessJwt": acc, "refreshJwt": ref,
 			})
 		case p.spentRefresh[bearer]:
@@ -175,11 +181,11 @@ func (p *fakePDS) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.URL.Path {
 		case "/xrpc/com.atproto.server.getServiceAuth":
-			_ = json.NewEncoder(w).Encode(map[string]any{"token": "svc-" + bearer})
+			writeJSON(w, map[string]string{"token": "svc-" + bearer})
 		case "/xrpc/com.atproto.server.getSession":
-			_ = json.NewEncoder(w).Encode(map[string]any{"did": p.did.String(), "handle": p.handle.String()})
+			writeJSON(w, map[string]string{"did": p.did.String(), "handle": p.handle.String()})
 		default:
-			_ = json.NewEncoder(w).Encode(map[string]any{"uri": "at://x/y/z", "cid": "bafy"})
+			writeJSON(w, map[string]string{"uri": "at://x/y/z", "cid": "bafy"})
 		}
 	case "/xrpc/com.atproto.server.deleteSession":
 		w.WriteHeader(http.StatusOK)
@@ -253,15 +259,15 @@ func TestStoredSessionOperationsLockEveryStoreBeforeResolving(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 
 			fileSession := pds.seed(pds.did, 0) // expired: the call must refresh
-			if err := mgr.insecureStore.SavePasswordLogin("file.example.com", fileSession, true); err != nil {
+			if err = mgr.insecureStore.SavePasswordLogin("file.example.com", fileSession, true); err != nil {
 				t.Fatal(err)
 			}
 			unlockKeyring()
 
 			select {
 			case <-entered:
-			case err := <-done:
-				t.Fatalf("operation finished without refreshing: %v", err)
+			case opErr := <-done:
+				t.Fatalf("operation finished without refreshing: %v", opErr)
 			case <-ctx.Done():
 				t.Fatal("refresh never started")
 			}
@@ -273,7 +279,7 @@ func TestStoredSessionOperationsLockEveryStoreBeforeResolving(t *testing.T) {
 				t.Fatal("file-store lock was free while the file session was being refreshed")
 			}
 			release()
-			if err := <-done; err != nil {
+			if err = <-done; err != nil {
 				t.Fatalf("operation: %v", err)
 			}
 			stored, _, err := mgr.insecureStore.GetPasswordSession()
@@ -294,14 +300,14 @@ func TestGuardedOAuthStoreFileRefreshIsCompareAndSwap(t *testing.T) {
 	session := func(refresh string) oauth.ClientSessionData {
 		return oauth.ClientSessionData{AccountDID: did, SessionID: "s", AccessToken: "a-" + refresh, RefreshToken: refresh}
 	}
-	if err := mgr.insecureStore.SaveOAuthLogin(session("r-current"), "h", "cb", "cid", true); err != nil {
+	if err = mgr.insecureStore.SaveOAuthLogin(session("r-current"), "h", "cb", "cid", true); err != nil {
 		t.Fatal(err)
 	}
 	guarded := &guardedOAuthStore{
 		mgr: mgr, source: sessionSourceInsecureFile, inner: mgr.insecureStore,
 		expectedRefresh: "r-stale", callerHoldsLock: true,
 	}
-	if err := guarded.SaveSession(ctx, session("r-from-stale")); err != nil {
+	if err = guarded.SaveSession(ctx, session("r-from-stale")); err != nil {
 		t.Fatal(err)
 	}
 	got, err := mgr.insecureStore.GetSession(ctx, did, "")
@@ -313,7 +319,7 @@ func TestGuardedOAuthStoreFileRefreshIsCompareAndSwap(t *testing.T) {
 	}
 
 	guarded.expectedRefresh = "r-current"
-	if err := guarded.SaveSession(ctx, session("r-next")); err != nil {
+	if err = guarded.SaveSession(ctx, session("r-next")); err != nil {
 		t.Fatal(err)
 	}
 	got, err = mgr.insecureStore.GetSession(ctx, did, "")
@@ -350,31 +356,31 @@ func TestOAuthClientIdentityTravelsWithSecret(t *testing.T) {
 	}
 
 	// A refresh keeps the identity stored with the session.
-	if applied, err := store.RefreshSession("r2", session("r3")); !applied || err != nil {
-		t.Fatalf("RefreshSession = (%v, %v)", applied, err)
+	if applied, refreshErr := store.RefreshSession("r2", session("r3")); !applied || refreshErr != nil {
+		t.Fatalf("RefreshSession = (%v, %v)", applied, refreshErr)
 	}
-	if resolved, err := store.ResolveOAuthClient(account); err != nil || resolved.ClientID != "client-2" {
-		t.Fatalf("identity after refresh = (%+v, %v), want client-2", resolved, err)
+	if resolved, resolveErr := store.ResolveOAuthClient(account); resolveErr != nil || resolved.ClientID != "client-2" {
+		t.Fatalf("identity after refresh = (%+v, %v), want client-2", resolved, resolveErr)
 	}
 
 	// Legacy secrets (raw ClientSessionData, no "v") fall back to the index
 	// and are upgraded to the envelope on the next refresh.
-	raw, err := json.Marshal(session("legacy"))
+	raw, err := json.Marshal(session("legacy")) //nolint:gosec // test marshals OAuth session fixture
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := backend.Set(keyringService, sessionKey(did.String()), string(raw)); err != nil {
+	if err = backend.Set(keyringService, sessionKey(did.String()), string(raw)); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.GetSession(ctx, did, "")
 	if err != nil || got.RefreshToken != "legacy" {
 		t.Fatalf("GetSession(legacy) = (%+v, %v)", got, err)
 	}
-	if resolved, err := store.ResolveOAuthClient(account); err != nil || resolved.ClientID != "client-1" {
-		t.Fatalf("legacy identity = (%+v, %v), want index client-1", resolved, err)
+	if resolved, resolveErr := store.ResolveOAuthClient(account); resolveErr != nil || resolved.ClientID != "client-1" {
+		t.Fatalf("legacy identity = (%+v, %v), want index client-1", resolved, resolveErr)
 	}
-	if applied, err := store.RefreshSession("legacy", session("r4")); !applied || err != nil {
-		t.Fatalf("RefreshSession(legacy) = (%v, %v)", applied, err)
+	if applied, refreshErr := store.RefreshSession("legacy", session("r4")); !applied || refreshErr != nil {
+		t.Fatalf("RefreshSession(legacy) = (%v, %v)", applied, refreshErr)
 	}
 	stored, _ := backend.rawValue(keyringService, sessionKey(did.String()))
 	var env oauthSecretEnvelope
@@ -489,35 +495,39 @@ func TestDeactivateUnreadableFileDoesNotQuarantine(t *testing.T) {
 
 // paddedPasswordSession returns a session whose encoding, as measured by
 // size, is exactly target bytes. Each padding byte adds one encoded byte.
-func paddedPasswordSession(t testing.TB, target int, size func(atclient.PasswordSessionData) int) atclient.PasswordSessionData {
-	t.Helper()
+func paddedPasswordSession(tb testing.TB, target int, size func(atclient.PasswordSessionData) int) atclient.PasswordSessionData {
+	tb.Helper()
 	sess := atclient.PasswordSessionData{AccountDID: "did:plc:size1111size1111size1111", Host: "https://pds.example.com", RefreshToken: "r"}
 	base := size(sess)
 	if base > target {
-		t.Fatalf("base encoding %d exceeds target %d", base, target)
+		tb.Fatalf("base encoding %d exceeds target %d", base, target)
 	}
 	sess.AccessToken = strings.Repeat("a", target-base)
 	if got := size(sess); got != target {
-		t.Fatalf("padded encoding is %d bytes, want %d", got, target)
+		tb.Fatalf("padded encoding is %d bytes, want %d", got, target)
 	}
 	return sess
 }
 
-func fileRecordSize(t testing.TB) func(atclient.PasswordSessionData) int {
+func fileRecordSize(tb testing.TB) func(atclient.PasswordSessionData) int {
+	tb.Helper()
 	return func(s atclient.PasswordSessionData) int {
+		tb.Helper()
 		data, err := json.Marshal(credentialRecord{Handle: "h", Session: &s, Active: true})
 		if err != nil {
-			t.Fatal(err)
+			tb.Fatal(err)
 		}
 		return len(data)
 	}
 }
 
-func keyringSecretSize(t testing.TB) func(atclient.PasswordSessionData) int {
+func keyringSecretSize(tb testing.TB) func(atclient.PasswordSessionData) int {
+	tb.Helper()
 	return func(s atclient.PasswordSessionData) int {
-		data, err := json.Marshal(s)
+		tb.Helper()
+		data, err := json.Marshal(s) //nolint:gosec // test helper measures PasswordSessionData JSON size
 		if err != nil {
-			t.Fatal(err)
+			tb.Fatal(err)
 		}
 		return len(data)
 	}
@@ -653,7 +663,11 @@ func TestPasswordRefreshPersistsAfterTransientGetFault(t *testing.T) {
 		if err := client.Get(ctx, "com.atproto.server.getSession", nil, &out); err != nil {
 			return fmt.Errorf("second call: %w", err)
 		}
-		_, latest = client.Auth.(*atclient.PasswordAuth).GetTokens()
+		pwAuth, ok := client.Auth.(*atclient.PasswordAuth)
+		if !ok {
+			return fmt.Errorf("unexpected auth type %T", client.Auth)
+		}
+		_, latest = pwAuth.GetTokens()
 		return nil
 	})
 	if err != nil {
@@ -687,9 +701,7 @@ func TestMultiManagerConcurrentRefreshOneTimeTokens(t *testing.T) {
 	errs := make(chan error, len(managers)*workersPerManager*opsPerWorker)
 	for _, mgr := range managers {
 		for w := range workersPerManager {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for i := range opsPerWorker {
 					var err error
 					if (w+i)%3 == 0 {
@@ -701,7 +713,7 @@ func TestMultiManagerConcurrentRefreshOneTimeTokens(t *testing.T) {
 						errs <- err
 					}
 				}
-			}()
+			})
 		}
 	}
 	wg.Wait()

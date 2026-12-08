@@ -3,6 +3,7 @@ package daemon
 import (
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -50,7 +51,7 @@ func TestRecordStaticAnalysisUptake(t *testing.T) {
 			d := &Daemon{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), metrics: m}
 			d.recordStaticAnalysisUptake(reviewJob{}, tc.report, tc.posted)
 			rec := httptest.NewRecorder()
-			m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+			m.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))
 			body := rec.Body.String()
 			for _, w := range tc.want {
 				if !strings.Contains(body, w+"\n") {

@@ -17,15 +17,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/atpauth"
-	"github.com/alyraffauf/thimble/internal/knot"
-	"github.com/alyraffauf/thimble/internal/lex"
-	"github.com/alyraffauf/thimble/internal/xrpcclient"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/ipfs/go-cid"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/atpauth"
+	"github.com/alyraffauf/thimble/internal/knot"
+	"github.com/alyraffauf/thimble/internal/lex"
+	"github.com/alyraffauf/thimble/internal/xrpcclient"
 )
 
 // --- Independent generators ---
@@ -142,7 +143,10 @@ func refQueueable(entry AttestationEntry) bool {
 	if len(entry.Change) > 16<<10 {
 		return false
 	}
-	raw, _ := json.Marshal(entry)
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return false
+	}
 	return len(raw) <= 64<<10
 }
 
@@ -276,9 +280,7 @@ func (m *attestationQueueSM) ListPending(t *rapid.T) {
 		t.Fatalf("Pending(%s) error: %v", actor, err)
 	}
 	want := m.sortedPending(actor)
-	if len(got) == 0 && len(want) == 0 {
-		// ok (nil vs empty slice)
-	} else if !reflect.DeepEqual(got, want) {
+	if (len(got) != 0 || len(want) != 0) && !reflect.DeepEqual(got, want) {
 		t.Fatalf("Pending(%s) mismatch:\n got: %+v\nwant: %+v", actor, got, want)
 	}
 	if len(warnings) != len(m.corrupted[actor]) {
@@ -463,11 +465,14 @@ func (m *attestationQueueSM) InjectCorruptedFile(t *rapid.T) {
 		m.corrupted[actor][name] = struct{}{}
 	case 2: // filename does not match entry.Rkey
 		name := fmt.Sprintf("mismatch-%d.json", m.corruptID)
-		raw, _ := json.Marshal(AttestationEntry{
+		raw, err := json.Marshal(AttestationEntry{
 			Rkey:      validTID,
 			Subject:   AttestationSubject{URI: validURI, CID: validCID},
 			CreatedAt: "2026-06-01T12:00:00Z",
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -475,11 +480,14 @@ func (m *attestationQueueSM) InjectCorruptedFile(t *rapid.T) {
 	case 3: // invalid TID (even matching filename)
 		badKey := fmt.Sprintf("not-a-tid-%d", m.corruptID)
 		name := badKey + ".json"
-		raw, _ := json.Marshal(AttestationEntry{
+		raw, err := json.Marshal(AttestationEntry{
 			Rkey:      badKey,
 			Subject:   AttestationSubject{URI: validURI, CID: validCID},
 			CreatedAt: "2026-06-01T12:00:00Z",
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -489,11 +497,14 @@ func (m *attestationQueueSM) InjectCorruptedFile(t *rapid.T) {
 		if _, exists := m.pending[actor][validTID]; exists {
 			return
 		}
-		raw, _ := json.Marshal(AttestationEntry{
+		raw, err := json.Marshal(AttestationEntry{
 			Rkey:      validTID,
 			Subject:   AttestationSubject{URI: "https://not-an-aturi", CID: validCID},
 			CreatedAt: "2026-06-01T12:00:00Z",
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -503,11 +514,14 @@ func (m *attestationQueueSM) InjectCorruptedFile(t *rapid.T) {
 		if _, exists := m.pending[actor][validTID]; exists {
 			return
 		}
-		raw, _ := json.Marshal(AttestationEntry{
+		raw, err := json.Marshal(AttestationEntry{
 			Rkey:      validTID,
 			Subject:   AttestationSubject{URI: validURI, CID: "bad!cid"},
 			CreatedAt: "2026-06-01T12:00:00Z",
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -600,16 +614,12 @@ func (m *attestationQueueSM) Check(t *rapid.T) {
 
 func TestStateMachineAttestationQueue(t *testing.T) {
 	t.Parallel()
-	rapid.Check(t, func(t *rapid.T) {
-		dir, err := os.MkdirTemp("", "attq-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer os.RemoveAll(dir)
+	rapid.Check(t, func(rt *rapid.T) {
+		dir := t.TempDir()
 
 		sm := &attestationQueueSM{}
 		sm.init(dir)
-		t.Repeat(rapid.StateMachineActions(sm))
+		rt.Repeat(rapid.StateMachineActions(sm))
 	})
 }
 
@@ -650,12 +660,15 @@ func TestPropAttestationQueueInputValidationAndMemoryMode(t *testing.T) {
 func FuzzParseAttestationQueueFile(f *testing.F) {
 	validTID := "3k2yihcrp6f2c"
 	validCID := makeValidCID([]byte("fuzz-seed"))
-	validJSON, _ := json.Marshal(AttestationEntry{
+	validJSON, err := json.Marshal(AttestationEntry{
 		Rkey:      validTID,
 		Subject:   AttestationSubject{URI: "at://did:plc:abcdefghijklmnopqrstuvwx/org.tangled.feed.comment/" + validTID, CID: validCID},
 		Change:    "chg",
 		CreatedAt: "2026-06-01T12:00:00Z",
 	})
+	if err != nil {
+		f.Fatal(err)
+	}
 	f.Add(validTID+".json", validJSON)
 	f.Add("wrong.json", validJSON)
 	f.Add(validTID+".json", []byte("{invalid"))
@@ -664,9 +677,15 @@ func FuzzParseAttestationQueueFile(f *testing.F) {
 	// Entries straddling the file cap: exactly at, and one byte past, the limit.
 	for _, size := range []int{maxAttestationFileBytes - 1, maxAttestationFileBytes, maxAttestationFileBytes + 1} {
 		entry := AttestationEntry{Rkey: validTID, Subject: AttestationSubject{URI: "at://did:plc:abcdefghijklmnopqrstuvwx/org.tangled.feed.comment/" + validTID, CID: validCID}, CreatedAt: "2026-06-01T12:00:00Z"}
-		base, _ := json.Marshal(entry)
+		base, baseErr := json.Marshal(entry)
+		if baseErr != nil {
+			f.Fatal(baseErr)
+		}
 		entry.Change = strings.Repeat("c", size-len(base)-len(`,"change":""`))
-		raw, _ := json.Marshal(entry)
+		raw, rawErr := json.Marshal(entry)
+		if rawErr != nil {
+			f.Fatal(rawErr)
+		}
 		f.Add(validTID+".json", raw)
 	}
 
@@ -683,7 +702,7 @@ func FuzzParseAttestationQueueFile(f *testing.F) {
 		if err := os.MkdirAll(sub, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		defer os.RemoveAll(sub)
+		defer func() { _ = os.RemoveAll(sub) }()
 		path := filepath.Join(sub, base)
 		if err := os.WriteFile(path, content, 0o600); err != nil {
 			// Skip names rejected by the host OS filesystem (e.g. >255 bytes).
@@ -715,7 +734,7 @@ func FuzzParseAttestationQueueFile(f *testing.F) {
 
 // --- Differential properties for queryWithKnotFallback, GetTicketView, GetPatch ---
 
-type xrpcOutcome int
+type xrpcOutcome int32
 
 const (
 	outcomeOK xrpcOutcome = iota
@@ -762,6 +781,8 @@ func refOutcomeTriggersFallback(oc xrpcOutcome) bool {
 	switch oc {
 	case outcome404NotFound, outcome400XRPCNotSupported, outcome500ServerError:
 		return true
+	case outcomeOK, outcome400RecordNotFound, outcome400BadRequest, outcome401Unauthorized, outcomeInvalidJSON:
+		return false
 	default:
 		return false
 	}
@@ -779,7 +800,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 	patchURI := fmt.Sprintf("at://%s/%s/3k2yihcrp6f2c", repoDID, lex.CollectionPatch)
 	ticketURI := fmt.Sprintf("at://%s/%s/3k2yihcrp6f2c", repoDID, lex.CollectionTicket)
 
-	patchRecordJSON, _ := json.Marshal(map[string]any{
+	patchRecordJSON, err := json.Marshal(map[string]any{
 		"uri": patchURI,
 		"cid": validCID,
 		"value": map[string]any{
@@ -790,36 +811,48 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 			"createdAt": "2026-06-01T12:00:00Z",
 		},
 	})
-	ticketViewJSON, _ := json.Marshal(map[string]any{
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticketViewJSON, err := json.Marshal(map[string]any{
 		"uri":       ticketURI,
 		"cid":       validCID,
 		"createdAt": "2026-06-01T12:00:00Z",
 		"state":     "open",
 		"title":     map[string]any{"$type": "org.tangled.markup.markdown#inline", "text": "PR title"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	var (
+	type fallbackFixture struct {
 		bobbinOutcome atomic.Int32
 		knotOutcome   atomic.Int32
 		knotHits      atomic.Int64
-	)
+		bobbinSrv     *httptest.Server
+		knotSrv       *httptest.Server
+	}
+	newFixture := func(tb testing.TB) *fallbackFixture {
+		tb.Helper()
+		fx := &fallbackFixture{}
+		fx.bobbinSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			oc := xrpcOutcome(fx.bobbinOutcome.Load())
+			if strings.HasSuffix(r.URL.Path, "org.tangled.track.getTicketView") {
+				serveXRPCOutcome(w, oc, ticketViewJSON)
+				return
+			}
+			serveXRPCOutcome(w, oc, patchRecordJSON)
+		}))
+		tb.Cleanup(fx.bobbinSrv.Close)
 
-	bobbinSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		oc := xrpcOutcome(bobbinOutcome.Load())
-		if strings.HasSuffix(r.URL.Path, "org.tangled.track.getTicketView") {
-			serveXRPCOutcome(w, oc, ticketViewJSON)
-			return
-		}
-		serveXRPCOutcome(w, oc, patchRecordJSON)
-	}))
-	defer bobbinSrv.Close()
-
-	knotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		knotHits.Add(1)
-		oc := xrpcOutcome(knotOutcome.Load())
-		serveXRPCOutcome(w, oc, patchRecordJSON)
-	}))
-	defer knotSrv.Close()
+		fx.knotSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fx.knotHits.Add(1)
+			oc := xrpcOutcome(fx.knotOutcome.Load())
+			serveXRPCOutcome(w, oc, patchRecordJSON)
+		}))
+		tb.Cleanup(fx.knotSrv.Close)
+		return fx
+	}
 
 	val, err := lex.NewValidator()
 	if err != nil {
@@ -827,13 +860,15 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 	}
 
 	t.Run("QueryWithKnotFallback_and_GetPatch", func(t *testing.T) {
+		t.Parallel()
+		fx := newFixture(t)
 		rapid.Check(t, func(t *rapid.T) {
-			bOc := xrpcOutcome(rapid.IntRange(int(outcomeOK), int(outcomeInvalidJSON)).Draw(t, "bobbin_oc"))
-			kOc := xrpcOutcome(rapid.IntRange(int(outcomeOK), int(outcomeInvalidJSON)).Draw(t, "knot_oc"))
+			bOc := xrpcOutcome(rapid.Int32Range(int32(outcomeOK), int32(outcomeInvalidJSON)).Draw(t, "bobbin_oc"))
+			kOc := xrpcOutcome(rapid.Int32Range(int32(outcomeOK), int32(outcomeInvalidJSON)).Draw(t, "knot_oc"))
 			resolveMode := rapid.IntRange(0, 2).Draw(t, "resolve_mode") // 0: tangled_knot, 1: pds fallback, 2: missing DID
 
-			bobbinOutcome.Store(int32(bOc))
-			knotOutcome.Store(int32(kOc))
+			fx.bobbinOutcome.Store(int32(bOc))
+			fx.knotOutcome.Store(int32(kOc))
 
 			dir := identity.NewMockDirectory()
 			switch resolveMode {
@@ -841,14 +876,14 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 				dir.Insert(identity.Identity{
 					DID: syntax.DID(repoDID),
 					Services: map[string]identity.ServiceEndpoint{
-						"tangled_knot": {Type: "TangledKnot", URL: knotSrv.URL},
+						"tangled_knot": {Type: "TangledKnot", URL: fx.knotSrv.URL},
 					},
 				})
 			case 1:
 				dir.Insert(identity.Identity{
 					DID: syntax.DID(repoDID),
 					Services: map[string]identity.ServiceEndpoint{
-						"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: knotSrv.URL},
+						"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: fx.knotSrv.URL},
 					},
 				})
 			case 2:
@@ -856,7 +891,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 			}
 
 			client, err := New(Options{
-				AppViewURL:            bobbinSrv.URL,
+				AppViewURL:            fx.bobbinSrv.URL,
 				Directory:             dir,
 				Validator:             val,
 				AllowInsecureLoopback: true,
@@ -865,9 +900,9 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 				t.Fatalf("New client: %v", err)
 			}
 
-			beforeHits := knotHits.Load()
+			beforeHits := fx.knotHits.Load()
 			patch, err := client.GetPatch(context.Background(), patchURI)
-			afterHits := knotHits.Load()
+			afterHits := fx.knotHits.Load()
 
 			wantFallback := refOutcomeTriggersFallback(bOc)
 			wantKnotHit := wantFallback && resolveMode != 2
@@ -918,8 +953,10 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 	})
 
 	t.Run("GetTicketView_NotFoundMapping", func(t *testing.T) {
+		t.Parallel()
+		fx := newFixture(t)
 		client, err := New(Options{
-			AppViewURL:            bobbinSrv.URL,
+			AppViewURL:            fx.bobbinSrv.URL,
 			Directory:             identity.NewMockDirectory(),
 			AllowInsecureLoopback: true,
 		})
@@ -928,8 +965,8 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 		}
 
 		rapid.Check(t, func(t *rapid.T) {
-			bOc := xrpcOutcome(rapid.IntRange(int(outcomeOK), int(outcomeInvalidJSON)).Draw(t, "tv_oc"))
-			bobbinOutcome.Store(int32(bOc))
+			bOc := xrpcOutcome(rapid.Int32Range(int32(outcomeOK), int32(outcomeInvalidJSON)).Draw(t, "tv_oc"))
+			fx.bobbinOutcome.Store(int32(bOc))
 
 			view, err := client.GetTicketView(context.Background(), ticketURI)
 			if bOc == outcomeOK {
@@ -949,15 +986,17 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 	})
 
 	t.Run("DirectQueryWithKnotFallbackInvariants", func(t *testing.T) {
+		t.Parallel()
+		fx := newFixture(t)
 		dir := identity.NewMockDirectory()
 		dir.Insert(identity.Identity{
 			DID: syntax.DID(repoDID),
 			Services: map[string]identity.ServiceEndpoint{
-				"tangled_knot": {Type: "TangledKnot", URL: knotSrv.URL},
+				"tangled_knot": {Type: "TangledKnot", URL: fx.knotSrv.URL},
 			},
 		})
 		client, err := New(Options{
-			AppViewURL:            bobbinSrv.URL,
+			AppViewURL:            fx.bobbinSrv.URL,
 			Directory:             dir,
 			AllowInsecureLoopback: true,
 		})
@@ -1008,7 +1047,7 @@ func TestPropQueryWithKnotFallbackAndNotFoundMapping(t *testing.T) {
 					t.Fatalf("Bobbin 404 masked knot 500: calls=%d isNotFound=%v err=%v", calls, isHTTPNotFound(err), err)
 				}
 				var apiErr *atclient.APIError
-				if !errors.As(err, &apiErr) || apiErr.StatusCode != 500 {
+				if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
 					t.Fatalf("expected unwrapped knot 500 APIError, got %v", err)
 				}
 			case 4: // Bobbin 404 + knot transport error -> must NOT satisfy isHTTPNotFound
@@ -1050,10 +1089,11 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 	type knotReceiptConfig struct {
 		receipt knot.Receipt
 	}
-	var receiptCfg atomic.Value
-	receiptCfg.Store(knotReceiptConfig{})
-	var declValue atomic.Value
-	declValue.Store(json.RawMessage(fmt.Sprintf(`{"$type":%q,"repo":%q}`, lex.CollectionRepoDeclaration, repoDID)))
+	var receiptCfg atomic.Pointer[knotReceiptConfig]
+	receiptCfg.Store(&knotReceiptConfig{})
+	var declValue atomic.Pointer[json.RawMessage]
+	initDecl := json.RawMessage(fmt.Sprintf(`{"$type":%q,"repo":%q}`, lex.CollectionRepoDeclaration, repoDID))
+	declValue.Store(&initDecl)
 
 	// Fake PDS serving bot login, service auth, and owner repo declaration verification.
 	pdsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1067,14 +1107,14 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 				"refreshJwt": "refresh-jwt-test",
 			})
 		case strings.HasSuffix(r.URL.Path, "com.atproto.server.getServiceAuth"):
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{ //nolint:gosec // synthetic test fixture token from local fake PDS
 				"token": "service-auth-jwt-test",
 			})
 		case strings.HasSuffix(r.URL.Path, "com.atproto.repo.getRecord"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"uri":   fmt.Sprintf("at://%s/%s/%s", ownerDID, lex.CollectionRepoDeclaration, repoSlug),
 				"cid":   makeValidCID([]byte("decl")),
-				"value": declValue.Load().(json.RawMessage),
+				"value": *declValue.Load(),
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -1127,7 +1167,7 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 			})
 		case strings.HasSuffix(r.URL.Path, "com.atproto.repo.createRecord"),
 			strings.HasSuffix(r.URL.Path, "com.atproto.repo.putRecord"):
-			cfg := receiptCfg.Load().(knotReceiptConfig)
+			cfg := receiptCfg.Load()
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(cfg.receipt)
 		default:
@@ -1224,7 +1264,7 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 			rec = knot.Receipt{URI: validURI, CID: "bad!cid"}
 		}
 
-		receiptCfg.Store(knotReceiptConfig{receipt: rec})
+		receiptCfg.Store(&knotReceiptConfig{receipt: rec})
 
 		// Only the declaration's exact "repo" key may vouch for the repository;
 		// a case-variant alias must neither break nor satisfy verification.
@@ -1241,7 +1281,8 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 		if aliasRepo != "" {
 			decl += fmt.Sprintf(`,%q:%q`, rapid.SampledFrom([]string{"REPO", "Repo", "rePO"}).Draw(t, "alias_key"), aliasRepo)
 		}
-		declValue.Store(json.RawMessage(decl + "}"))
+		rawDecl := json.RawMessage(decl + "}")
+		declValue.Store(&rawDecl)
 
 		res, err := client.CommentOnPullRequest(context.Background(), repoDID, ticketRkey, "review body", opts)
 		if claimRepo != repoDID {
@@ -1257,10 +1298,8 @@ func TestPropCommentPost2xxReceiptFailureWrapsAmbiguous(t *testing.T) {
 			if res.URI != validURI || res.CID != validReceiptCID || res.Rkey != targetRkey || res.Updated != isUpdate {
 				t.Fatalf("unexpected CreatedRecordResult: %+v", res)
 			}
-		} else {
-			if !errors.Is(err, ErrWriteOutcomeAmbiguous) {
-				t.Fatalf("post-2xx receipt corruption=%d (isUpdate=%v rec=%+v) MUST wrap ErrWriteOutcomeAmbiguous, got: %v", corruption, isUpdate, rec, err)
-			}
+		} else if !errors.Is(err, ErrWriteOutcomeAmbiguous) {
+			t.Fatalf("post-2xx receipt corruption=%d (isUpdate=%v rec=%+v) MUST wrap ErrWriteOutcomeAmbiguous, got: %v", corruption, isUpdate, rec, err)
 		}
 	})
 }

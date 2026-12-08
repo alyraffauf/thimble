@@ -260,7 +260,8 @@ func TestNumstatZRealGitDifferential(t *testing.T) {
 	dir := t.TempDir()
 	runGitCmd := func(args ...string) []byte {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		//nolint:gosec // test helper runs fixed git binary
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
@@ -276,10 +277,10 @@ func TestNumstatZRealGitDifferential(t *testing.T) {
 	}
 
 	runGitCmd("init", "-q", "-b", "main")
-	if err := os.WriteFile(filepath.Join(dir, "old.go"), []byte("a\nb\nc\nd\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "old.go"), []byte("a\nb\nc\nd\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "keep.go"), []byte("one\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "keep.go"), []byte("one\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGitCmd("add", ".")
@@ -288,13 +289,13 @@ func TestNumstatZRealGitDifferential(t *testing.T) {
 	if err := os.Rename(filepath.Join(dir, "old.go"), filepath.Join(dir, "new.go")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "new.go"), []byte("a\nb\nc\nd\ne\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "new.go"), []byte("a\nb\nc\nd\ne\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "keep.go"), []byte("one\ntwo\nthree\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "keep.go"), []byte("one\ntwo\nthree\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "img.bin"), []byte{0x00, 0x01, 0x02, 0xff}, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "img.bin"), []byte{0x00, 0x01, 0x02, 0xff}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGitCmd("add", ".")

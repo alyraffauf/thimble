@@ -135,50 +135,7 @@ func validateTrimmed(rev StructuredReview, opts RenderOptions) (Verdict, error) 
 	}
 
 	for i, f := range rev.Findings {
-		if _, err := ParseFindingCategory(string(f.Category)); err != nil {
-			return "", fmt.Errorf("findings[%d]: %w", i, err)
-		}
-		if _, err := normalizeFindingFile(f.File); err != nil {
-			return "", fmt.Errorf("findings[%d].file: %w", i, err)
-		}
-		if f.Line < 0 {
-			return "", fmt.Errorf("findings[%d].line must be >= 0", i)
-		}
-		if f.EndLine < 0 {
-			return "", fmt.Errorf("findings[%d].end_line must be >= 0", i)
-		}
-		if f.EndLine > 0 {
-			if f.Line <= 0 {
-				return "", fmt.Errorf("findings[%d].end_line requires line > 0", i)
-			}
-			if f.EndLine < f.Line {
-				return "", fmt.Errorf("findings[%d].end_line (%d) must be >= line (%d)", i, f.EndLine, f.Line)
-			}
-		}
-		side := strings.ToUpper(strings.TrimSpace(f.Side))
-		if side != "" {
-			if side != "R" && side != "L" {
-				return "", fmt.Errorf("findings[%d].side %q: must be R or L", i, f.Side)
-			}
-			if f.Line <= 0 {
-				return "", fmt.Errorf("findings[%d].side requires line > 0", i)
-			}
-		}
-		headline := f.Headline
-		if headline == "" {
-			return "", fmt.Errorf("findings[%d].headline is required", i)
-		}
-		if strings.ContainsAny(headline, "\r\n") {
-			return "", fmt.Errorf("findings[%d].headline must be a single line", i)
-		}
-		if containsRawDetailsTag(headline) {
-			return "", fmt.Errorf("findings[%d].headline must not contain raw <details> tags", i)
-		}
-		details := f.Details
-		if details == "" {
-			return "", fmt.Errorf("findings[%d].details is required", i)
-		}
-		if err := validateSectionMarkdown(fmt.Sprintf("findings[%d].details", i), details); err != nil {
+		if err := validateFinding(i, f); err != nil {
 			return "", err
 		}
 	}
@@ -200,6 +157,53 @@ func validateTrimmed(rev StructuredReview, opts RenderOptions) (Verdict, error) 
 	}
 
 	return verdict, nil
+}
+
+func validateFinding(i int, f Finding) error {
+	if _, err := ParseFindingCategory(string(f.Category)); err != nil {
+		return fmt.Errorf("findings[%d]: %w", i, err)
+	}
+	if _, err := normalizeFindingFile(f.File); err != nil {
+		return fmt.Errorf("findings[%d].file: %w", i, err)
+	}
+	if f.Line < 0 {
+		return fmt.Errorf("findings[%d].line must be >= 0", i)
+	}
+	if f.EndLine < 0 {
+		return fmt.Errorf("findings[%d].end_line must be >= 0", i)
+	}
+	if f.EndLine > 0 {
+		if f.Line <= 0 {
+			return fmt.Errorf("findings[%d].end_line requires line > 0", i)
+		}
+		if f.EndLine < f.Line {
+			return fmt.Errorf("findings[%d].end_line (%d) must be >= line (%d)", i, f.EndLine, f.Line)
+		}
+	}
+	side := strings.ToUpper(strings.TrimSpace(f.Side))
+	if side != "" {
+		if side != "R" && side != "L" {
+			return fmt.Errorf("findings[%d].side %q: must be R or L", i, f.Side)
+		}
+		if f.Line <= 0 {
+			return fmt.Errorf("findings[%d].side requires line > 0", i)
+		}
+	}
+	headline := f.Headline
+	if headline == "" {
+		return fmt.Errorf("findings[%d].headline is required", i)
+	}
+	if strings.ContainsAny(headline, "\r\n") {
+		return fmt.Errorf("findings[%d].headline must be a single line", i)
+	}
+	if containsRawDetailsTag(headline) {
+		return fmt.Errorf("findings[%d].headline must not contain raw <details> tags", i)
+	}
+	details := f.Details
+	if details == "" {
+		return fmt.Errorf("findings[%d].details is required", i)
+	}
+	return validateSectionMarkdown(fmt.Sprintf("findings[%d].details", i), details)
 }
 
 // RenderReview validates rev and renders the collapsible Markdown review body
@@ -318,10 +322,8 @@ func normalizeFindingFile(raw string) (string, error) {
 	if strings.HasPrefix(s, "/") || strings.Contains(s, "://") {
 		return "", fmt.Errorf("invalid file path %q: must be a repo-relative path, not an absolute path or URL", raw)
 	}
-	for _, seg := range strings.Split(s, "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("invalid file path %q: parent traversal not allowed", raw)
-		}
+	if slices.Contains(strings.Split(s, "/"), "..") {
+		return "", fmt.Errorf("invalid file path %q: parent traversal not allowed", raw)
 	}
 	return s, nil
 }
@@ -331,7 +333,7 @@ func normalizeFindingFile(raw string) (string, error) {
 // that run past blank lines, and no standalone Verdict: lines.
 func validateSectionMarkdown(field, s string) error {
 	var ft markdown.FenceTracker
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		if ft.Step(line) {
 			continue
 		}
@@ -409,7 +411,7 @@ func indentContinuationLine(line string) string {
 	var b strings.Builder
 	b.WriteString("  ")
 	col := 0
-	for i := 0; i < len(line); i++ {
+	for i := range len(line) {
 		switch line[i] {
 		case ' ':
 			col++

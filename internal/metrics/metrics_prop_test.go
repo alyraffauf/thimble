@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -135,6 +136,8 @@ func scrapeThimbleSamples(t *rapid.T, body string) map[string]float64 {
 				}
 				add(name+"_sum", labels, h.GetSampleSum())
 				add(name+"_count", labels, float64(h.GetSampleCount()))
+			case dto.MetricType_SUMMARY, dto.MetricType_UNTYPED, dto.MetricType_GAUGE_HISTOGRAM:
+				t.Fatalf("unsupported metric type %v for family %q", wantType, name)
 			}
 		}
 	}
@@ -264,9 +267,7 @@ func (sm *metricsSM) observeHist(name string, labels map[string]string, buckets 
 		h = newRefHistogram(buckets)
 		sm.histograms[k] = h
 		cp := make(map[string]string, len(labels))
-		for lk, lv := range labels {
-			cp[lk] = lv
-		}
+		maps.Copy(cp, labels)
 		sm.histMeta[k] = struct {
 			name   string
 			labels map[string]string
@@ -609,7 +610,7 @@ func approxEqual(a, b float64) bool {
 }
 
 func (sm *metricsSM) verifyExposition(t *rapid.T) {
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", http.NoBody)
 	req.Header.Set("Accept", "text/plain; version=0.0.4")
 	rec := httptest.NewRecorder()
 	sm.sut.Handler().ServeHTTP(rec, req)
@@ -637,24 +638,18 @@ func (sm *metricsSM) verifyExposition(t *rapid.T) {
 	want["thimble_attestations_retried_total"] = sm.attestationsRetried
 	want["thimble_attestations_pending"] = sm.attestationsPending
 
-	for k, v := range sm.counters {
-		want[k] = v
-	}
+	maps.Copy(want, sm.counters)
 
 	for hk, h := range sm.histograms {
 		meta := sm.histMeta[hk]
 		for i, bound := range h.buckets {
 			bl := make(map[string]string, len(meta.labels)+1)
-			for lk, lv := range meta.labels {
-				bl[lk] = lv
-			}
+			maps.Copy(bl, meta.labels)
 			bl["le"] = strconv.FormatFloat(bound, 'g', -1, 64)
 			want[canonicalSampleKey(meta.name+"_bucket", bl)] = float64(h.counts[i])
 		}
 		infL := make(map[string]string, len(meta.labels)+1)
-		for lk, lv := range meta.labels {
-			infL[lk] = lv
-		}
+		maps.Copy(infL, meta.labels)
 		infL["le"] = "+Inf"
 		want[canonicalSampleKey(meta.name+"_bucket", infL)] = float64(h.total)
 		want[canonicalSampleKey(meta.name+"_sum", meta.labels)] = h.sum
@@ -696,14 +691,14 @@ func TestPropMetrics_NilReceiverSafe(t *testing.T) {
 			t.Fatalf("nil.Registry() != nil")
 		}
 		rec := httptest.NewRecorder()
-		m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		m.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", http.NoBody))
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("nil.Handler() status = %d, want 404", rec.Code)
 		}
 
 		// Exercise arbitrary sequence of all recording methods on nil receiver.
 		steps := rapid.IntRange(5, 25).Draw(t, "steps")
-		for i := 0; i < steps; i++ {
+		for range steps {
 			switch rapid.IntRange(0, 22).Draw(t, "op") {
 			case 0:
 				m.SetJetstreamConnected(rapid.Bool().Draw(t, "b"))

@@ -24,7 +24,7 @@ func Acquire(ctx context.Context, path string, fileMode os.FileMode) (func(), er
 	if path == "" {
 		return nil, errors.New("file lock path is empty")
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, fileMode)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, fileMode) //nolint:gosec // filelock intentionally opens caller-supplied lock file path
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %q: %w", path, err)
 	}
@@ -69,7 +69,7 @@ func TryAcquire(path string, fileMode os.FileMode) (func(), error) {
 	if path == "" {
 		return nil, errors.New("file lock path is empty")
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, fileMode)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, fileMode) //nolint:gosec // filelock intentionally opens caller-supplied lock file path
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %q: %w", path, err)
 	}

@@ -15,9 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
+
 	"github.com/alyraffauf/thimble/internal/atomicfile"
 	"github.com/alyraffauf/thimble/internal/atpauth"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 // AttestationCollection is the ATProto collection storing Tangled write
@@ -131,7 +132,7 @@ func (q *AttestationQueue) QueueAndSubmit(ctx context.Context, putter RecordPutt
 	case pendingPath != "":
 		return fmt.Errorf("%w: %w", ErrAttestationQueued, submitErr)
 	default:
-		return fmt.Errorf("%w: %w (queue: %v)", ErrAttestationNotQueued, submitErr, queueErr)
+		return fmt.Errorf("%w: %w (queue: %s)", ErrAttestationNotQueued, submitErr, queueErr.Error())
 	}
 }
 
@@ -172,7 +173,7 @@ func (q *AttestationQueue) Pending(actorDID string) ([]AttestationEntry, []strin
 }
 
 // RetryPending attempts to submit every valid queued attestation for actorDID.
-func (q *AttestationQueue) RetryPending(ctx context.Context, putter RecordPutter, actorDID string) (retried int, remaining int, warnings []string, err error) {
+func (q *AttestationQueue) RetryPending(ctx context.Context, putter RecordPutter, actorDID string) (retried, remaining int, warnings []string, err error) {
 	return q.RetryPendingBatch(ctx, putter, actorDID, 0)
 }
 
@@ -183,12 +184,12 @@ func (q *AttestationQueue) RetryPending(ctx context.Context, putter RecordPutter
 // persistently cannot starve the rest of the queue. Unreadable files count
 // toward maxItems and are reported in warnings. remaining counts queued files
 // still on disk.
-func (q *AttestationQueue) RetryPendingBatch(ctx context.Context, putter RecordPutter, actorDID string, maxItems int) (retried int, remaining int, warnings []string, err error) {
+func (q *AttestationQueue) RetryPendingBatch(ctx context.Context, putter RecordPutter, actorDID string, maxItems int) (retried, remaining int, warnings []string, err error) {
 	if q.baseDir == "" {
 		return 0, 0, nil, nil
 	}
-	if _, err := syntax.ParseDID(strings.TrimSpace(actorDID)); err != nil {
-		return 0, 0, nil, fmt.Errorf("invalid attestation actor DID %q: %w", actorDID, err)
+	if _, parseErr := syntax.ParseDID(strings.TrimSpace(actorDID)); parseErr != nil {
+		return 0, 0, nil, fmt.Errorf("invalid attestation actor DID %q: %w", actorDID, parseErr)
 	}
 	dir := q.actorDir(actorDID)
 	names, err := pendingFileNames(dir)
@@ -264,11 +265,11 @@ func pendingFileNames(dir string) ([]string, error) {
 // readRetryCursor returns the last file name a retry batch processed, or ""
 // when no valid cursor is stored.
 func readRetryCursor(dir string) string {
-	f, err := os.Open(filepath.Join(dir, retryCursorFileName))
+	f, err := os.Open(filepath.Join(dir, retryCursorFileName)) //nolint:gosec // dir is derived from AttestationQueue.baseDir and a SHA-256 hashed DID
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(f, maxRetryCursorBytes+1))
 	if err != nil || len(raw) > maxRetryCursorBytes {
 		return ""
@@ -375,11 +376,11 @@ func submitAttestation(ctx context.Context, putter RecordPutter, actorDID string
 
 func readPendingAttestation(path string) (AttestationEntry, error) {
 	var entry AttestationEntry
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // path is a pending attestation file within AttestationQueue's actor directory
 	if err != nil {
 		return entry, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxAttestationFileBytes+1))
 	if err != nil {

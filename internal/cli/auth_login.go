@@ -9,9 +9,10 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/spf13/cobra"
+
 	"github.com/alyraffauf/thimble/internal/atpauth"
 	"github.com/alyraffauf/thimble/internal/config"
-	"github.com/spf13/cobra"
 )
 
 const (
@@ -47,13 +48,13 @@ func newAuthLoginCmd(loadCfg func() (*config.Config, error), opts Options) *cobr
 				return err
 			}
 			if usePassword {
-				if err := mgr.LoginWithPassword(ctx, identifier, password, useInsecureFileStore); err != nil {
+				if err = mgr.LoginWithPassword(ctx, identifier, password, useInsecureFileStore); err != nil {
 					return err
 				}
-				did, err := mgr.CurrentDID(ctx)
-				if err != nil {
+				did, didErr := mgr.CurrentDID(ctx)
+				if didErr != nil {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Login completed but session could not be confirmed.")
-					return err
+					return didErr
 				}
 				warnIfEnvAuthOverrides(cmd.ErrOrStderr())
 				return outputCommand(cmd, authLoginOutput{DID: did.String()}, func(r authLoginOutput) error {
@@ -61,7 +62,8 @@ func newAuthLoginCmd(loadCfg func() (*config.Config, error), opts Options) *cobr
 				})
 			}
 
-			listener, err := net.Listen("tcp", oauthCallbackHost+":0")
+			var lc net.ListenConfig
+			listener, err := lc.Listen(ctx, "tcp", oauthCallbackHost+":0")
 			if err != nil {
 				return fmt.Errorf("bind callback listener: %w", err)
 			}
@@ -74,7 +76,7 @@ func newAuthLoginCmd(loadCfg func() (*config.Config, error), opts Options) *cobr
 			}
 			defer attempt.Cancel()
 
-			if err := runOAuthLoopbackFlow(ctx, oauthLoopbackOptions{
+			if err = runOAuthLoopbackFlow(ctx, oauthLoopbackOptions{
 				Listener:       listener,
 				CallbackPath:   oauthCallbackPath,
 				ExpectedURL:    callbackURL,

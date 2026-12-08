@@ -271,9 +271,10 @@ func (c *Config) HasActiveScope() bool {
 }
 
 // Redacted returns a shallow copy of Config with sensitive fields masked for display.
-func (c Config) Redacted() Config {
-	if c.Jetstream.APIKey != "" {
-		c.Jetstream.APIKey = "<redacted>"
+func (c *Config) Redacted() Config {
+	out := *c
+	if out.Jetstream.APIKey != "" {
+		out.Jetstream.APIKey = "<redacted>"
 	}
-	return c
+	return out
 }

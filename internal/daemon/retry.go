@@ -107,6 +107,7 @@ func jitter(d time.Duration) time.Duration {
 		return d
 	}
 	half := d / 2
+	//nolint:gosec // non-cryptographic jitter for exponential retry backoff
 	return half + rand.N(d-half+1)
 }
 

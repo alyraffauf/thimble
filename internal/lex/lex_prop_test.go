@@ -12,20 +12,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/lex/tangled"
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	cbg "github.com/whyrusleeping/cbor-gen"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/lex/tangled"
 )
 
-func mustValidator(t testing.TB) *Validator {
-	t.Helper()
+func mustValidator(tb testing.TB) *Validator {
+	tb.Helper()
 	v, err := NewValidator()
 	if err != nil {
-		t.Fatalf("NewValidator(): %v", err)
+		tb.Fatalf("NewValidator(): %v", err)
 	}
 	return v
 }
@@ -80,7 +81,7 @@ func genMarkupMarkdown(t *rapid.T, label string) *tangled.MarkupMarkdown {
 	text := rapid.StringMatching(`[a-zA-Z0-9 .,#@_\-\n]{0,80}`).Draw(t, label+"_text")
 	var mentions []*tangled.MarkupMarkdown_Mentions_Elem
 	nMentions := rapid.IntRange(0, 2).Draw(t, label+"_nmentions")
-	for i := 0; i < nMentions; i++ {
+	for i := range nMentions {
 		if rapid.Bool().Draw(t, fmt.Sprintf("%s_muser_%d", label, i)) {
 			mentions = append(mentions, &tangled.MarkupMarkdown_Mentions_Elem{
 				MarkupMarkdown_MentionUser: &tangled.MarkupMarkdown_MentionUser{
@@ -312,7 +313,10 @@ func TestPropLegacyFeedCommentWithoutSubjectType(t *testing.T) {
 		jsonBytes, jsonMap, _ := marshalStructToJSONAndCBOR(t, orig)
 
 		// Remove $type from subject to simulate legacy Tangled clients.
-		subjMap := jsonMap["subject"].(map[string]any)
+		subjMap, ok := jsonMap["subject"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected subject to be map[string]any, got %T", jsonMap["subject"])
+		}
 		delete(subjMap, "$type")
 
 		legacyJSON, err := json.Marshal(jsonMap)
@@ -328,7 +332,7 @@ func TestPropLegacyFeedCommentWithoutSubjectType(t *testing.T) {
 			t.Fatalf("atdata.MarshalCBOR: %v", err)
 		}
 
-		if err := v.ValidateJSON(CollectionComment, legacyJSON); err != nil {
+		if err = v.ValidateJSON(CollectionComment, legacyJSON); err != nil {
 			t.Fatalf("ValidateJSON rejected legacy comment: %v", err)
 		}
 		decMap, err := v.DecodeRecord(CollectionComment, nil, jsonMap)
@@ -414,7 +418,11 @@ func TestPropCaseVariantKeyAliasesIgnored(t *testing.T) {
 			f := rapid.SampledFrom(fields).Draw(t, fmt.Sprintf("alias_field_%d", i))
 			alias := genCaseVariant(t, f.key)
 			if _, exists := f.obj[alias]; !exists {
-				f.obj[alias] = "alias-" + f.obj[f.key].(string)
+				val, ok := f.obj[f.key].(string)
+				if !ok {
+					t.Fatalf("expected string for key %q, got %T", f.key, f.obj[f.key])
+				}
+				f.obj[alias] = "alias-" + val
 			}
 		}
 

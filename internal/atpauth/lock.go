@@ -104,16 +104,16 @@ func acquireResourceLocks(ctx context.Context, keys ...string) (func(), error) {
 		lp := filepath.Join(baseDir, "atp-"+hex.EncodeToString(sum[:12])+".lock")
 		u, err := filelock.Acquire(ctx, lp, 0o600)
 		if err != nil {
-			for i := len(unlocks) - 1; i >= 0; i-- {
-				unlocks[i]()
+			for _, unlock := range slices.Backward(unlocks) {
+				unlock()
 			}
 			return nil, err
 		}
 		unlocks = append(unlocks, u)
 	}
 	return func() {
-		for i := len(unlocks) - 1; i >= 0; i-- {
-			unlocks[i]()
+		for _, unlock := range slices.Backward(unlocks) {
+			unlock()
 		}
 	}, nil
 }

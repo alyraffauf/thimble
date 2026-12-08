@@ -570,6 +570,9 @@ func marshalToolResult(val any, err error) (string, error) {
 	if len(best) > 0 {
 		return string(best), nil
 	}
-	fallback, _ := json.Marshal(truncatedEnvelope{Truncated: true, OriginalBytes: len(data)})
+	fallback, err := json.Marshal(truncatedEnvelope{Truncated: true, OriginalBytes: len(data)})
+	if err != nil {
+		return "", fmt.Errorf("marshal truncated tool result: %w", err)
+	}
 	return string(fallback), nil
 }

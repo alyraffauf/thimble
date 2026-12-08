@@ -64,7 +64,7 @@ func genValidHandle() *rapid.Generator[string] {
 	return rapid.Custom(func(t *rapid.T) string {
 		n := rapid.IntRange(2, 4).Draw(t, "num_labels")
 		parts := make([]string, n)
-		for i := 0; i < n-1; i++ {
+		for i := range n - 1 {
 			parts[i] = genHandleLabel(false).Draw(t, fmt.Sprintf("lbl_%d", i))
 		}
 		// TLD must begin with an ASCII letter.
@@ -86,7 +86,7 @@ func genValidNSID() *rapid.Generator[string] {
 		// Authority segments (at least 2): lowercase domain labels (first starts with letter).
 		domCount := rapid.IntRange(2, 3).Draw(t, "dom_count")
 		parts := make([]string, domCount+1)
-		for i := 0; i < domCount; i++ {
+		for i := range domCount {
 			segLen := rapid.IntRange(2, 8).Draw(t, fmt.Sprintf("dom_len_%d", i))
 			var b strings.Builder
 			if i == 0 {
@@ -121,12 +121,12 @@ func genValidRKey() *rapid.Generator[string] {
 // oracleIsRecordKey checks the ATProto record-key grammar: 1-512 characters
 // from [A-Za-z0-9._:~-], excluding "." and "..".
 func oracleIsRecordKey(s string) bool {
-	if len(s) == 0 || len(s) > 512 || s == "." || s == ".." {
+	if s == "" || len(s) > 512 || s == "." || s == ".." {
 		return false
 	}
 	for i := range len(s) {
 		c := s[i]
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("._:~-", c) >= 0) {
+		if ('a' > c || c > 'z') && ('A' > c || c > 'Z') && ('0' > c || c > '9') && strings.IndexByte("._:~-", c) < 0 {
 			return false
 		}
 	}

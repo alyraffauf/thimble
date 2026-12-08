@@ -17,8 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alyraffauf/thimble/internal/config"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/config"
 )
 
 // --- Shared test helpers ---
@@ -124,7 +125,10 @@ func genJSONObjStr(t *rapid.T, label string) string {
 			obj[k] = rapid.Bool().Draw(t, label+"_vb")
 		}
 	}
-	b, _ := json.Marshal(obj)
+	b, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatalf("marshal random JSON object: %v", err)
+	}
 	return string(b)
 }
 
@@ -137,7 +141,7 @@ func TestPropRedirectBlockingAllProviders(t *testing.T) {
 	)
 	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHits.Add(1)
-		if r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("chatgpt-account-id") != "" {
+		if r.Header.Get("X-Api-Key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("Chatgpt-Account-Id") != "" {
 			targetLeaked.Store(true)
 		}
 		w.WriteHeader(http.StatusOK)
@@ -156,12 +160,12 @@ func TestPropRedirectBlockingAllProviders(t *testing.T) {
 		primaryMu.Lock()
 		primaryHdr = r.Header.Clone()
 		primaryMu.Unlock()
-		http.Redirect(w, r, redirectTarget.URL+r.URL.RequestURI(), int(redirectCode.Load()))
+		http.Redirect(w, r, redirectTarget.URL+"/redirected", int(redirectCode.Load()))
 	}))
 	defer primarySrv.Close()
 
 	rapid.Check(t, func(t *rapid.T) {
-		code := rapid.SampledFrom([]int{
+		code := rapid.SampledFrom([]int32{
 			http.StatusMovedPermanently,
 			http.StatusFound,
 			http.StatusTemporaryRedirect,
@@ -170,7 +174,7 @@ func TestPropRedirectBlockingAllProviders(t *testing.T) {
 		providerKind := rapid.IntRange(0, 2).Draw(t, "provider_kind")
 		secret := "secret-" + strconv.Itoa(rapid.IntRange(1000, 9999).Draw(t, "secret"))
 
-		redirectCode.Store(int32(code))
+		redirectCode.Store(code)
 		beforeHits := targetHits.Load()
 
 		// Draw nil (provider default client) or an injected client whose
@@ -219,7 +223,7 @@ func TestPropRedirectBlockingAllProviders(t *testing.T) {
 		primaryMu.Unlock()
 		switch providerKind {
 		case 0:
-			if hdr.Get("x-api-key") != secret {
+			if hdr.Get("X-Api-Key") != secret {
 				t.Fatalf("anthropic primary did not receive x-api-key")
 			}
 		case 1:
@@ -227,7 +231,7 @@ func TestPropRedirectBlockingAllProviders(t *testing.T) {
 				t.Fatalf("openai primary did not receive Bearer token")
 			}
 		case 2:
-			if hdr.Get("Authorization") != "Bearer "+secret || hdr.Get("chatgpt-account-id") != "acct-42" {
+			if hdr.Get("Authorization") != "Bearer "+secret || hdr.Get("Chatgpt-Account-Id") != "acct-42" {
 				t.Fatalf("codex primary did not receive auth headers")
 			}
 		}
@@ -296,7 +300,6 @@ func refDoJSONRequest(specs []attemptSpec, cancelAtFirstSleep bool) refJSONResul
 				return res
 			}
 			res.delays = append(res.delays, nextDelay)
-			nextDelay = 0
 		}
 		res.attempts++
 		lastStatus = 0
@@ -380,8 +383,10 @@ func TestPropDoJSONRequestRetryAndNoStaleLeak(t *testing.T) {
 	}
 
 	statuses := []int{200, 400, 401, 403, 404, 422, 429, 500, 502, 503, 504, 529}
-	retryAfterVals := []string{"", "0", "-5", "abc", "2", "15", "29", "30", "31", "120",
-		"9223372036854775807", "-9223372036854775808", "99999999999999999999"}
+	retryAfterVals := []string{
+		"", "0", "-5", "abc", "2", "15", "29", "30", "31", "120",
+		"9223372036854775807", "-9223372036854775808", "99999999999999999999",
+	}
 
 	rapid.Check(t, func(t *rapid.T) {
 		specs := make([]attemptSpec, maxRetryAttempts)
@@ -445,7 +450,7 @@ func TestPropDoJSONRequestRetryAndNoStaleLeak(t *testing.T) {
 				t.Fatalf("stale lastStatus/lastBody leaked on transport error: (%d, %q)", gotStatus, string(gotBody))
 			}
 		}
-		if !reflect.DeepEqual(*delays, want.delays) && !(len(*delays) == 0 && len(want.delays) == 0) {
+		if !reflect.DeepEqual(*delays, want.delays) && (len(*delays) != 0 || len(want.delays) != 0) {
 			t.Fatalf("backoff delays=%v want %v (specs=%+v)", *delays, want.delays, specs)
 		}
 	})
@@ -904,18 +909,19 @@ func TestPropCodexSSEChunkSplittingAndPhasePreservation(t *testing.T) {
 				"type":     "response.completed",
 				"response": completedPayload,
 			}, "", "  ")
-			for _, ln := range strings.Split(string(indented), "\n") {
+			for ln := range strings.SplitSeq(string(indented), "\n") {
 				sse.WriteString("data: " + ln + eol)
 			}
 		} else {
 			sse.WriteString("data: " + string(compEv) + eol)
 		}
 
-		if includeDone {
+		switch {
+		case includeDone:
 			sse.WriteString(eol + "data: [DONE]" + eol + eol)
-		} else if !omitFinalNewline {
+		case !omitFinalNewline:
 			sse.WriteString(eol)
-		} else {
+		default:
 			// Strip the terminating blank line: per the SSE spec the
 			// undelimited final event is discarded at EOF, so the turn is
 			// incomplete and must fail as retryable, at any chunking.
@@ -1046,7 +1052,7 @@ func TestPropCodexOverloadRetriesAnd401ForceRefresh(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
-		seenAccts = append(seenAccts, r.Header.Get("chatgpt-account-id"))
+		seenAccts = append(seenAccts, r.Header.Get("Chatgpt-Account-Id"))
 		idx := stepIdx
 		stepIdx++
 		st := steps[idx]
@@ -1111,10 +1117,8 @@ func TestPropCodexOverloadRetriesAnd401ForceRefresh(t *testing.T) {
 				if stepIdx != failCount+1 {
 					t.Fatalf("attempts=%d want %d", stepIdx, failCount+1)
 				}
-			} else {
-				if chatErr == nil || stepIdx != maxRetryAttempts {
-					t.Fatalf("expected terminal failure after %d retries, got attempts=%d err=%v", maxRetryAttempts, stepIdx, chatErr)
-				}
+			} else if chatErr == nil || stepIdx != maxRetryAttempts {
+				t.Fatalf("expected terminal failure after %d retries, got attempts=%d err=%v", maxRetryAttempts, stepIdx, chatErr)
 			}
 		})
 	})
@@ -1157,10 +1161,7 @@ func TestPropCodexOverloadRetriesAnd401ForceRefresh(t *testing.T) {
 				if chatErr != nil || stepIdx != 2 {
 					t.Fatalf("rate_limit_exceeded should retry and succeed on 2nd attempt: attempts=%d err=%v", stepIdx, chatErr)
 				}
-				wantDelay := time.Duration(resetsSec * float64(time.Second))
-				if wantDelay > maxRetryAfter {
-					wantDelay = maxRetryAfter
-				}
+				wantDelay := min(time.Duration(resetsSec*float64(time.Second)), maxRetryAfter)
 				if len(*delays) != 1 || (*delays)[0] != wantDelay {
 					t.Fatalf("rate_limit delay=%v want [%v]", *delays, wantDelay)
 				}

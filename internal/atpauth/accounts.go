@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 type sessionSource int
@@ -70,7 +71,7 @@ func (m *SessionManager) SelectAccount(ctx context.Context, selector string) (Ac
 		account, err := m.store.SelectAccount(selector)
 		if err == nil {
 			if m.insecureStore != nil {
-				if err := m.insecureStore.setActive(false); err != nil {
+				if err = m.insecureStore.setActive(false); err != nil {
 					return Account{}, err
 				}
 			}

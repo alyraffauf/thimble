@@ -13,11 +13,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/alyraffauf/thimble/internal/atpref"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
+
+	"github.com/alyraffauf/thimble/internal/atpref"
 )
 
+//nolint:gosec // environment variable name, not a hardcoded credential
 const envJetstreamAPIKeyFile = "THIMBLE_JETSTREAM_API_KEY_FILE"
 
 func registerDefaults(v *viper.Viper) {
@@ -93,8 +95,7 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 		}
 		v.AddConfigPath(".")
 		if err := v.ReadInConfig(); err != nil {
-			var notFound viper.ConfigFileNotFoundError
-			if !errors.As(err, &notFound) {
+			if _, ok := errors.AsType[viper.ConfigFileNotFoundError](err); !ok {
 				return nil, fmt.Errorf("read config: %w", err)
 			}
 		}
@@ -124,6 +125,7 @@ func Load(v *viper.Viper, configFile string) (*Config, error) {
 	}
 
 	if path := strings.TrimSpace(os.Getenv(envJetstreamAPIKeyFile)); path != "" {
+		//nolint:gosec // path is explicitly configured via THIMBLE_JETSTREAM_API_KEY_FILE
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("read %s %q: %w", envJetstreamAPIKeyFile, path, err)
@@ -179,7 +181,7 @@ func normalizeProvider(provider string) string {
 // silently wrap or truncate into an integer field: negative values for
 // unsigned fields, non-integral floats, and values outside the field's range.
 // Strings pass through to mapstructure's strconv-based parsing.
-func strictIntegerHook(_ reflect.Type, to reflect.Type, data any) (any, error) {
+func strictIntegerHook(_, to reflect.Type, data any) (any, error) { //nolint:forbidigo // signature required by mapstructure.DecodeHookFuncType
 	target := reflect.New(to).Elem()
 	signed := target.CanInt()
 	if !signed && !target.CanUint() {
@@ -331,6 +333,19 @@ func validateListenAddr(field, raw string) error {
 // Validate checks invariants required to run thimble reviews or the daemon.
 func (c *Config) Validate() error {
 	var errs []error
+	errs = append(errs, c.validateDaemon()...)
+	errs = append(errs, c.validateUpstream()...)
+	errs = append(errs, c.validateScopeAndMentions()...)
+	errs = append(errs, c.validateAgent()...)
+
+	if len(errs) > 0 {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, errors.Join(errs...))
+	}
+	return nil
+}
+
+func (c *Config) validateDaemon() []error {
+	var errs []error
 
 	if c.Daemon.Concurrency < 1 {
 		errs = append(errs, fmt.Errorf("daemon.concurrency must be >= 1, got %d", c.Daemon.Concurrency))
@@ -370,6 +385,12 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("daemon.log_format must be text or json; got %q", c.Daemon.LogFormat))
 	}
 
+	return errs
+}
+
+func (c *Config) validateUpstream() []error {
+	var errs []error
+
 	if strings.TrimSpace(c.Jetstream.Host) == "" {
 		errs = append(errs, errors.New("jetstream.host must not be empty"))
 	}
@@ -382,6 +403,12 @@ func (c *Config) Validate() error {
 	if c.Tangled.Timeout <= 0 {
 		errs = append(errs, fmt.Errorf("tangled.timeout must be > 0, got %s", c.Tangled.Timeout))
 	}
+
+	return errs
+}
+
+func (c *Config) validateScopeAndMentions() []error {
+	var errs []error
 
 	validateDIDList := func(field string, items []string) {
 		for _, item := range items {
@@ -419,6 +446,12 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("mentions.allowlist must not be empty when mentions.allowed_callers is allowlist"))
 	}
 
+	return errs
+}
+
+func (c *Config) validateAgent() []error {
+	var errs []error
+
 	switch normalizeProvider(c.Agent.Provider) {
 	case ProviderAnthropic, ProviderOpenAI, ProviderOpenRouter, ProviderCodex:
 		if strings.TrimSpace(c.Agent.Model) == "" {
@@ -447,8 +480,5 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("agent.reasoning_effort must be one of none, minimal, low, medium, high, xhigh; got %q", c.Agent.ReasoningEffort))
 	}
 
-	if len(errs) > 0 {
-		return fmt.Errorf("%w: %w", ErrInvalidConfig, errors.Join(errs...))
-	}
-	return nil
+	return errs
 }

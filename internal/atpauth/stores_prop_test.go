@@ -10,11 +10,12 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/alyraffauf/thimble/internal/secretstore"
 	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/auth/oauth"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"pgregory.net/rapid"
+
+	"github.com/alyraffauf/thimble/internal/secretstore"
 )
 
 var errInjectedBackend = errors.New("injected secretstore backend failure")
@@ -30,6 +31,8 @@ const (
 
 func (ft faultTarget) matches(key string) bool {
 	switch ft {
+	case faultNone:
+		return false
 	case faultAll:
 		return true
 	case faultIndexOnly:
@@ -204,19 +207,20 @@ func (m *keyringModel) findIdx(selector string) int {
 
 func (m *keyringModel) upsertIndex(acc Account) {
 	for i := range m.accounts {
-		if m.accounts[i].DID == acc.DID {
-			if acc.Handle == "" {
-				acc.Handle = m.accounts[i].Handle
-			}
-			if acc.CallbackURL == "" {
-				acc.CallbackURL = m.accounts[i].CallbackURL
-			}
-			if acc.ClientID == "" {
-				acc.ClientID = m.accounts[i].ClientID
-			}
-			m.accounts[i] = acc
-			return
+		if m.accounts[i].DID != acc.DID {
+			continue
 		}
+		if acc.Handle == "" {
+			acc.Handle = m.accounts[i].Handle
+		}
+		if acc.CallbackURL == "" {
+			acc.CallbackURL = m.accounts[i].CallbackURL
+		}
+		if acc.ClientID == "" {
+			acc.ClientID = m.accounts[i].ClientID
+		}
+		m.accounts[i] = acc
+		return
 	}
 	m.accounts = append(m.accounts, acc)
 	if m.activeDID == "" {
@@ -274,7 +278,7 @@ func (km *keyringMachine) nextToken(prefix string, large bool) string {
 
 func (km *keyringMachine) drawOAuthSession(t *rapid.T, did syntax.DID) oauth.ClientSessionData {
 	large := rapid.Bool().Draw(t, "largePayload")
-	return oauth.ClientSessionData{
+	return oauth.ClientSessionData{ //nolint:gosec // synthetic test OAuth session fixture
 		AccountDID:              did,
 		SessionID:               "sess",
 		HostURL:                 "https://pds.example.com",
@@ -959,11 +963,12 @@ type fileStoreMachine struct {
 	seq         int
 }
 
-func (fm *fileStoreMachine) init(t *rapid.T, testingT *testing.T) {
-	fm.stateDir = testingT.TempDir()
+func (fm *fileStoreMachine) init(t *testing.T, rt *rapid.T) {
+	t.Helper()
+	fm.stateDir = t.TempDir()
 	s, err := newInsecureFileStore(fm.stateDir)
 	if err != nil {
-		t.Fatalf("newInsecureFileStore: %v", err)
+		rt.Fatalf("newInsecureFileStore: %v", err)
 	}
 	fm.store = s
 	fm.model = fileStoreModel{state: fsAbsent}
@@ -1176,19 +1181,20 @@ func (fm *fileStoreMachine) SetActive(t *rapid.T) {
 			t.Fatalf("setActive(false) on absent: err = %v, want nil", err)
 		}
 	case fsCorrupt:
-		if active {
+		switch {
+		case active:
 			if !errors.Is(err, errCredentialsCorrupt) {
 				t.Fatalf("setActive(true) on corrupt: err = %v, want errCredentialsCorrupt", err)
 			}
-		} else if err != nil {
+		case err != nil:
 			t.Fatalf("setActive(false) on corrupt: err = %v, want nil", err)
-		} else {
+		default:
 			// Deactivating moves the corrupt file aside so it cannot block
 			// keyring logins.
 			fm.model = fileStoreModel{state: fsAbsent}
 			fm.quarantined++
 		}
-	default:
+	case fsOAuth, fsPassword:
 		if err != nil {
 			t.Fatalf("setActive(%v): %v", active, err)
 		}
@@ -1283,7 +1289,7 @@ func (fm *fileStoreMachine) Check(t *rapid.T) {
 		if !errors.Is(err, errCredentialsCorrupt) || found {
 			t.Fatalf("FindAccount on corrupt = (%+v, %v, %v, %v), want errCredentialsCorrupt", acc, found, active, err)
 		}
-	default:
+	case fsOAuth, fsPassword:
 		if err != nil || !found || active != fm.model.active || acc != fm.model.account() {
 			t.Fatalf("FindAccount = (%+v, %v, %v, %v), want (%+v, true, %v, nil)",
 				acc, found, active, err, fm.model.account(), fm.model.active)
@@ -1323,7 +1329,7 @@ func (fm *fileStoreMachine) Check(t *rapid.T) {
 			} else if !errors.Is(oerr, secretstore.ErrNotFound) {
 				t.Fatalf("GetSession(%s) wrong did err = %v, want ErrNotFound", did, oerr)
 			}
-		default:
+		case fsAbsent, fsPassword:
 			if !errors.Is(oerr, secretstore.ErrNotFound) {
 				t.Fatalf("GetSession(%s) err = %v, want ErrNotFound", did, oerr)
 			}
@@ -1335,7 +1341,7 @@ func TestFileStoreStateMachine(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		fm := &fileStoreMachine{}
-		fm.init(rt, t)
+		fm.init(t, rt)
 		rt.Repeat(rapid.StateMachineActions(fm))
 	})
 }
@@ -1366,15 +1372,16 @@ type sessionCacheMachine struct {
 	seq      int
 }
 
-func (cm *sessionCacheMachine) init(t *rapid.T, testingT *testing.T) {
-	cm.stateDir = testingT.TempDir()
+func (cm *sessionCacheMachine) init(t *testing.T, rt *rapid.T) {
+	t.Helper()
+	cm.stateDir = t.TempDir()
 	cm.files = make(map[string]cacheEntry)
 	cm.dids = []syntax.DID{
 		"did:plc:cache111cache111cache111",
 		"did:plc:cache222cache222cache222",
 	}
 	cm.hosts = []string{"https://pds1.example.com", "https://pds2.example.com"}
-	cm.reopenMgr(t, cm.dids[0])
+	cm.reopenMgr(rt, cm.dids[0])
 }
 
 func (cm *sessionCacheMachine) reopenMgr(t *rapid.T, did syntax.DID) {
@@ -1473,7 +1480,7 @@ func TestSessionCacheStateMachine(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		cm := &sessionCacheMachine{}
-		cm.init(rt, t)
+		cm.init(t, rt)
 		rt.Repeat(rapid.StateMachineActions(cm))
 	})
 }

@@ -7,8 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/alyraffauf/thimble/internal/atomicfile"
 	"github.com/bluesky-social/indigo/atproto/atclient"
+
+	"github.com/alyraffauf/thimble/internal/atomicfile"
 )
 
 const maxCachedSessionBytes = 256 * 1024
@@ -27,11 +28,11 @@ func (m *SessionManager) loadCachedSessionLocked(pdsHost string) (atclient.Passw
 	if path == "" {
 		return atclient.PasswordSessionData{}, false
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // opens derived session cache file under configured stateDir
 	if err != nil {
 		return atclient.PasswordSessionData{}, false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxCachedSessionBytes+1))
 	if err != nil || len(raw) > maxCachedSessionBytes {
@@ -58,7 +59,7 @@ func (m *SessionManager) saveCachedSessionLocked(data atclient.PasswordSessionDa
 	if err := atomicfile.MkdirAllSync(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(data)
+	encoded, err := json.Marshal(data) //nolint:gosec // intentionally marshals password session for local cache file
 	if err != nil {
 		return err
 	}

@@ -147,31 +147,31 @@ func TestPropOSBackend_RawKeyringInterop(t *testing.T) {
 		if err != nil || got != val1 {
 			t.Fatalf("OSBackend.Get(%q, %q) = (%q, %v), want (%q, nil)", svc, usr, got, err, val1)
 		}
-		if _, err := b.Get(usr, svc); !errors.Is(err, ErrNotFound) {
+		if _, err = b.Get(usr, svc); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("OSBackend.Get(swapped %q, %q) err = %v, want ErrNotFound", usr, svc, err)
 		}
-		if err := b.Delete(svc, usr); err != nil {
+		if err = b.Delete(svc, usr); err != nil {
 			t.Fatalf("OSBackend.Delete(%q, %q): %v", svc, usr, err)
 		}
-		if _, err := keyring.Get(svc, usr); !errors.Is(err, keyring.ErrNotFound) {
+		if _, err = keyring.Get(svc, usr); !errors.Is(err, keyring.ErrNotFound) {
 			t.Fatalf("raw keyring.Get after OSBackend.Delete err = %v, want ErrNotFound", err)
 		}
 
 		// OSBackend -> raw keyring
-		if err := b.Set(svc, usr, val2); err != nil {
+		if err = b.Set(svc, usr, val2); err != nil {
 			t.Fatalf("OSBackend.Set(%q, %q): %v", svc, usr, err)
 		}
 		got, err = keyring.Get(svc, usr)
 		if err != nil || got != val2 {
 			t.Fatalf("raw keyring.Get(%q, %q) = (%q, %v), want (%q, nil)", svc, usr, got, err, val2)
 		}
-		if _, err := keyring.Get(usr, svc); !errors.Is(err, keyring.ErrNotFound) {
+		if _, err = keyring.Get(usr, svc); !errors.Is(err, keyring.ErrNotFound) {
 			t.Fatalf("raw keyring.Get(swapped %q, %q) err = %v, want ErrNotFound", usr, svc, err)
 		}
-		if err := keyring.Delete(svc, usr); err != nil {
+		if err = keyring.Delete(svc, usr); err != nil {
 			t.Fatalf("raw keyring.Delete(%q, %q): %v", svc, usr, err)
 		}
-		if _, err := b.Get(svc, usr); !errors.Is(err, ErrNotFound) {
+		if _, err = b.Get(svc, usr); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("OSBackend.Get after raw keyring.Delete err = %v, want ErrNotFound", err)
 		}
 	})
