@@ -199,7 +199,13 @@ func openRuntime(
 
 	var analyzer daemon.StaticAnalyzer
 	if cfg.Checks.Enabled {
-		analyzer = checks.NewRunner(checks.Options{Logger: logger, Timeout: cfg.Checks.Timeout})
+		runner := checks.NewRunner(checks.Options{Logger: logger, Timeout: cfg.Checks.Timeout})
+		statuses := make([]string, 0, 3)
+		for _, s := range checks.Statuses() {
+			statuses = append(statuses, string(s))
+		}
+		m.InitStaticAnalyzers(runner.Tools(), statuses)
+		analyzer = runner
 	}
 
 	d, err := daemon.New(ctx, daemon.Dependencies{

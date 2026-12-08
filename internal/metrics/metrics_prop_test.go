@@ -554,6 +554,39 @@ func (sm *metricsSM) ObserveStaticAnalysisUptake(t *rapid.T) {
 	sm.addCounter("thimble_review_findings_total", map[string]string{"overlaps_analyzer": "false"}, float64(total-overlapping))
 }
 
+func (sm *metricsSM) InitStaticAnalyzers(t *rapid.T) {
+	tools := rapid.SliceOf(genLabel()).Draw(t, "tools")
+	statuses := rapid.SliceOf(genLabel()).Draw(t, "statuses")
+	sm.sut.InitStaticAnalyzers(tools, statuses)
+	for _, tool := range tools {
+		tl := refNormLabel(tool)
+		sm.observeHistZero("thimble_static_analyzer_duration_seconds", map[string]string{"tool": tl},
+			[]float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 90})
+		for _, status := range statuses {
+			sm.addCounter("thimble_static_analyzer_runs_total", map[string]string{"tool": tl, "status": refNormLabel(status)}, 0)
+		}
+		sm.addCounter("thimble_static_analyzer_findings_total", map[string]string{"tool": tl, "lines": "changed"}, 0)
+		sm.addCounter("thimble_static_analyzer_findings_total", map[string]string{"tool": tl, "lines": "unchanged"}, 0)
+		sm.addCounter("thimble_static_analyzer_findings_cited_total", map[string]string{"tool": tl}, 0)
+	}
+	sm.addCounter("thimble_review_findings_total", map[string]string{"overlaps_analyzer": "true"}, 0)
+	sm.addCounter("thimble_review_findings_total", map[string]string{"overlaps_analyzer": "false"}, 0)
+}
+
+// observeHistZero registers a histogram series with no observations, as
+// WithLabelValues does.
+func (sm *metricsSM) observeHistZero(name string, labels map[string]string, buckets []float64) {
+	k := canonicalSampleKey(name, labels)
+	if _, ok := sm.histograms[k]; ok {
+		return
+	}
+	sm.histograms[k] = newRefHistogram(buckets)
+	sm.histMeta[k] = struct {
+		name   string
+		labels map[string]string
+	}{name: name, labels: maps.Clone(labels)}
+}
+
 func (sm *metricsSM) ScrapeAndVerify(t *rapid.T) {
 	sm.verifyExposition(t)
 }
@@ -671,7 +704,7 @@ func TestPropMetrics_NilReceiverSafe(t *testing.T) {
 		// Exercise arbitrary sequence of all recording methods on nil receiver.
 		steps := rapid.IntRange(5, 25).Draw(t, "steps")
 		for i := 0; i < steps; i++ {
-			switch rapid.IntRange(0, 21).Draw(t, "op") {
+			switch rapid.IntRange(0, 22).Draw(t, "op") {
 			case 0:
 				m.SetJetstreamConnected(rapid.Bool().Draw(t, "b"))
 			case 1:
@@ -717,6 +750,8 @@ func TestPropMetrics_NilReceiverSafe(t *testing.T) {
 				m.ObserveStaticAnalyzer(genLabel().Draw(t, "a"), genLabel().Draw(t, "b"), genDuration().Draw(t, "d"), rapid.Int().Draw(t, "c"), rapid.Int().Draw(t, "u"))
 			case 21:
 				m.ObserveStaticAnalysisUptake(map[string]int{genLabel().Draw(t, "a"): rapid.Int().Draw(t, "n")}, rapid.Int().Draw(t, "o"), rapid.Int().Draw(t, "t"))
+			case 22:
+				m.InitStaticAnalyzers([]string{genLabel().Draw(t, "a")}, []string{genLabel().Draw(t, "b")})
 			}
 		}
 	})

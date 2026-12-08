@@ -51,6 +51,9 @@ const (
 	StatusUnavailable Status = "unavailable"
 )
 
+// Statuses lists every Status a ToolResult can have.
+func Statuses() []Status { return []Status{StatusOK, StatusFailed, StatusUnavailable} }
+
 // Finding is one analyzer diagnostic, normalized across tools. Path is
 // repo-relative with forward slashes; Line and EndLine are 1-based head-side
 // lines, or 0 for a whole-file finding.
@@ -146,6 +149,15 @@ func NewRunner(opts Options) *Runner {
 		r.lookPath = lookPath
 	}
 	return r
+}
+
+// Tools names the analyzers the Runner can run, in run order.
+func (r *Runner) Tools() []string {
+	names := make([]string, len(r.analyzers))
+	for i, an := range r.analyzers {
+		names[i] = an.name
+	}
+	return names
 }
 
 // Run analyzes the changed files. It never fails the review: analyzer errors

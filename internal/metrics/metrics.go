@@ -537,6 +537,27 @@ func (m *Metrics) RecordAttestations(retried, pending int) {
 	m.attestationsPending.Set(float64(pending))
 }
 
+// InitStaticAnalyzers creates the static analysis series for every tool and
+// status at zero. Analyzer runs are rare, and rate() and increase() miss the
+// first increment of a series that appears already at one.
+func (m *Metrics) InitStaticAnalyzers(tools, statuses []string) {
+	if m == nil {
+		return
+	}
+	for _, tool := range tools {
+		tool = normLabel(tool)
+		m.staticAnalyzerDuration.WithLabelValues(tool)
+		for _, status := range statuses {
+			m.staticAnalyzerRuns.WithLabelValues(tool, normLabel(status))
+		}
+		m.staticAnalyzerFindings.WithLabelValues(tool, "changed")
+		m.staticAnalyzerFindings.WithLabelValues(tool, "unchanged")
+		m.staticFindingsCited.WithLabelValues(tool)
+	}
+	m.reviewFindingsByOverlap.WithLabelValues("true")
+	m.reviewFindingsByOverlap.WithLabelValues("false")
+}
+
 // ObserveStaticAnalyzer records one analyzer run: its duration, status, and
 // how many findings fell on changed and unchanged lines.
 func (m *Metrics) ObserveStaticAnalyzer(tool, status string, duration time.Duration, changed, unchanged int) {
