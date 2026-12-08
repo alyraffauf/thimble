@@ -26,11 +26,13 @@ Or install from source with Go:
 go install github.com/alyraffauf/thimble/cmd/thimble@latest
 ```
 
-CI also publishes a container image to GitHub Container Registry on every push to `main`:
+Pull the prebuilt OCI image from GitHub Container Registry at `ghcr.io/alyraffauf/thimble`:
 
 ```bash
 docker pull ghcr.io/alyraffauf/thimble:latest
 ```
+
+GitHub Actions publishes `ghcr.io/alyraffauf/thimble:latest` on every push to `main` and commit-pinned images at `ghcr.io/alyraffauf/thimble:sha-<git-sha>`. See [Deployment](docs/deployment.md) for Docker Compose, Podman, and local Nix OCI builds.
 
 ## Quick start
 
